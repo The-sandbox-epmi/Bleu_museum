@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Met Open Access viewer</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+  <script src="zoom.js" defer></script>
+</head>
+
+<body>
+
+  <!-- 1. TOP BAR: search, filters, buttons -->
+  <header>
+    <input id="search" type="search"
+           placeholder="Try cat, Van Gogh, armor, Japan…"
+           aria-label="Search the collection">
+
+    <!-- app.js adds the other departments -->
+    <select id="department" aria-label="Department">
+      <option value="">All departments</option>
+    </select>
+
+    <!-- value = "from,to" in years -->
+    <select id="era" aria-label="Time period">
+      <option value="">Any time</option>
+      <option value=",0">BCE</option>
+      <option value="0,1000">1–1000</option>
+      <option value="1000,1400">1000–1400</option>
+      <option value="1400,1600">1400–1600</option>
+      <option value="1600,1800">1600–1800</option>
+      <option value="1800,1900">1800–1900</option>
+      <option value="1900,">1900 onward</option>
+    </select>
+
+    <select id="sort" aria-label="Order">
+      <option value="best">Best match</option>
+      <option value="mix">Shuffled</option>
+      <option value="old">Oldest first</option>
+      <option value="new">Newest first</option>
+    </select>
+
+    <button id="highlights" aria-pressed="true">Highlights only</button>
+    <button id="shuffle">Shuffle</button>
+    <button id="start-slideshow">Slideshow</button>
+  </header>
+
+  <!-- 2. GRID: app.js fills it with art -->
+  <div id="count" role="status"></div>
+  <main id="grid"></main>
+  <div id="message"></div>
+
+  <!-- 3. VIEWER: opens when you click a work -->
+  <dialog id="viewer" aria-labelledby="work-title">
+    <div id="viewer-layout">
+
+      <div id="stage">
+        <img id="big-image" alt="" draggable="false">
+        <div id="detail-status" role="status"></div>
+
+        <div id="zoom-buttons">
+          <button id="zoom-out" aria-label="Zoom out">−</button>
+          <button id="zoom-level" title="Back to 100%">100%</button>
+          <button id="zoom-in" aria-label="Zoom in">+</button>
+        </div>
+      </div>
+
+      <aside>
+        <div class="buttons">
+          <button id="previous" aria-label="Previous work">←</button>
+          <button id="next" aria-label="Next work">→</button>
+          <button id="play" aria-pressed="false">Slideshow</button>
+          <button id="close">Close</button>
+        </div>
+
+        <h2 id="work-title"></h2>
+        <p id="work-maker"></p>
+        <dl id="work-facts"></dl>
+        <div id="other-views"></div>
+        <a id="met-link" target="_blank" rel="noopener">See it on metmuseum.org</a>
+      </aside>
+
+    </div>
+  </dialog>
+
+</body>
+</html>

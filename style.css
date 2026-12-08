@@ -1,0 +1,357 @@
+/* ========== COLORS (change the look here) ========== */
+:root {
+  --wall: #22343a;       /* page background */
+  --wall-dark: #1a292e;  /* top bar, side panel */
+  --wall-light: #2b4047; /* card while its image loads */
+  --stage: #10191c;      /* behind the big image */
+  --line: #3d545b;       /* borders */
+  --text: #eef3f1;
+  --text-soft: #aec2c3;
+  --accent: #f0c05a;     /* yellow */
+  --side: clamp(16px, 4vw, 56px); /* left and right page margin */
+}
+
+/* ========== BASICS ========== */
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--wall);
+  color: var(--text);
+  font: 17px/1.5 "Avenir Next", "Segoe UI", Verdana, sans-serif;
+}
+
+a {
+  color: var(--accent);
+}
+
+input,
+select,
+button {
+  min-height: 44px;
+  padding: 8px 12px;
+  font: inherit;
+  color: inherit;
+  background: var(--wall);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+button {
+  cursor: pointer;
+}
+
+button:hover {
+  border-color: var(--accent);
+}
+
+/* a button that is switched on */
+button[aria-pressed=true] {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #22282a;
+}
+
+:focus-visible {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* ========== 1. TOP BAR ========== */
+header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 14px var(--side);
+  background: var(--wall-dark);
+}
+
+#search {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+select {
+  max-width: 230px;
+}
+
+/* ========== 2. GRID ========== */
+#count {
+  padding: 22px var(--side) 0;
+  color: var(--text-soft);
+}
+
+#grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
+  gap: 52px 36px;
+  padding: 22px var(--side) 60px;
+}
+
+#message {
+  min-height: 40px;
+  padding: 0 20px 80px;
+  text-align: center;
+  color: var(--text-soft);
+}
+
+/* one work = a frame (image) + a label (text) */
+.work {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  text-align: left;
+  background: none;
+  border: 0;
+  border-radius: 2px;
+}
+
+.frame {
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-start;
+  height: 320px;
+}
+
+.frame:empty {
+  background: var(--wall-light);
+}
+
+.frame img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  box-shadow: 0 10px 22px #0007;
+  opacity: 0;
+  transition: opacity .5s;
+}
+
+.frame img.loaded {
+  opacity: 1;
+}
+
+.work:hover img {
+  box-shadow: 0 12px 34px #000b;
+}
+
+.label {
+  display: block;
+  margin-top: 14px;
+}
+
+/* title: two lines at most */
+.label b {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+/* maker and date: one line each */
+.label span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+  color: var(--text-soft);
+}
+
+/* ========== 3. VIEWER ========== */
+dialog {
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: var(--stage);
+  color: var(--text);
+}
+
+#viewer-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  height: 100%;
+}
+
+#stage {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  cursor: zoom-in;
+  touch-action: none;
+}
+
+#stage.zoomed {
+  cursor: grab;
+}
+
+#stage.zoomed:active {
+  cursor: grabbing;
+}
+
+/* the image fills the stage and zoom.js moves it */
+#big-image {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  user-select: none;
+}
+
+#zoom-buttons {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  display: flex;
+  gap: 8px;
+}
+
+#zoom-buttons button {
+  min-width: 44px;
+}
+
+#zoom-level {
+  min-width: 78px;
+}
+
+button:disabled {
+  color: var(--line);
+  border-color: var(--line);
+  cursor: default;
+}
+
+#detail-status {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  padding: 4px 12px;
+  background: var(--wall-dark);
+  border-radius: 6px;
+}
+
+#detail-status:empty {
+  display: none;
+}
+
+aside {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 24px;
+  overflow: auto;
+  background: var(--wall-dark);
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+aside h2 {
+  margin: 0;
+  font-size: 25px;
+  line-height: 1.25;
+  text-wrap: balance;
+}
+
+aside p {
+  margin: 0;
+  color: var(--text-soft);
+}
+
+dl {
+  margin: 0;
+}
+
+dt {
+  font-size: 14px;
+  color: var(--text-soft);
+}
+
+dd {
+  margin: 0 0 10px;
+}
+
+#other-views {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#other-views button {
+  width: 64px;
+  height: 64px;
+  padding: 0;
+  overflow: hidden;
+}
+
+#other-views img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* ========== SLIDESHOW: the image takes the whole viewer ========== */
+#viewer-layout.slideshow {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.slideshow aside {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  max-width: 460px;
+  background: #10191ccc;
+}
+
+.slideshow #work-facts,
+.slideshow #other-views,
+.slideshow #met-link {
+  display: none;
+}
+
+/* ========== SMALL SCREENS ========== */
+@media (max-width: 800px) {
+  header {
+    position: static;
+  }
+
+  select {
+    flex: 1 1 140px;
+    max-width: none;
+  }
+
+  .frame {
+    height: 260px;
+  }
+
+  #viewer-layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 55% 45%;
+  }
+
+  #viewer-layout.slideshow {
+    grid-template-rows: 100%;
+  }
+}
+
+/* ========== PEOPLE WHO TURN ANIMATIONS OFF ========== */
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+  }
+}

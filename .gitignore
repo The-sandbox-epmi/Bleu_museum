@@ -1,0 +1,6 @@
+users.db
+met.db
+met.tmp
+__pycache__/
+uploads/
+logs/

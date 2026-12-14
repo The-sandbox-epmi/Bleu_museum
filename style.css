@@ -1,14 +1,22 @@
 /* ========== COLORS (change the look here) ========== */
 :root {
-  --wall: #22343a;       /* page background */
-  --wall-dark: #1a292e;  /* top bar, side panel */
-  --wall-light: #2b4047; /* card while its image loads */
-  --stage: #10191c;      /* behind the big image */
-  --line: #3d545b;       /* borders */
-  --text: #eef3f1;
-  --text-soft: #aec2c3;
-  --accent: #f0c05a;     /* yellow */
+  color-scheme: light;
+  --wall: #ffffff;       /* page background: white */
+  --wall-dark: #f5f5f7;  /* side panel: soft grey */
+  --wall-light: #e8e8ed; /* card while its image loads */
+  --stage: #f5f5f7;      /* behind the big image */
+  --text: #1d1d1f;
+  --text-soft: #636366;  /* grey text, 5:1 on the grey fills */
+  --blue: #0e4c6e;       /* petrol blue: name band, titles, switched-on bar buttons */
+  --accent: #0071e3;     /* focus ring, switched-on viewer buttons (white text 4.7:1) */
+  --accent-text: #0066cc; /* blue links (5:1 on grey) */
+  --fill: #7878801f;     /* control background, Apple-style grey fill */
+  --fill-hover: #78788033;
+  --hair: #0000001a;     /* hairlines */
+  --glass: #ffffffb8;    /* floating controls */
+  --ease: cubic-bezier(.32, .72, 0, 1);
   --side: clamp(16px, 4vw, 56px); /* left and right page margin */
+  --serif: "Cormorant Garamond", Georgia, serif;
 }
 
 /* ========== BASICS ========== */
@@ -20,11 +28,41 @@ body {
   margin: 0;
   background: var(--wall);
   color: var(--text);
-  font: 17px/1.5 "Avenir Next", "Segoe UI", Verdana, sans-serif;
+  font: 17px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  overflow-x: clip;
+}
+
+::selection {
+  background: #0071e333;
+}
+
+html {
+  accent-color: var(--accent);
+  caret-color: var(--accent);
 }
 
 a {
-  color: var(--accent);
+  color: var(--accent-text);
+  text-underline-offset: 3px;
+}
+
+/* ========== 0. NAME OF THE GALLERY ========== */
+#brand {
+  padding: clamp(16px, 2.5vw, 28px) var(--side) 4px;
+  background: var(--blue);
+  color: #fff;
+}
+
+#brand h1 {
+  margin: 0;
+  font: 600 clamp(32px, 4vw, 44px)/1.05 var(--serif);
+}
+
+#brand p {
+  margin: 2px 0 0;
+  font-size: 15px;
+  color: #ffffffbf;
 }
 
 input,
@@ -34,24 +72,40 @@ button {
   padding: 8px 12px;
   font: inherit;
   color: inherit;
-  background: var(--wall);
-  border: 1px solid var(--line);
-  border-radius: 6px;
+  background: var(--fill);
+  border: 0;
+  border-radius: 999px;
+  transition: background-color .3s var(--ease);
+}
+
+::placeholder {
+  color: var(--text-soft);
 }
 
 button {
   cursor: pointer;
 }
 
-button:hover {
-  border-color: var(--accent);
+button:hover,
+select:hover {
+  background-color: var(--fill-hover);
+}
+
+button svg {
+  display: block;
+  margin: auto;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 /* a button that is switched on */
 button[aria-pressed=true] {
   background: var(--accent);
-  border-color: var(--accent);
-  color: #22282a;
+  color: #fff;
+  font-weight: 600;
 }
 
 :focus-visible {
@@ -60,6 +114,7 @@ button[aria-pressed=true] {
 }
 
 /* ========== 1. TOP BAR ========== */
+/* grey-white bar under the petrol name band; glass once it sticks */
 header {
   position: sticky;
   top: 0;
@@ -67,49 +122,173 @@ header {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 14px var(--side);
-  background: var(--wall-dark);
+  gap: 6px;
+  padding: 8px var(--side);
+  color: var(--text);
+  background: #f2f3f5;
+  box-shadow: inset 0 -.5px var(--hair);
+  backdrop-filter: blur(24px) saturate(1.8);
+  -webkit-backdrop-filter: blur(24px) saturate(1.8);
+}
+
+/* the bar lifts off the art once it starts to stick (no JS needed) */
+@supports (animation-timeline: scroll()) {
+  header {
+    animation: lift linear both;
+    animation-timeline: scroll();
+    animation-range: 60px 160px;
+  }
+
+  @keyframes lift {
+    to {
+      background: #f2f3f5e0;
+      box-shadow: inset 0 -.5px var(--hair), 0 12px 32px -20px #1d1d1f40;
+    }
+  }
+}
+
+/* controls on the grey: white capsules with a hairline, compact on desktop */
+header :is(input, select, button) {
+  min-height: 36px;
+  padding-block: 4px;
+  font-size: 15px;
+  border-radius: 999px;
+  background-color: #fff;
+  box-shadow: inset 0 0 0 .5px var(--hair), 0 1px 2px #0000000d;
+}
+
+header :is(select, button:not([aria-pressed=true])):hover,
+#search:focus {
+  background-color: #fafafa;
+}
+
+/* switched on: petrol blue with white text */
+header button[aria-pressed=true] {
+  background: var(--blue);
+  color: #fff;
+}
+
+header button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 14px;
+  font-weight: 500;
+  transition: background-color .3s var(--ease), transform .2s var(--ease);
+}
+
+header button svg {
+  margin: 0;
+  stroke-width: 1.75;
+}
+
+#highlights[aria-pressed=true] svg {
+  fill: currentColor;
+}
+
+header button:active {
+  transform: scale(.97);
 }
 
 #search {
   flex: 1 1 260px;
   min-width: 0;
+  padding-left: 38px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='6.5'/%3E%3Cpath d='M16 16l4.5 4.5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: 14px 50%;
+  background-size: 16px;
 }
 
-select {
+header select {
   max-width: 230px;
+  appearance: none;
+  padding-right: 38px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 10l5 5 5-5'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 14px center;
+  background-size: 16px;
+}
+
+header option {
+  background: #fff;
+  color: var(--text);
 }
 
 /* ========== 2. GRID ========== */
+/* hidden on screen, still read out by screen readers (app.js fills it) */
 #count {
-  padding: 22px var(--side) 0;
-  color: var(--text-soft);
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 #grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
-  gap: 52px 36px;
-  padding: 22px var(--side) 60px;
+  gap: clamp(36px, 4vw, 56px) clamp(20px, 3vw, 40px);
+  padding: clamp(28px, 4vw, 48px) var(--side) 64px;
+  transition: opacity .25s var(--ease);  /* see #grid.stale */
 }
 
 #message {
   min-height: 40px;
   padding: 0 20px 80px;
+  font-size: 15px;
   text-align: center;
   color: var(--text-soft);
 }
 
+/* masonry: app.js adds .masonry and gives each card "grid-row-end: span N",
+   N = how many 8px rows the card (plus the gap under it) is tall. Without it, the plain grid above. */
+#grid.masonry {
+  grid-auto-rows: 8px;
+  row-gap: 0;
+}
+
+#grid.masonry .frame {
+  position: relative;
+  display: block;
+  height: auto;
+}
+
+/* whole work at the column's width, never cropped */
+#grid.masonry .frame img {
+  width: 100%;
+  max-height: none;
+}
+
+/* no picture yet: a plate with a typical painting's shape, so the card already has a height */
+#grid.masonry .frame:empty,
+#grid.masonry .frame:has(img:not(.loaded)) {
+  aspect-ratio: 4 / 5;
+}
+
+#grid.masonry .frame:has(img:not(.loaded)) img {
+  position: absolute;  /* takes no room until it has loaded */
+}
+
 /* one work = a frame (image) + a label (text) */
 .work {
+  align-self: start; /* a stretched button centers its content and shifts the frame */
   display: block;
   min-width: 0;
   padding: 0;
   text-align: left;
   background: none;
   border: 0;
-  border-radius: 2px;
+  border-radius: 4px;
+}
+
+.work:hover {
+  background: none;
+}
+
+.work:focus-visible {
+  outline-offset: 8px;
 }
 
 .frame {
@@ -119,30 +298,54 @@ select {
   height: 320px;
 }
 
-.frame:empty {
+/* waiting for its picture: a soft breathing plate, not an empty hole */
+.frame:empty,
+.frame:has(img:not(.loaded)) {
   background: var(--wall-light);
+  border-radius: 4px;
+  animation: breathe-plate 1.6s ease-in-out infinite alternate;
+}
+
+@keyframes breathe-plate {
+  to {
+    background-color: #f0f0f3;
+  }
+}
+
+/* the image failed: say so quietly inside the plate */
+.frame > span {
+  margin: auto;
+  font-size: 13px;
+  color: var(--text-soft);
 }
 
 .frame img {
   display: block;
   max-width: 100%;
   max-height: 100%;
-  box-shadow: 0 10px 22px #0007;
+  box-shadow: 0 6px 20px #1d1d1f26;
   opacity: 0;
   transition: opacity .5s;
 }
 
 .frame img.loaded {
   opacity: 1;
+  transition: opacity .5s, transform .4s var(--ease), box-shadow .4s var(--ease);
 }
 
-.work:hover img {
-  box-shadow: 0 12px 34px #000b;
+.work:hover img,
+.work:focus-visible img {
+  box-shadow: 0 14px 32px #1d1d1f33;
+  transform: translateY(-4px);
+}
+
+.work:active img {
+  transform: translateY(-1px) scale(.99);
 }
 
 .label {
   display: block;
-  margin-top: 14px;
+  margin-top: 16px;
 }
 
 /* title: two lines at most */
@@ -151,8 +354,8 @@ select {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  font-weight: 600;
-  line-height: 1.35;
+  font: 600 21px/1.2 var(--serif);
+  margin-bottom: 4px;
 }
 
 /* maker and date: one line each */
@@ -162,7 +365,14 @@ select {
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 15px;
+  line-height: 1.4;
   color: var(--text-soft);
+}
+
+/* the date reads as a quieter second line */
+.label span + span {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 /* ========== 3. VIEWER ========== */
@@ -178,6 +388,17 @@ dialog {
   color: var(--text);
 }
 
+dialog[open] {
+  animation: open .45s var(--ease);
+}
+
+@keyframes open {
+  from {
+    opacity: 0;
+    transform: scale(.98);
+  }
+}
+
 #viewer-layout {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 360px;
@@ -191,6 +412,7 @@ dialog {
   overflow: hidden;
   cursor: zoom-in;
   touch-action: none;
+  background: radial-gradient(70% 60% at 50% 45%, #ffffff, var(--stage));
 }
 
 #stage.zoomed {
@@ -208,27 +430,41 @@ dialog {
   height: 100%;
   object-fit: contain;
   user-select: none;
+  transition: opacity .25s var(--ease);  /* see #big-image.changing */
 }
 
+/* floating glass control: the only blur in the viewer */
 #zoom-buttons {
   position: absolute;
   right: 16px;
   bottom: 16px;
   display: flex;
-  gap: 8px;
+  gap: 4px;
+  padding: 4px;
+  background: var(--glass);
+  backdrop-filter: blur(16px) saturate(1.4);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  border-radius: 999px;
+  box-shadow: inset 0 0 0 .5px var(--hair), 0 8px 24px -10px #1d1d1f40;
 }
 
 #zoom-buttons button {
   min-width: 44px;
+  background: none;
+}
+
+#zoom-buttons button:hover:not(:disabled) {
+  background: var(--fill);
 }
 
 #zoom-level {
-  min-width: 78px;
+  min-width: 72px;
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
 }
 
 button:disabled {
-  color: var(--line);
-  border-color: var(--line);
+  opacity: .35;
   cursor: default;
 }
 
@@ -236,9 +472,31 @@ button:disabled {
   position: absolute;
   top: 16px;
   left: 16px;
-  padding: 4px 12px;
-  background: var(--wall-dark);
-  border-radius: 6px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 14px;
+  font-size: 13px;
+  background: var(--glass);
+  backdrop-filter: blur(16px) saturate(1.4);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  box-shadow: inset 0 0 0 .5px var(--hair);
+  border-radius: 999px;
+}
+
+#detail-status::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: breathe 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes breathe {
+  to {
+    opacity: .25;
+  }
 }
 
 #detail-status:empty {
@@ -248,41 +506,103 @@ button:disabled {
 aside {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  padding: 24px;
+  gap: 12px;
+  padding: 20px 24px 32px;
   overflow: auto;
+  overscroll-behavior: contain;
   background: var(--wall-dark);
+  box-shadow: inset .5px 0 var(--hair);
 }
 
+/* toolbar: arrows as one pair, slideshow, close on the far right */
 .buttons {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
+  margin-bottom: 20px;
+}
+
+.buttons button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding-inline: 16px;
+  font-size: 15px;
+  font-weight: 500;
+  box-shadow: inset 0 0 0 .5px var(--hair);
+}
+
+.buttons button svg {
+  margin: 0;
+}
+
+.pair {
+  display: flex;
+  border-radius: 999px;
+  background: var(--fill);
+  box-shadow: inset 0 0 0 .5px var(--hair);
+}
+
+.pair button {
+  min-width: 48px;
+  padding-inline: 12px;
+  background: none;
+  box-shadow: none;
+}
+
+.pair button + button {
+  box-shadow: inset .5px 0 var(--hair);
+}
+
+#play[aria-pressed=true] .when-off,
+#play[aria-pressed=false] .when-on {
+  display: none;
+}
+
+#play .when-off {
+  fill: currentColor;
+}
+
+#close {
+  width: 44px;
+  margin-left: auto;
+  padding: 0;
+  justify-content: center;
+}
+
+.buttons button:active {
+  transform: scale(.97);
 }
 
 aside h2 {
   margin: 0;
-  font-size: 25px;
-  line-height: 1.25;
+  font: 600 clamp(28px, 3vw, 36px)/1.08 var(--serif);
+  color: var(--blue);
   text-wrap: balance;
 }
 
 aside p {
-  margin: 0;
+  margin: 0 0 12px;
   color: var(--text-soft);
 }
 
+/* facts read like an Apple grouped list: label over value, hairline between */
 dl {
   margin: 0;
 }
 
 dt {
-  font-size: 14px;
+  padding-top: 12px;
+  font-size: 13px;
   color: var(--text-soft);
+  border-top: .5px solid var(--hair);
 }
 
 dd {
-  margin: 0 0 10px;
+  margin: 2px 0 12px;
+  font-size: 15px;
+  overflow-wrap: anywhere;
 }
 
 #other-views {
@@ -295,7 +615,14 @@ dd {
   width: 64px;
   height: 64px;
   padding: 0;
+  border-radius: 10px;
   overflow: hidden;
+  box-shadow: inset 0 0 0 .5px var(--hair);
+  transition: transform .3s var(--ease);
+}
+
+#other-views button:hover {
+  transform: translateY(-2px);
 }
 
 #other-views img {
@@ -305,6 +632,29 @@ dd {
   object-fit: cover;
 }
 
+#met-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  margin-top: 8px;
+  font-size: 15px;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+#met-link:hover {
+  text-decoration: underline;
+}
+
+#met-link svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
 /* ========== SLIDESHOW: the image takes the whole viewer ========== */
 #viewer-layout.slideshow {
   grid-template-columns: minmax(0, 1fr);
@@ -312,10 +662,23 @@ dd {
 
 .slideshow aside {
   position: absolute;
-  bottom: 0;
-  left: 0;
-  max-width: 460px;
-  background: #10191ccc;
+  bottom: 16px;
+  left: 16px;
+  max-width: min(440px, calc(100% - 32px));
+  padding: 16px 20px 20px;
+  background: #ffffffe6;
+  backdrop-filter: blur(20px) saturate(1.8);
+  -webkit-backdrop-filter: blur(20px) saturate(1.8);
+  border-radius: 22px;
+  box-shadow: inset 0 0 0 .5px var(--hair), 0 12px 32px -12px #1d1d1f40;
+}
+
+.slideshow .buttons {
+  margin-bottom: 8px;
+}
+
+.slideshow aside p {
+  margin: 0;
 }
 
 .slideshow #work-facts,
@@ -328,6 +691,11 @@ dd {
 @media (max-width: 800px) {
   header {
     position: static;
+  }
+
+  /* touch screens keep 44px targets */
+  header :is(input, select, button) {
+    min-height: 44px;
   }
 
   select {
@@ -349,9 +717,930 @@ dd {
   }
 }
 
+/* phones: the three buttons share one row */
+@media (max-width: 480px) {
+  header button {
+    flex: 1 1 auto;
+    justify-content: center;
+    padding-inline: 12px;
+  }
+
+  header button:not(#highlights) svg {
+    display: none;
+  }
+}
+
 /* ========== PEOPLE WHO TURN ANIMATIONS OFF ========== */
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
+    animation: none !important;
   }
+}
+
+/* ========== 4. ACCOUNT ========== */
+/* a full page on soft grey; white cards hold lists and forms, like Apple's Settings */
+#account {
+  --red: #d70015;  /* 5.6:1 on white */
+  overflow-y: auto;
+  background: var(--wall-dark);
+}
+
+/* profile page: a petrol band like the gallery name, the avatar sits on its edge */
+#account:has(.profile-head) {
+  background: linear-gradient(var(--blue) 144px, var(--wall-dark) 0) local;
+}
+
+#account-body:has(> .profile-head) {
+  padding-top: 80px;
+}
+
+/* log in: the whole page is petrol, the gallery name above the card */
+#account:has(.stack:only-child) {
+  background: #0e4c6ee6;
+  backdrop-filter: blur(24px) saturate(1.3);
+  -webkit-backdrop-filter: blur(24px) saturate(1.3);
+}
+
+/* soft light from above on the petrol, like a lit gallery wall */
+#account::after {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  height: 320px;
+  background: radial-gradient(45% 100% at 50% 0, #ffffff59, #fff0);
+  mix-blend-mode: soft-light;
+  pointer-events: none;
+}
+
+/* the gallery name, small, top left of every account page but log in (it has its own) */
+#account:not(:has(.stack:only-child))::before {
+  content: "Bleu Museum";
+  content: "Bleu Museum" / "";
+  position: absolute;
+  top: 24px;
+  left: var(--side);
+  color: #fff;
+  font: 600 24px/1 var(--serif);
+  pointer-events: none;
+}
+
+#account-body:has(> .stack:only-child) {
+  display: grid;
+  align-content: center;
+  min-height: 100%;
+}
+
+#account-body:has(> .stack:only-child)::before {
+  content: "Bleu Museum";
+  content: "Bleu Museum" / "";  /* decoration: screen readers skip it */
+  margin-bottom: 24px;
+  color: #fff;
+  font: 600 clamp(40px, 6vw, 56px)/1.05 var(--serif);
+  text-align: center;
+}
+
+/* pages slide in, one part after the other */
+#account-body > * {
+  animation: rise .5s var(--ease) both;
+}
+
+#account-body > :nth-child(2) { animation-delay: .04s; }
+#account-body > :nth-child(3) { animation-delay: .08s; }
+#account-body > :nth-child(4) { animation-delay: .12s; }
+#account-body > :nth-child(n+5) { animation-delay: .16s; }
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+}
+
+#account-body {
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 48px var(--side) 64px;
+}
+
+#account-body > p:empty {
+  display: none;
+}
+
+/* white capsule: readable on the petrol band and on the grey */
+#account-close {
+  position: fixed;
+  z-index: 1;
+  top: 16px;
+  right: 16px;
+  width: 44px;
+  padding: 0;
+  background: #fff;
+  box-shadow: inset 0 0 0 .5px var(--hair), 0 2px 8px #0000001a;
+}
+
+#account-close:hover {
+  background: #fafafa;
+}
+
+#account h2 {
+  margin: 0;
+  color: var(--blue);
+  font: 600 clamp(32px, 4vw, 40px)/1.1 var(--serif);
+  text-wrap: balance;
+}
+
+/* section titles: small grey caps over a white card */
+#account h3 {
+  margin: 36px 0 8px;
+  padding-inline: 16px;
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: .04em;
+  text-transform: uppercase;
+}
+
+.soft {
+  color: var(--text-soft);
+}
+
+.error {
+  min-height: 1.4em;
+  margin: 0;
+  color: var(--red);
+  font-size: 15px;
+}
+
+/* no error: take no room, but stay in place so screen readers hear the next one */
+.error:empty {
+  min-height: 0;
+  margin-bottom: -14px;
+}
+
+/* a text-like button */
+button.quiet {
+  min-height: 44px;
+  padding-inline: 0;
+  background: none;
+  color: var(--accent-text);
+}
+
+button.quiet:hover {
+  background: none;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+button.danger {
+  color: var(--red);
+}
+
+/* last buttons of a page (Log out, Delete this collection) */
+#account-body > button.quiet:last-child {
+  margin-top: 24px;
+}
+
+/* --- profile --- */
+.profile-head {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  text-align: center;
+}
+
+.profile-head h2 {
+  font-size: clamp(36px, 5vw, 48px);
+}
+
+.avatar {
+  width: 128px;
+  height: 128px;
+  flex: none;
+  border-radius: 50%;
+  object-fit: cover;
+  background: var(--wall-light);
+  box-shadow: 0 0 0 5px var(--wall-dark), 0 12px 32px -14px #1d1d1f80;
+}
+
+/* no picture yet: a grey silhouette */
+.avatar:not([src]) {
+  background: var(--wall-light) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23aeaeb2'%3E%3Ccircle cx='12' cy='9' r='4'/%3E%3Cpath d='M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7z'/%3E%3C/svg%3E") 50% 70% / 70% no-repeat;
+}
+
+.profile-head p {
+  margin: 2px 0 0;
+}
+
+.profile-head + p {
+  max-width: 50ch;
+  margin: 12px auto 0;
+  text-align: center;
+}
+
+/* collections: an inset list, one row each, hairline between */
+.collections {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  background: #fff;
+  border-radius: 14px;
+  overflow: hidden;
+}
+
+.collections li + li {
+  box-shadow: inset 0 .5px var(--hair);
+}
+
+.collections li.soft {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 28px 16px;
+  text-align: center;
+}
+
+.collections li.soft::before {
+  content: "";
+  width: 40px;
+  height: 40px;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23aeaeb2' stroke-width='1.5' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E") 50% / contain no-repeat;
+}
+
+.collections button.quiet {
+  display: flex;
+  width: 100%;
+  min-height: 52px;
+  padding: 12px 16px;
+  border-radius: 0;
+  color: var(--text);
+  gap: 12px;
+  text-align: left;
+  align-items: center;
+}
+
+.collections button.quiet::before {
+  content: "";
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--blue) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='1.8' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E") 50% / 18px no-repeat;
+}
+
+.collections button.quiet::after {
+  content: "";
+  flex: none;
+  width: 8px;
+  height: 14px;
+  margin-left: auto;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 14' fill='none' stroke='%23aeaeb2' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 1l6 6-6 6'/%3E%3C/svg%3E") no-repeat;
+}
+
+.collections button.quiet:hover {
+  background: var(--wall-dark);
+  text-decoration: none;
+}
+
+/* --- forms: a white card each --- */
+.stack {
+  display: grid;
+  gap: 14px;
+  margin-top: 32px;
+  padding: 20px;
+  background: #fff;
+  border-radius: 14px;
+}
+
+#account .stack h3 {
+  margin: 0;
+  padding: 0;
+  color: var(--text);
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.field {
+  display: grid;
+  gap: 6px;
+  color: var(--text-soft);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.field input,
+.field textarea {
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 400;
+  border-radius: 10px;
+}
+
+.field textarea {
+  min-height: 96px;
+  padding: 12px;
+  font-family: inherit;
+  background: var(--fill);
+  border: 0;
+  resize: vertical;
+}
+
+.field input[type=file] {
+  padding: 8px;
+  color: var(--text-soft);
+  font-size: 15px;
+}
+
+.field ::file-selector-button {
+  margin-right: 12px;
+  padding: 6px 14px;
+  border: 0;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: inset 0 0 0 .5px var(--hair);
+  color: var(--text);
+  font: inherit;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+/* the main button of a form: petrol, like switched-on buttons in the bar */
+.stack > button:not(.quiet) {
+  justify-self: start;
+  padding-inline: 22px;
+  background: var(--blue);
+  color: #fff;
+  font-weight: 600;
+}
+
+.stack > button:not(.quiet):hover {
+  background: #0b3d58;
+}
+
+/* log in: the form alone, centred */
+.stack:only-child {
+  width: 100%;
+  max-width: 400px;
+  margin: 0 auto;
+  padding: 28px;
+  box-shadow: 0 24px 60px -28px #00000080;
+}
+
+#account .stack:only-child h3 {
+  margin-bottom: 4px;
+  color: var(--blue);
+  font: 600 30px/1.1 var(--serif);
+}
+
+.stack:only-child > button {
+  justify-self: stretch;
+}
+
+/* --- one collection --- */
+/* everything above the grid sits on a full-width petrol band (border-image paints past the column) */
+#account-body:has(> .mini-grid) {
+  max-width: 1080px;
+  padding-top: 72px;
+}
+
+#account:has(.mini-grid) {
+  background: linear-gradient(var(--blue) 72px, var(--wall-dark) 0) local;
+}
+
+#account-body:has(> .mini-grid) > :not(.mini-grid, .mini-grid ~ *) {
+  margin: 0;
+  color: #ffffffcc;
+  border-image: conic-gradient(var(--blue) 0 0) fill 0 // 0 100vmax;
+}
+
+#account-body:has(> .mini-grid) > :not(.mini-grid, .mini-grid ~ *):focus-visible {
+  outline-color: #fff;
+}
+
+#account-body:has(> .mini-grid) > h2 {
+  padding-top: 4px;
+  color: #fff;
+  font-size: clamp(40px, 5vw, 56px);
+}
+
+#account-body:has(> .mini-grid) > p {
+  max-width: none;
+  padding-top: 8px;
+}
+
+/* a gallery wall: whole works, never cropped, in columns like a salon hang */
+.mini-grid {
+  columns: 240px;
+  column-gap: 32px;
+  padding-top: 40px;
+  border-image: linear-gradient(var(--blue) 120px, #0000 0) fill 0 // 0 100vmax;
+}
+
+.mini-grid > p {
+  column-span: all;
+  margin: 0;
+  padding: 48px 24px;
+  text-align: center;
+  background: #fff;
+  border-radius: 14px;
+}
+
+.mini {
+  position: relative;
+  margin: 0 0 40px;
+  break-inside: avoid;
+  animation: rise .6s var(--ease) both;
+}
+
+.mini:nth-child(2) { animation-delay: .06s; }
+.mini:nth-child(3) { animation-delay: .12s; }
+.mini:nth-child(4) { animation-delay: .18s; }
+.mini:nth-child(n+5) { animation-delay: .24s; }
+
+.mini img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-radius: 2px;
+  box-shadow: 0 6px 20px #1d1d1f26;
+  transition: transform .4s var(--ease), box-shadow .4s var(--ease);
+}
+
+.mini:hover img {
+  box-shadow: 0 14px 32px #1d1d1f33;
+  transform: translateY(-4px);
+}
+
+/* the link to the picture is still on its way: a breathing plate, alt text hidden */
+.mini img:not([src]) {
+  aspect-ratio: 4 / 5;
+  color: transparent;
+  background: var(--wall-light);
+  box-shadow: none;
+  animation: breathe-plate 1.6s ease-in-out infinite alternate;
+}
+
+/* title like the main grid: serif, two lines at most */
+.mini figcaption {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  margin-top: 14px;
+  font: 600 19px/1.2 var(--serif);
+}
+
+/* the owner's tool buttons on a card (see .mini-tools): small glass pills */
+.mini button.quiet {
+  min-width: 32px;
+  min-height: 32px;
+  padding: 4px 12px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+  background: var(--glass);
+  backdrop-filter: blur(16px) saturate(1.4);
+  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  box-shadow: inset 0 0 0 .5px var(--hair);
+}
+
+.mini button.quiet:hover {
+  background: #fff;
+  text-decoration: none;
+}
+
+/* --- "Save" in the viewer --- */
+#save-box {
+  display: flex;
+  gap: 8px;
+  margin: 16px 0;
+}
+
+#save-box[hidden] {
+  display: none;
+}
+
+#save-box select {
+  flex: 1;
+  min-width: 0;
+}
+
+#save {
+  padding-inline: 20px;
+  background: var(--blue);
+  color: #fff;
+  font-weight: 600;
+}
+
+#save:hover {
+  background: #0b3d58;
+}
+
+/* checkbox + its text on one line */
+.field.check {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  color: var(--text);
+}
+
+.field.check input {
+  width: 20px;
+  min-height: 20px;
+  margin: 0;
+}
+
+/* saved work in a collection: the picture is a button that opens the viewer */
+button.open-work {
+  display: block;
+  width: 100%;
+  min-height: 0;
+  padding: 0;
+  background: none;
+  border-radius: 12px;
+}
+
+button.open-work:hover img {
+  filter: brightness(.92);
+}
+
+.stack button.danger {
+  color: #fff;
+  background: #c00;
+}
+
+/* feed: why a work is in your feed */
+.label .reason {
+  color: var(--accent-text);
+  font-size: 13px;
+}
+
+#hide {
+  align-self: flex-start;
+}
+
+/* ========== SMOOTHNESS ========== */
+/* a new search: old results stay, dimmed, until the new ones arrive */
+#grid.stale {
+  opacity: .4;
+  pointer-events: none;
+}
+
+/* viewer: the old picture steps back while the next one gets ready, then the new one fades in */
+#big-image.changing {
+  opacity: .3;
+}
+
+/* ========== PROFILE ========== */
+.profile-head .stats {
+  margin: 0;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.profile-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+}
+
+.profile-actions button {
+  padding-inline: 18px;
+  background: #fff;
+  font-weight: 600;
+  box-shadow: inset 0 0 0 .5px var(--hair);
+}
+
+.profile-actions button:hover {
+  background: #fafafa;
+}
+
+/* a bio keeps the line breaks you typed */
+.bio {
+  white-space: pre-line;
+}
+
+/* what the feed thinks you like: a white card of chips */
+.taste {
+  margin-top: 28px;
+  padding: 16px 20px 20px;
+  background: #fff;
+  border-radius: 14px;
+}
+
+.taste p {
+  margin: 0 0 10px;
+  font-size: 13px;
+}
+
+.chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  min-height: 36px;
+  padding: 6px 14px;
+  font-size: 15px;
+}
+
+/* collection rows: real cover picture instead of the generic icon */
+.collections button:has(.cover)::before {
+  display: none;
+}
+
+.collections .cover {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  object-fit: cover;
+  background: var(--wall-light);
+}
+
+.row-text {
+  display: grid;
+  min-width: 0;
+}
+
+.row-text b {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.row-text .soft {
+  font-size: 13px;
+}
+
+button.quiet.add {
+  margin-top: 8px;
+  padding-inline: 16px;
+  font-weight: 600;
+}
+
+/* settings: the avatar preview sits in its field */
+.avatar.preview {
+  width: 72px;
+  height: 72px;
+  margin-bottom: 6px;
+  box-shadow: none;
+}
+
+/* your face in the top bar */
+.mini-avatar {
+  width: 24px;
+  height: 24px;
+  margin: -2px 8px -2px -4px;
+  vertical-align: middle;
+  border-radius: 50%;
+  object-fit: cover;
+}
+
+/* pages without the petrol band (settings): the small gallery name in petrol, not white */
+#account:not(:has(.profile-head, .mini-grid, .stack:only-child))::before {
+  color: var(--blue);
+}
+
+/* ========== COLLECTION PAGE ========== */
+/* header on the petrol band: owner, title, description, counts, actions */
+#account-body:has(> .mini-grid) > .owner {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  color: #fff;
+  font-weight: 600;
+}
+
+#account-body:has(> .mini-grid) > .collection-meta {
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.collection-actions {
+  display: flex;
+  gap: 8px;
+  padding-top: 16px;
+}
+
+.collection-actions:empty {
+  display: none;
+}
+
+.collection-actions button {
+  padding-inline: 18px;
+  color: #fff;
+  font-weight: 600;
+  background: #ffffff26;
+}
+
+.collection-actions button:hover {
+  background: #ffffff40;
+}
+
+/* your own picture: its caption box, quiet until you use it */
+.mini .caption {
+  width: 100%;
+  min-height: 36px;
+  margin-top: 10px;
+  padding: 6px 10px;
+  font: 600 17px/1.2 var(--serif);
+  background: none;
+  border-radius: 8px;
+}
+
+.mini .caption:hover,
+.mini .caption:focus {
+  background: #fff;
+}
+
+/* drop pictures: a dashed card that lights up when a file is over it */
+.dropzone {
+  position: relative;
+  display: grid;
+  gap: 4px;
+  justify-items: center;
+  margin-top: 16px;
+  padding: 28px 20px;
+  text-align: center;
+  background: #fff;
+  border: 2px dashed var(--hair);
+  border-radius: 14px;
+  cursor: pointer;
+  transition: border-color .2s var(--ease), background-color .2s var(--ease);
+}
+
+.dropzone:hover,
+.dropzone.over {
+  border-color: var(--accent);
+  background: #f5f9ff;
+}
+
+.dropzone:focus-within {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* the real file input stays, invisible, for keyboards and screen readers */
+.dropzone input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+}
+
+.dropzone span:first-of-type {
+  font-weight: 600;
+}
+
+.dropzone .soft {
+  font-size: 13px;
+}
+
+/* edit: folded away under the wall */
+.edit-collection {
+  max-width: 640px;
+  margin-top: 24px;
+}
+
+.edit-collection summary {
+  width: fit-content;
+  padding: 10px 0;
+  color: var(--accent-text);
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.edit-collection .stack {
+  margin-top: 8px;
+}
+
+/* viewer: a picture you uploaded has no Met page and nothing to save */
+#viewer-layout.picture :is(#save-box, #met-link, #hide) {
+  display: none;
+}
+
+/* already in this collection */
+#save[aria-pressed=true] {
+  color: var(--blue);
+  background: #fff;
+  box-shadow: inset 0 0 0 1px var(--blue);
+}
+
+/* ========== TOAST ========== */
+.toast {
+  position: fixed;
+  z-index: 10;
+  bottom: 24px;
+  left: 50%;
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 10px 10px 10px 20px;
+  color: #fff;
+  font-size: 15px;
+  background: #1d1d1fe6;
+  border-radius: 999px;
+  box-shadow: 0 12px 32px -12px #00000080;
+  transform: translateX(-50%);
+  animation: toast-in .35s var(--ease);
+}
+
+.toast:not(:has(button)) {
+  padding-right: 20px;
+}
+
+.toast button {
+  min-height: 36px;
+  padding: 6px 16px;
+  color: #fff;
+  font-weight: 600;
+  background: #ffffff26;
+}
+
+.toast button:hover {
+  background: #ffffff40;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 12px);
+  }
+}
+
+/* ========== REORDER ========== */
+/* owner tools on each card: move earlier, move later, remove. Shown on hover or keyboard focus. */
+.mini .mini-tools {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  display: flex;
+  gap: 4px;
+  opacity: 0;
+  transition: opacity .2s var(--ease), transform .4s var(--ease);
+}
+
+.mini:hover .mini-tools,
+.mini .mini-tools:focus-within {
+  opacity: 1;
+}
+
+.mini:hover .mini-tools {
+  transform: translateY(-4px);  /* rides up with the picture */
+}
+
+.mini .mini-tools button.danger {
+  color: var(--red);
+}
+
+@media (hover: none) {
+  .mini .mini-tools {
+    opacity: 1;
+  }
+}
+
+.mini[draggable=true] {
+  cursor: grab;
+}
+
+/* the card you're dragging: a faint gap where it will land */
+.mini.dragging {
+  opacity: .35;
+}
+
+.mini.dragging img {
+  box-shadow: none;
+  transform: none;
+}
+
+#account-body:has(> .mini-grid) > .hint {
+  font-size: 13px;
+}
+
+/* viewer: where this work is already saved */
+#saved-in {
+  margin: -8px 0 0;
+  color: var(--text-soft);
+  font-size: 13px;
+}
+
+#saved-in:empty {
+  display: none;
+}
+
+/* a page on its way (only shown when it takes more than a blink) */
+#account-body > .loading {
+  padding-top: 120px;
+  color: var(--text-soft);
+  text-align: center;
+  animation: rise .5s var(--ease) .1s both;
 }

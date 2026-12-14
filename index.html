@@ -5,12 +5,19 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Met Open Access viewer</title>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600&display=swap">
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
   <script src="zoom.js" defer></script>
 </head>
 
 <body>
+
+  <!-- 0. NAME OF THE GALLERY -->
+  <div id="brand">
+    <h1>Bleu Museum</h1>
+    <p>Open Access works from The Met</p>
+  </div>
 
   <!-- 1. TOP BAR: search, filters, buttons -->
   <header>
@@ -37,14 +44,16 @@
 
     <select id="sort" aria-label="Order">
       <option value="best">Best match</option>
+      <option value="foryou">For you</option>
       <option value="mix">Shuffled</option>
       <option value="old">Oldest first</option>
       <option value="new">Newest first</option>
     </select>
 
-    <button id="highlights" aria-pressed="true">Highlights only</button>
-    <button id="shuffle">Shuffle</button>
-    <button id="start-slideshow">Slideshow</button>
+    <button id="highlights" aria-pressed="true"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6-4.5-4.2 6.1-.7z"/></svg>Highlights only</button>
+    <button id="shuffle"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M16 4h4v4M4 20L20 4M20 16v4h-4M15 15l5 5M4 4l5 5"/></svg>Shuffle</button>
+    <button id="start-slideshow"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>Slideshow</button>
+    <button id="account-button">Log in</button>
   </header>
 
   <!-- 2. GRID: app.js fills it with art -->
@@ -61,28 +70,43 @@
         <div id="detail-status" role="status"></div>
 
         <div id="zoom-buttons">
-          <button id="zoom-out" aria-label="Zoom out">−</button>
+          <button id="zoom-out" aria-label="Zoom out"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 12h14"/></svg></button>
           <button id="zoom-level" title="Back to 100%">100%</button>
-          <button id="zoom-in" aria-label="Zoom in">+</button>
+          <button id="zoom-in" aria-label="Zoom in"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>
         </div>
       </div>
 
       <aside>
         <div class="buttons">
-          <button id="previous" aria-label="Previous work">←</button>
-          <button id="next" aria-label="Next work">→</button>
-          <button id="play" aria-pressed="false">Slideshow</button>
-          <button id="close">Close</button>
+          <div class="pair">
+            <button id="previous" aria-label="Previous work"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
+            <button id="next" aria-label="Next work"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+          </div>
+          <button id="play" aria-pressed="false"><svg class="when-off" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg><svg class="when-on" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 5v14M16 5v14"/></svg>Slideshow</button>
+          <button id="close" aria-label="Close" title="Close (Esc)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
 
         <h2 id="work-title"></h2>
         <p id="work-maker"></p>
+        <!-- app.js shows this when you are logged in -->
+        <div id="save-box" hidden>
+          <select id="save-to" aria-label="Collection"></select>
+          <button id="save">Save</button>
+        </div>
+        <p id="saved-in"></p>
+        <button id="hide" class="quiet" hidden>Not interested</button>
         <dl id="work-facts"></dl>
         <div id="other-views"></div>
-        <a id="met-link" target="_blank" rel="noopener">See it on metmuseum.org</a>
+        <a id="met-link" target="_blank" rel="noopener">See it on metmuseum.org <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg></a>
       </aside>
 
     </div>
+  </dialog>
+
+  <!-- 4. ACCOUNT: log in, profiles, collections (app.js fills it) -->
+  <dialog id="account" aria-label="Account">
+    <button id="account-close" aria-label="Close" title="Close (Esc)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <div id="account-body"></div>
   </dialog>
 
 </body>

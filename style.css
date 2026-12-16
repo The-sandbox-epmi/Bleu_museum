@@ -405,6 +405,12 @@ dialog[open] {
   height: 100%;
 }
 
+/* F: full screen takes the layout out of the dialog, so it needs the dialog's colours */
+#viewer-layout:fullscreen {
+  background: var(--stage);
+  color: var(--text);
+}
+
 #stage {
   position: relative;
   min-width: 0;
@@ -632,7 +638,8 @@ dd {
   object-fit: cover;
 }
 
-#met-link {
+#met-link,
+#full-image {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -643,8 +650,46 @@ dd {
   text-decoration: none;
 }
 
-#met-link:hover {
+#met-link:hover,
+#full-image:hover {
   text-decoration: underline;
+}
+
+/* settings: the "Not interested" list, folded away */
+.hidden-works summary {
+  width: fit-content;
+  padding: 8px 0;
+  color: var(--accent-text);
+  cursor: pointer;
+}
+
+.hidden-works ul {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+}
+
+.hidden-works li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: .5px solid var(--hair);
+}
+
+.session-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 24px;
+}
+
+#share-work,
+#login-to-save {
+  align-self: flex-start;
+  min-height: 32px;
+  font-size: 15px;
+  font-weight: 500;
 }
 
 #met-link svg {
@@ -1273,9 +1318,18 @@ button.open-work:hover img {
 }
 
 /* feed: why a work is in your feed */
-.label .reason {
+.label .reason,
+#work-reason {
   color: var(--accent-text);
   font-size: 13px;
+}
+
+#work-reason {
+  margin: -4px 0 0;
+}
+
+#work-reason:empty {
+  display: none;
 }
 
 #hide {
@@ -1336,6 +1390,37 @@ button.open-work:hover img {
 .taste p {
   margin: 0 0 10px;
   font-size: 13px;
+}
+
+/* recently opened: one row of small squares, scrolls sideways when there are many */
+.recent-row {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.recent-work {
+  flex: none;
+  width: 72px;
+  height: 72px;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+  border-radius: 10px;
+  background: var(--fill);
+}
+
+.recent-work img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform .3s var(--ease);
+}
+
+.recent-work:hover img {
+  transform: scale(1.06);
 }
 
 .chips {
@@ -1523,7 +1608,7 @@ button.quiet.add {
 }
 
 /* viewer: a picture you uploaded has no Met page and nothing to save */
-#viewer-layout.picture :is(#save-box, #met-link, #hide) {
+#viewer-layout.picture :is(#save-box, #met-link, #full-image, #hide, #share-work, #login-to-save) {
   display: none;
 }
 

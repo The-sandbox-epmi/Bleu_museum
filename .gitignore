@@ -1,4 +1,6 @@
 users.db
+users.db-wal
+users.db-shm
 met.db
 met.tmp
 __pycache__/

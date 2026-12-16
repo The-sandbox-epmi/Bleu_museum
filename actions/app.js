@@ -34,7 +34,7 @@ let current = -1;              // position of the work open in the viewer
 let direction = 1;             // 1 = forward, -1 = backward
 let slideTimer = null;         // null = slideshow is off
 let viewing = null;            // a collection's works while the viewer walks through it, else null (= the grid)
-let backTo = null;             // collection id to reopen when the viewer closes
+let backTo = null;             // the page to reopen when the viewer closes (a function), or null
 
 // The list the viewer walks through: a collection, or the grid's works.
 function shown() {
@@ -238,7 +238,10 @@ async function loadMore() {
 
     $('count').textContent = page.taste
       ? 'For you · because you like ' + page.taste.slice(0, 5).join(', ')
-      : total.toLocaleString() + (total === 1 ? ' work' : ' works');
+      : $('sort').value === 'foryou'  // nothing to learn from yet: a shuffle, and say how to change that
+        ? (me ? 'For you learns from what you open and save. For now, a shuffle.'
+              : 'Log in, and For you learns what you like. For now, a shuffle.')
+        : total.toLocaleString() + (total === 1 ? ' work' : ' works');
     $('message').textContent = endMessage();
   } catch {
     if (!isOld()) {
@@ -268,6 +271,7 @@ function loadIfNearBottom() {
 
 // Search again. The old results stay (dimmed) until the new ones arrive: no blank flash.
 function newSearch() {
+  rememberSearch();
   searchNumber++;
   searchAbort.abort();         // the old search's request is no longer needed
   searchAbort = new AbortController();
@@ -277,6 +281,24 @@ function newSearch() {
   total = 0;
   $('grid').classList.add('stale');
   loadMore();
+}
+
+// The search lives in the address (?q=cat&sort=old): a reload keeps it, and you can share it.
+// Only what differs from the start page is written.
+function rememberSearch() {
+  const params = new URLSearchParams();
+  if ($('search').value.trim()) params.set('q', $('search').value.trim());
+  if ($('department').value) params.set('dept', $('department').value);
+  if ($('era').value) params.set('era', $('era').value);
+  if ($('sort').value !== 'best') params.set('sort', $('sort').value);
+  if (!isOn($('highlights'))) params.set('hl', '0');
+  const query = params.toString();
+  history.replaceState(history.state, '', (query ? '?' + query : location.pathname) + location.hash);
+}
+
+// pick an option only if the menu has it (a select given an unknown value shows nothing)
+function choose(select, value) {
+  if ([...select.options].some(option => option.value === value)) select.value = value;
 }
 
 function clearGrid() {
@@ -296,9 +318,14 @@ async function openWork(position) {
   if (!work) return;
 
   current = position;
+  // every work has an address: the link opens it, and Back (a phone's too) closes the viewer
+  const hash = '#work/' + work.id;
   if (!$('viewer').open) {
     $('big-image').removeAttribute('src');  // fresh open: don't flash the last work you saw
     $('viewer').showModal();
+    if (location.hash !== hash) history.pushState(null, '', hash);
+  } else {
+    history.replaceState(null, '', hash);  // next / previous: one history entry for the whole visit
   }
 
   // the feed learns from what you open (not from the slideshow flipping by itself)
@@ -347,8 +374,10 @@ async function openWork(position) {
 }
 
 function showText(work) {
+  setTitle(short(work.title));
   $('work-title').textContent = work.title;
   $('work-maker').textContent = [makerOf(work), work.date].filter(Boolean).join(', ');
+  $('work-reason').textContent = work.reason || '';  // feed: why it's here
   $('met-link').href = 'https://www.metmuseum.org/art/collection/search/' + work.id;
 
   const facts = {
@@ -370,6 +399,7 @@ function showText(work) {
 function showBigImage(work, images) {
   const bigImage = $('big-image');
   bigImage.src = images.small;
+  $('full-image').href = images.large || images.small;  // the Met's works here are public domain: yours to keep
   if (!images.large) return;
 
   const stillHere = () => shown()[current] === work && bigImage.src === images.small;
@@ -432,6 +462,7 @@ function startSlideshow() {
   }, SLIDE_TIME);
   $('play').ariaPressed = 'true';
   $('viewer-layout').classList.add('slideshow');
+  keepScreenOn();
 }
 
 function stopSlideshow() {
@@ -439,7 +470,20 @@ function stopSlideshow() {
   slideTimer = null;
   $('play').ariaPressed = 'false';
   $('viewer-layout').classList.remove('slideshow');
+  wakeLock?.release().catch(() => {});
+  wakeLock = null;
 }
+
+// during a slideshow the screen stays on (where the browser allows it; nothing happens elsewhere)
+let wakeLock = null;
+async function keepScreenOn() {
+  wakeLock = await navigator.wakeLock?.request('screen').catch(() => null) ?? null;
+  if (!slideTimer) wakeLock?.release().catch(() => {});  // stopped while we were asking
+}
+// the browser drops the lock when you switch tabs: take it again when you come back
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && slideTimer) keepScreenOn();
+});
 
 
 // ========== 7. BUTTONS AND EVENTS ==========
@@ -449,7 +493,24 @@ let typingTimer;
 $('search').oninput = () => {
   clearTimeout(typingTimer);
   typingTimer = setTimeout(newSearch, TYPING_PAUSE);
+  suggestArtists();
 };
+
+// artists whose name matches what you type, in the search box's own drop-down (a <datalist>)
+let suggestAbort = new AbortController();
+async function suggestArtists() {
+  suggestAbort.abort();  // an older, slower answer must not replace this one
+  suggestAbort = new AbortController();
+  const text = $('search').value.trim();
+  const names = text.length < 2 ? [] : await getJSON('/api/suggest?q=' + encodeURIComponent(text), suggestAbort.signal)
+    .catch(() => null);
+  if (!names) return;  // stopped by a newer one, or the server is away: keep what's shown
+  $('suggestions').replaceChildren(...names.filter(name => name !== text).map(name => {
+    const option = make('option');
+    option.value = name;
+    return option;
+  }));
+}
 
 $('department').onchange = newSearch;
 $('era').onchange = newSearch;
@@ -484,18 +545,29 @@ $('play').onclick = () => {
 };
 
 $('viewer').onclose = () => {
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});  // closed with X while full screen
+  setTitle();
+  if (location.hash.startsWith('#work/')) history.replaceState(null, '', location.pathname + location.search);
   stopSlideshow();
   current = -1;
   viewing = null;
-  if (backTo) showCollection(backTo);  // came from a collection: go back to it
+  if (backTo) backTo();  // came from a collection or a profile: go back to it
   backTo = null;
 };
 
 $('viewer').onkeydown = event => {
-  if (event.target.matches('input, select, textarea')) return;
+  // with Cmd/Ctrl/Alt it's the browser's shortcut (Cmd+← = Back, Cmd+S = save the page), not ours
+  if (event.target.matches('input, select, textarea') || event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.key === 'ArrowRight') goTo(1);
   if (event.key === 'ArrowLeft') goTo(-1);
-  if (event.key.toLowerCase() === 's' && !$('save-box').hidden) $('save').click();  // S = save
+  // F = full screen (a slideshow on the big screen); Esc or F again to leave
+  if (event.key.toLowerCase() === 'f') {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else $('viewer-layout').requestFullscreen?.().catch(() => {});  // not the <dialog>: Chrome refuses dialogs
+  }
+  // S = save (not on your own pictures: nothing to save)
+  if (event.key.toLowerCase() === 's' && !$('save-box').hidden &&
+      !$('viewer-layout').classList.contains('picture')) $('save').click();
 };
 
 // "/" anywhere on the gallery: jump to the search box
@@ -522,15 +594,28 @@ async function fillDepartments() {
   }
 }
 
+// viewer: copy this work's link (its address is #work/id)
+const shareWork = shareButton(() => location.href, 'Copy the address bar');
+shareWork.id = 'share-work';
+shareWork.className = 'quiet';
+$('full-image').before(shareWork);
+
 $('grid').classList.add('masonry');
-fillDepartments().catch(() => {});   // the page still works without this menu
-loadMore();
+const linked = new URLSearchParams(location.search);  // a shared search, or this one before a reload
+$('search').value = linked.get('q') || '';
+choose($('era'), linked.get('era'));
+choose($('sort'), linked.get('sort'));
+if (linked.get('hl') === '0') $('highlights').ariaPressed = 'false';
+const departmentsReady = fillDepartments().catch(() => {});   // the page still works without this menu
+if (linked.has('dept')) departmentsReady.then(() => { choose($('department'), linked.get('dept')); loadMore(); });
+else loadMore();
 refreshMe().then(route).catch(() => {});
 
 
 // ========== 9. ACCOUNTS ==========
 
 const MAX_PICTURE = 5 * 1024 * 1024;   // same limit as the server
+const MAX_SIDE = 2400;                 // px, the long side of an uploaded picture: plenty for the viewer
 
 let me = null;                 // your profile when logged in, else null
 
@@ -547,9 +632,32 @@ async function post(url, body = {}) {
   return answer;
 }
 
-function postPicture(url, file) {
-  if (file.size > MAX_PICTURE) return Promise.reject(new Error('Pictures must be under 5 MB'));
-  return post(url, file);
+async function postPicture(url, file) {
+  const clean = await cleanPicture(file);
+  if (clean.size > MAX_PICTURE) throw new Error('Pictures must be under 5 MB');
+  return post(url, clean);
+}
+
+// Redraw a picture before it leaves the computer. That drops its hidden data (EXIF: the GPS
+// place, the camera, the time), keeps phone photos upright, and shrinks big ones under 5 MB.
+async function cleanPicture(file) {
+  const bitmap = await createImageBitmap(file).catch(() => null);  // upright, like the photo app shows it
+  if (!bitmap) return file;  // not a picture this browser can read: the server explains why not
+  const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
+  const canvas = make('canvas');
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  // PNG stays PNG (see-through parts); anything else (WebP, HEIC on Safari, GIF…) becomes JPEG
+  const type = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+  const context = canvas.getContext('2d');
+  if (type === 'image/jpeg') {
+    context.fillStyle = '#fff';  // JPEG has no see-through: white, not black, behind a transparent WebP
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  const blob = await new Promise(done => canvas.toBlob(done, type, 0.9));
+  return blob || file;
 }
 
 async function refreshMe() {
@@ -565,11 +673,19 @@ async function refreshMe() {
 // Every account page has its own address (#user/alice, #collection/3, #settings),
 // so you can share it, and the browser's Back button goes to the page before.
 
-function go(hash) {
+function go(hash, title) {
   if (location.hash !== hash) history.pushState(null, '', hash);
+  setTitle(title);  // the tab and the Back button's history menu name the page
+}
+
+function setTitle(name) {
+  document.title = name ? name + ' · Bleu Museum' : 'Bleu Museum';
 }
 
 function route() {
+  const work = location.hash.match(/^#work\/(\d+)$/);
+  if (work) return openLinkedWork(Number(work[1]));
+  if ($('viewer').open) $('viewer').close();  // Back from a work
   const match = location.hash.match(/^#(user|collection)\/(\w+)$/);
   if (match?.[1] === 'user') showProfile(match[2]);
   else if (match?.[1] === 'collection') showCollection(Number(match[2]));
@@ -578,6 +694,16 @@ function route() {
 }
 
 window.addEventListener('popstate', route);
+
+async function openLinkedWork(id) {
+  if ($('viewer').open && shown()[current]?.id === id) return;
+  try {
+    viewing = [await getJSON('/api/work/' + id)];
+    openWork(0);
+  } catch {
+    history.replaceState(null, '', location.pathname + location.search);  // no such work: just the gallery
+  }
+}
 
 // --- small builders ---
 
@@ -588,12 +714,12 @@ function miniAvatar(file) {
   return face;
 }
 
-// Copies the link; shows `fallback` (or the link) when there's no clipboard
+// Copies the link (a function = read it at click time); shows `fallback` (or the link) when there's no clipboard
 function shareButton(link, fallback = link) {
   const share = make('button', '', 'Share');
   share.onclick = async () => {
     try {
-      await navigator.clipboard.writeText(link);
+      await navigator.clipboard.writeText(typeof link === 'function' ? link() : link);
       share.textContent = 'Link copied ✓';
     } catch {
       share.textContent = fallback;
@@ -652,7 +778,9 @@ function makeForm(title, fields, buttonText, action) {
 
 // --- log in / sign up ---
 
-function showLogin() {
+// then = what to do once you're in (default: your profile)
+function showLogin(then = () => showProfile(me.username)) {
+  setTitle('Log in');
   const name = field('Username');
   const password = field('Password', 'password');
   name.input.autocomplete = 'username';
@@ -660,7 +788,7 @@ function showLogin() {
   const enter = async url => {
     await post(url, { username: name.input.value, password: password.input.value });
     await refreshMe();
-    showProfile(me.username);
+    then();
   };
 
   const form = makeForm('Log in', [name, password], 'Log in', () => enter('/api/login'));
@@ -698,14 +826,15 @@ async function showProfile(username) {
   names.append(make('h2', '', profile.display_name),
                make('p', 'soft', `@${profile.username} · joined ${monthYear(profile.joined)}`));
   head.append(avatar, names, statsLine(profile.collections));
-  if (profile.mine) head.append(profileActions(profile));
+  head.append(profileActions(profile));
 
   const parts = [head, make('p', 'bio', profile.bio || '')];
+  if (profile.mine && profile.recent?.length) parts.push(recentCard(profile.recent));
   if (profile.mine && profile.taste?.length) parts.push(tasteCard(profile.taste));
   parts.push(make('h3', '', profile.mine ? 'Your collections' : 'Collections'), collectionList(profile));
   if (profile.mine) parts.push(newCollectionButton());
   openAccount(...parts);
-  go('#user/' + profile.username);
+  go('#user/' + profile.username, profile.display_name);
 }
 
 // "2026-12-18 17:35:18" (UTC, from SQLite) -> "December 2026"
@@ -732,13 +861,44 @@ function statsLine(collections) {
 
 function profileActions(profile) {
   const row = make('div', 'profile-actions');
-  const edit = make('button', '', 'Edit profile');
-  edit.onclick = () => showSettings();
-  row.append(edit, shareButton(location.origin + '/#user/' + profile.username));
+  if (profile.mine) {
+    const edit = make('button', '', 'Edit profile');
+    edit.onclick = () => showSettings();
+    row.append(edit);
+  }
+  row.append(shareButton(location.origin + '/#user/' + profile.username));  // anyone can pass a profile on
   return row;
 }
 
 // What the For you feed thinks you like. Click one: search for it.
+// Only you: the works you opened last. Click one: the viewer, with Back to your profile.
+function recentCard(works) {
+  const card = make('div', 'taste');
+  card.append(make('p', 'soft', 'Recently opened'));
+  const row = make('div', 'recent-row');
+  for (const work of works) {
+    const button = make('button', 'recent-work');
+    button.title = work.title;
+    button.setAttribute('aria-label', 'Open ' + work.title);
+    const image = make('img');
+    image.alt = '';
+    getImages(work).then(images => {
+      if (images.small) image.src = images.small;
+      else button.remove();  // no picture any more
+    }).catch(() => {});
+    button.append(image);
+    button.onclick = () => {
+      viewing = works;
+      backTo = () => showProfile(me.username);
+      $('account').close();
+      openWork(works.indexOf(work));
+    };
+    row.append(button);
+  }
+  card.append(row);
+  return card;
+}
+
 function tasteCard(terms) {
   const card = make('div', 'taste');
   card.append(make('p', 'soft', 'The For you feed thinks you like'));
@@ -807,9 +967,9 @@ function showSettings() {
   const back = make('button', 'quiet', '← Your profile');
   back.onclick = () => showProfile(me.username);
   openAccount(back, make('h2', '', 'Settings'), editProfileForm(me), passwordForm(),
-              make('h3', '', 'Feed'), resetFeedButton(), make('h3', '', 'Session'), logoutButton(),
+              make('h3', '', 'Feed'), hiddenList(), resetFeedButton(), make('h3', '', 'Session'), logoutButton(),
               deleteAccountForm());
-  go('#settings');
+  go('#settings', 'Settings');
 }
 
 // A checkbox field: "Public" (others can see it on your profile)
@@ -837,10 +997,10 @@ function newCollectionForm() {
 function editProfileForm(profile) {
   const name = field('Display name', 'text', profile.display_name);
   const bio = field('Bio', 'textarea', profile.bio || '');
-  const avatar = field('Avatar (JPEG or PNG, under 5 MB)', 'file');
+  const avatar = field('Avatar', 'file');
   name.input.maxLength = 50;
   bio.input.maxLength = 500;
-  avatar.input.accept = 'image/jpeg,image/png';
+  avatar.input.accept = 'image/*';  // cleanPicture turns what the browser can read into JPEG or PNG
 
   // see the new picture before saving it
   const preview = make('img', 'avatar preview');
@@ -868,12 +1028,11 @@ function passwordForm() {
   const fresh = field('New password (8+ characters)', 'password');
   old.input.autocomplete = 'current-password';
   fresh.input.autocomplete = 'new-password';
-  const form = makeForm('Change password', [old, fresh], 'Change password', async () => {
+  return makeForm('Change password', [old, fresh], 'Change password', async () => {
     await post('/api/password', { old: old.input.value, new: fresh.input.value });
     old.input.value = fresh.input.value = '';
-    form.querySelector('.error').textContent = 'Done. Other devices are logged out.';
+    toast('Password changed. Other devices are logged out.');  // good news: not in the red error line
   });
-  return form;
 }
 
 function deleteAccountForm() {
@@ -884,15 +1043,55 @@ function deleteAccountForm() {
     await post('/api/account/delete', { password: password.input.value });
     await refreshMe();
     showLogin();
+    toast('Your account and everything in it are deleted');
   });
   form.querySelector('button').classList.add('danger');
   return form;
 }
 
+// "Not interested" works, each with a way back. Folded away: most people never need it.
+function hiddenList() {
+  const details = make('details', 'hidden-works');
+  const summary = make('summary', '', 'Works you said "Not interested" to');
+  const list = make('ul');
+  details.append(summary, list);
+  details.ontoggle = async () => {
+    if (!details.open || list.childElementCount) return;
+    let works;
+    try {
+      works = await getJSON('/api/hidden');
+    } catch {
+      return list.append(make('li', 'soft', 'Could not load them. Try again later.'));
+    }
+    if (!works.length) return list.append(make('li', 'soft', 'None. The feed shows you everything it finds.'));
+    for (const work of works) {
+      const item = make('li');
+      const back = make('button', 'quiet', 'Bring back');
+      back.onclick = async () => {
+        try {
+          await post('/api/unhide', { art_id: work.id });
+          item.remove();
+          toast(`“${short(work.title)}” can come back in your feed`);
+        } catch (problem) {
+          toast(problem.message);
+        }
+      };
+      item.append(make('span', '', short(work.title, 60)), back);
+      list.append(item);
+    }
+  };
+  return details;
+}
+
 function resetFeedButton() {
   const button = make('button', 'quiet', 'Reset my feed: forget what I opened and hid');
   button.onclick = async () => {
-    await post('/api/feed/reset');
+    if (!confirm('Forget every work you opened and every "Not interested"? Your collections stay.')) return;
+    try {
+      await post('/api/feed/reset');
+    } catch (problem) {
+      return toast(problem.message);
+    }
     button.textContent = 'Feed reset ✓';
     if ($('sort').value === 'foryou') newSearch();
   };
@@ -902,11 +1101,31 @@ function resetFeedButton() {
 function logoutButton() {
   const button = make('button', 'quiet', 'Log out');
   button.onclick = async () => {
-    await post('/api/logout');
+    try {
+      await post('/api/logout');
+      await refreshMe();
+    } catch (problem) {
+      return toast(problem.message);
+    }
+    showLogin();
+    toast('Logged out');
+  };
+  // someone else may be logged in as you (a shared computer, a stolen cookie): end every session
+  const everywhere = make('button', 'quiet', 'Log out everywhere');
+  everywhere.onclick = async () => {
+    if (!confirm('Log out on every device, this one too?')) return;
+    try {
+      await post('/api/logout/all');
+    } catch (problem) {
+      return toast(problem.message);
+    }
     await refreshMe();
     showLogin();
+    toast('Logged out everywhere');
   };
-  return button;
+  const row = make('div', 'session-buttons');
+  row.append(button, everywhere);
+  return row;
 }
 
 // --- one collection ---
@@ -918,7 +1137,7 @@ async function showCollection(id) {
   } catch {
     return openAccount(make('p', '', 'This collection is gone.'));
   }
-  go('#collection/' + id);
+  go('#collection/' + id, collection.name);
   const reload = () => showCollection(id);
 
   // everything in the owner's order, as viewer-ready works (pictures have their links already)
@@ -936,7 +1155,7 @@ async function showCollection(id) {
   const metWorks = everything.filter(work => !work.isPicture);
   const openAt = work => {
     viewing = everything;
-    backTo = id;
+    backTo = () => showCollection(id);
     $('account').close();
     openWork(everything.indexOf(work));
   };
@@ -975,7 +1194,9 @@ async function showCollection(id) {
 
   openAccount(owner, make('h2', '', collection.name), make('p', 'bio', collection.description || ''),
               make('p', 'collection-meta', meta.join(' · ')), actions,
-              ...(canMove ? [make('p', 'hint', 'Drag works to change their order. The first one is the cover.')] : []),
+              ...(canMove ? [make('p', 'hint', (matchMedia('(hover: none)').matches  // touch screens can't drag
+                ? 'Use ← → on a work to change the order.' : 'Drag works to change their order.') +
+                ' The first one is the cover.')] : []),
               grid, ...(collection.mine ? [dropZone(id, reload), editCollection(collection, reload)] : []));
 
   // the order you see on the wall becomes the order on the server (and in the viewer)
@@ -1125,10 +1346,10 @@ function dropZone(id, reload) {
   const zone = make('label', 'dropzone');
   const input = make('input');
   input.type = 'file';
-  input.accept = 'image/jpeg,image/png';
+  input.accept = 'image/*';
   input.multiple = true;
   const text = make('span', '', 'Drop your pictures here, or click to choose');
-  const hint = make('span', 'soft', 'JPEG or PNG, under 5 MB each');
+  const hint = make('span', 'soft', 'Photos and pictures. Big ones are made smaller, and their hidden data (like the GPS place) removed.');
   zone.append(input, text, hint);
 
   const upload = async files => {
@@ -1180,7 +1401,11 @@ function editCollection(collection, reload) {
   const remove = make('button', 'quiet danger', 'Delete this collection');
   remove.onclick = async () => {
     if (!confirm(`Delete “${collection.name}” and everything in it? This cannot be undone.`)) return;
-    await post(`/api/collections/${collection.id}/delete`);
+    try {
+      await post(`/api/collections/${collection.id}/delete`);
+    } catch (problem) {
+      return toast(problem.message);
+    }
     await refreshMe();
     showProfile(collection.username);
     toast(`Deleted “${short(collection.name)}”`);
@@ -1195,6 +1420,7 @@ function editCollection(collection, reload) {
 function fillSaveBox() {
   const chosen = $('save-to').value;
   $('save-box').hidden = !me;
+  $('login-to-save').hidden = Boolean(me);
   const options = (me ? me.collections : []).map(collection => {
     const option = make('option', '', collection.name);
     option.value = collection.id;
@@ -1250,6 +1476,8 @@ $('save-to').onchange = async () => {
 };
 
 $('save').onclick = async () => {
+  // no collection yet (a new account) or "+ New collection…" picked: make one, then save there
+  if ($('save-to').value === 'new') return $('save-to').onchange();
   const work = shown()[current];
   const cid = Number($('save-to').value);
   if (!work || !cid) return;
@@ -1267,8 +1495,8 @@ $('save').onclick = async () => {
   }
 };
 
-// A short message at the bottom, with an optional button (Undo). It goes in the open dialog,
-// because everything outside a modal dialog can't be clicked.
+// A short message at the bottom, with an optional button (Undo). It goes in the full-screen part or
+// the open dialog, because everything outside them can't be seen or clicked.
 let toastTimer = null;
 function toast(message, action) {
   document.querySelector('.toast')?.remove();
@@ -1279,17 +1507,30 @@ function toast(message, action) {
     const button = make('button', '', action.label);
     button.onclick = () => {
       box.remove();
-      action.run();
+      Promise.resolve(action.run()).catch(problem => toast(problem.message));  // an Undo that fails says so
     };
     box.append(button);
   }
-  const host = [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+  const host = document.fullscreenElement || [...document.querySelectorAll('dialog[open]')].pop() || document.body;
   host.append(box);
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => box.remove(), action ? 10000 : 5000);  // more time to reach Undo
 }
 
 // "Not interested": the feed hides this work and leans away from its artist and tags
+// logged out in the viewer: log in, then come straight back to this work, ready to save it
+$('login-to-save').onclick = () => {
+  const list = viewing;
+  const position = current;
+  backTo = null;  // closing the viewer must not reopen a collection over the login page
+  $('viewer').close();
+  showLogin(() => {
+    $('account').close();
+    viewing = list;
+    openWork(position);
+  });
+};
+
 $('hide').onclick = async () => {
   const work = shown()[current];
   if (!work) return;
@@ -1303,11 +1544,17 @@ $('hide').onclick = async () => {
   if (card) removeCard(card);
   else work.gone = true;
   goTo(1);
+  toast(`You won't see “${short(work.title)}” again`, {
+    label: 'Undo',
+    run: () => post('/api/unhide', { art_id: work.id }).then(() => toast('It can come back in your feed')),
+  });
 };
 
 $('account-button').onclick = () => (me ? showProfile(me.username) : showLogin());
 $('account-close').onclick = () => $('account').close();
 // closing the account page: the address goes back to the plain gallery
 $('account').addEventListener('close', () => {
+  if ($('viewer').open) return;  // opening a work from a collection: the viewer has the address and the tab now
   if (location.hash) history.pushState(null, '', location.pathname + location.search);
+  setTitle();
 });

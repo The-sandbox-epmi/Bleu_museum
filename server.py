@@ -1,5 +1,6 @@
 """Local Met art viewer.  Run:  python3 server.py  then open http://localhost:8765"""
 import functools
+import hashlib
 import json
 import math
 import re
@@ -11,7 +12,7 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -37,11 +38,13 @@ FILES = {
 slots = threading.Semaphore(10)  # stay polite with the Met API
 pool = ThreadPoolExecutor(10)    # looks up the works of one /api/images request side by side
 fails = {}  # "ip:1.2.3.4" or "user:alice" -> times of recent failed logins
-fails_lock = threading.Lock()
+signups = {}  # "1.2.3.4" -> times of recent signup tries
+fails_lock = threading.Lock()  # guards both
 MAX_FAILS = 5  # per minute, per address AND per username (so many addresses can't hammer one account)
+MAX_SIGNUPS = 10  # per hour, per address: no account farms, no guessing usernames through "already taken"
 # What the page may load. Blocks injected scripts, and other sites framing us (clickjacking).
-# blob: = a picture you picked, previewed before it's uploaded
-CSP = ("default-src 'self'; img-src 'self' blob: https://*.metmuseum.org; "
+# blob: = a picture you picked, previewed before it's uploaded; data: = the small SVG icons in style.css
+CSP = ("default-src 'self'; img-src 'self' blob: data: https://*.metmuseum.org; "
        "style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 LOGGED_OUT = "sid=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
@@ -175,12 +178,67 @@ def arts(ids):
     return [found[i] for i in ids if i in found]
 
 
+@contextmanager
+def denials_logged(uid, ip, path):
+    """A 404 inside: the collection or picture is missing or someone else's (the answer doesn't say
+    which). Logged, because many in a row means someone is trying other people's ids (IDOR)."""
+    try:
+        yield
+    except users_db.Bad as e:
+        if e.code == 404:
+            users_db.audit("not_owner_or_missing", users_db.username_of(uid), ip, path=path)
+        raise
+
+
+def audited_upload(save, uid, ip, *args):
+    """save(uid, *args), the picture last. A refused picture goes to the audit log with its first
+    bytes, so a script dressed up as a picture shows up there (3c3f706870 = "<?php")."""
+    try:
+        return save(uid, *args)
+    except users_db.Bad as e:
+        if e.code in (413, 415):
+            users_db.audit("upload_rejected", users_db.username_of(uid), ip, reason=str(e), head=args[-1][:8].hex())
+        raise
+
+
+@functools.lru_cache(maxsize=512)
+def suggest(text):
+    """Up to 8 artists whose name has these words (the last one may be half typed), most works first.
+    Name variants ("Katsushika Hokusai" and "Katsushika Hokusai 葛飾北斎") are offered once."""
+    words = re.findall(r"\w+", text.lower())[:5]
+    if not words or len(" ".join(words)) < 2:
+        return []
+    query = "artist : (" + " AND ".join([phrase(w) for w in words[:-1]] + [phrase(words[-1]) + "*"]) + ")"
+    with closing(connect()) as con:
+        rows = con.execute("""SELECT a.artist, count(*) AS n FROM fts JOIN art a ON a.id = fts.rowid
+                              WHERE fts MATCH ? AND a.artist <> ''
+                              GROUP BY a.artist ORDER BY n DESC LIMIT 30""", (query,)).fetchall()
+    names, seen = [], set()
+    # one person first ("Vincent van Gogh"), joint credits ("Philips Galle, Jan van der Straet…") only to fill up
+    for artist, _ in sorted(rows, key=lambda r: ", " in r[0]):
+        # "Teisai Hokuba 蹄斎北馬" -> "Teisai Hokuba": the name in another script at the end goes (search finds both)
+        name = re.sub(r"\s+[^\u0000-\u024f\s]+$", "", artist) or artist
+        if name.lower() not in seen:
+            seen.add(name.lower())
+            names.append(name)
+    return names[:8]
+
+
 def art_id_of(f):
     """The form's art_id, if it's a work in met.db."""
     art_id = f.get("art_id")
     if type(art_id) is not int or not arts([art_id]):
         raise users_db.Bad(400, "No such artwork")
     return art_id
+
+
+def recent_times(store, key, window):
+    """store[key]'s times from the last `window` seconds. Forgets keys with nothing that recent,
+    so the dict can't grow forever. Call it holding fails_lock."""
+    cutoff = time.time() - window
+    for k in [k for k, times in store.items() if times[-1] < cutoff]:
+        del store[k]
+    return [t for t in store.get(key, []) if t > cutoff]
 
 
 def phrase(term):
@@ -227,6 +285,15 @@ def taste(weighted):
     return chosen[:FEED_TERMS]
 
 
+def same_work(w):
+    """(artist, title up to its first "(", "," or ";"): the same for two prints of one work, whose
+    full titles often differ ("..., or The Great Wave" / "..., also known as The Great Wave").
+    None without an artist, so a hundred anonymous "Bowl"s don't count as one."""
+    if not w["artist"]:
+        return None
+    return w["artist"], re.split(r"[(,;]", w["title"], maxsplit=1)[0].strip().lower()
+
+
 def favourite_departments(weighted, top=2):
     score = Counter()
     for work, weight in weighted:
@@ -258,6 +325,13 @@ def feed(p, uid):
                   TASTE_PER_PAGE, page * TASTE_PER_PAGE)
     surprise = search({**p, "sort": ["mix"]}, None, skip, limit=EXPLORE_PER_PAGE,
                       offset=page * EXPLORE_PER_PAGE, count=False)
+    last_page = len(mine["items"]) < TASTE_PER_PAGE
+    # another print of a work you saved or hid (the Met has several Great Waves) is the same work to you
+    # shortcut: dropped after the query, so a page can have a few less; a "work group" column would be exact
+    known = set(skip)
+    twins = {same_work(w) for w, _ in weighted if w["id"] in known} - {None}
+    for result in (mine, surprise):
+        result["items"] = [w for w in result["items"] if same_work(w) not in twins]
     for w in mine["items"]:
         r = reason(w, terms)
         w["reason"] = f"Because you like {r}" if r else None
@@ -271,7 +345,7 @@ def feed(p, uid):
         items.append(w)
         if i % 4 == 3 and extra:
             items.append(extra.pop(0))
-    if len(mine["items"]) < TASTE_PER_PAGE:
+    if last_page:
         items += extra  # last page of matches: keep the surprises, then stop
     # the page counts in steps of PAGE, so "total" is in the same unit (number of pages x PAGE)
     pages = math.ceil(mine["total"] / TASTE_PER_PAGE)
@@ -298,6 +372,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")  # browser must not guess another type
         self.send_header("Content-Security-Policy", CSP)
         self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")  # never needed
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")  # a page we open (the Met) can't reach back
         if kind == "application/json":
             self.send_header("Cache-Control", "no-store")  # answers can hold private data
         for name, value in headers:
@@ -321,7 +397,7 @@ class Handler(BaseHTTPRequestHandler):
         u = urlparse(self.path)
         self.cookie = None  # a route sets this to log someone in or out
         try:
-            uid = users_db.user_of(self.token()) if u.path.startswith("/api/") else None  # files are the same for everyone
+            uid = None if u.path in FILES else users_db.user_of(self.token())  # app files are the same for everyone
             out = route(u, uid)
             if out is not SENT:
                 headers = [("Set-Cookie", self.cookie)] if self.cookie else []
@@ -345,14 +421,25 @@ class Handler(BaseHTTPRequestHandler):
     def get(self, u, uid):
         if u.path in FILES:
             name, kind = FILES[u.path]
-            self.send(200, (build_db.ROOT / name).read_bytes(), kind)
+            body = (build_db.ROOT / name).read_bytes()
+            # the browser asks again every time ("no-cache") and gets a tiny 304 if nothing changed,
+            # so an update to app.js or style.css shows at the next reload, never a stale copy
+            tag = '"' + hashlib.sha256(body).hexdigest()[:16] + '"'
+            if self.headers.get("If-None-Match") == tag:
+                self.send_response(304)
+                self.send_header("ETag", tag)
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+            else:
+                self.send(200, body, kind, [("ETag", tag), ("Cache-Control", "no-cache")])
             return SENT
         # only names we made ourselves (32 hex + .jpg/.png): no "../" tricks possible
         if m := re.fullmatch(r"/uploads/([0-9a-f]{32})\.(jpg|png)", u.path):
             file = users_db.UPLOADS / f"{m[1]}.{m[2]}"
-            if not file.exists():
+            if not file.exists() or not users_db.can_see_file(file.name, uid):  # 404 either way: nothing revealed
                 raise users_db.Bad(404, "not found")
-            self.send(200, file.read_bytes(), "image/jpeg" if m[2] == "jpg" else "image/png")
+            self.send(200, file.read_bytes(), "image/jpeg" if m[2] == "jpg" else "image/png",
+                      [("Cache-Control", "private, max-age=31536000, immutable")])  # a name is never reused
             return SENT
         if u.path == "/api/search":
             p = parse_qs(u.query)
@@ -361,16 +448,27 @@ class Handler(BaseHTTPRequestHandler):
             text = parse_qs(u.query).get("ids", [""])[0]
             ids = [int(x) for x in text.split(",") if re.fullmatch(r"\d{1,9}", x)]
             return images(list(dict.fromkeys(ids))[:MAX_IDS])
+        if u.path == "/api/suggest":
+            return suggest(parse_qs(u.query).get("q", [""])[0][:60])
         if u.path == "/api/departments":
             return departments()
+        if m := re.fullmatch(r"/api/work/(\d{1,9})", u.path):
+            if found := arts([int(m[1])]):
+                return found[0]
+            raise users_db.Bad(404, "No such artwork")
         if m := re.fullmatch(r"/api/image/(\d{1,9})", u.path):
             return image(int(m[1]))
         if u.path == "/api/me":
             return uid and users_db.me(uid)  # null when logged out
+        if u.path == "/api/hidden":  # your "Not interested" works (only yours)
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            return arts(users_db.hidden_works(uid))
         if m := re.fullmatch(r"/api/profile/(\w{3,20})", u.path):
             out = users_db.profile(m[1], uid)
-            if out["mine"]:  # only you see what the feed thinks you like
+            if out["mine"]:  # only you see what the feed thinks you like, and what you opened
                 out["taste"] = my_taste(uid)[0]
+                out["recent"] = arts(users_db.recent_views(uid))
             return out
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
             c = users_db.collection(int(m[1]), uid)
@@ -385,7 +483,8 @@ class Handler(BaseHTTPRequestHandler):
         size = self.headers.get("Content-Length", "0")
         size = int(size) if size.isdigit() else 0
         if size > users_db.MAX_UPLOAD:
-            raise users_db.Bad(413, "Pictures must be under 5 MB")
+            raise users_db.Bad(413, "Pictures must be under 5 MB" if u.path.endswith(("/pics", "/avatar"))
+                               else "Request too big")
         body = self.rfile.read(size)
 
         def form():
@@ -400,6 +499,13 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_address[0]
         if u.path == "/api/signup":
             f = form()
+            with fails_lock:
+                tries = recent_times(signups, ip, 3600)
+                if len(tries) < MAX_SIGNUPS:
+                    signups[ip] = tries + [time.time()]
+            if len(tries) >= MAX_SIGNUPS:
+                users_db.audit("signup_throttled", str(f.get("username"))[:40], ip)
+                raise users_db.Bad(429, "Too many new accounts from here: try again in an hour")
             self.log_in(users_db.signup(f.get("username"), f.get("password")))
             users_db.audit("signup", f["username"], ip)
             return {"ok": True}
@@ -408,9 +514,7 @@ class Handler(BaseHTTPRequestHandler):
             name = str(f.get("username"))[:40]
             keys = ["ip:" + ip, "user:" + name.lower()]
             with fails_lock:
-                for k in [k for k, times in fails.items() if times[-1] < time.time() - 60]:
-                    del fails[k]  # all older than a minute: forget it, so the dict can't grow forever
-                recent = {k: [t for t in fails.get(k, []) if t > time.time() - 60] for k in keys}
+                recent = {k: recent_times(fails, k, 60) for k in keys}
             if any(len(r) >= MAX_FAILS for r in recent.values()):
                 users_db.audit("login_throttled", name, ip)
                 raise users_db.Bad(429, "Too many tries: wait a minute")
@@ -436,12 +540,17 @@ class Handler(BaseHTTPRequestHandler):
 
         if not uid:  # everything below needs an account
             raise users_db.Bad(401, "Log in first")
+        if u.path == "/api/logout/all":
+            users_db.logout_everywhere(uid)
+            self.cookie = LOGGED_OUT
+            users_db.audit("logout_everywhere", users_db.username_of(uid), ip)
+            return {"ok": True}
         if u.path == "/api/profile":
             f = form()
             users_db.update_profile(uid, f.get("display_name"), f.get("bio"))
             return {"ok": True}
         if u.path == "/api/avatar":
-            return {"avatar": users_db.set_avatar(uid, body)}
+            return {"avatar": audited_upload(users_db.set_avatar, uid, ip, body)}
         if u.path == "/api/password":
             f = form()
             name = users_db.username_of(uid)
@@ -462,9 +571,10 @@ class Handler(BaseHTTPRequestHandler):
             users_db.audit("account_deleted", name, ip)
             self.cookie = LOGGED_OUT
             return {"ok": True}
-        if u.path in ("/api/view", "/api/hide"):
+        if u.path in ("/api/view", "/api/hide", "/api/unhide"):
             art_id = art_id_of(form())
-            (users_db.record_view if u.path == "/api/view" else users_db.hide)(uid, art_id)
+            {"/api/view": users_db.record_view, "/api/hide": users_db.hide,
+             "/api/unhide": users_db.unhide}[u.path](uid, art_id)
             return {"ok": True}
         if u.path == "/api/feed/reset":
             users_db.reset_feed(uid)
@@ -473,31 +583,32 @@ class Handler(BaseHTTPRequestHandler):
             f = form()
             return {"id": users_db.create_collection(uid, f.get("name"), f.get("description"),
                                                      f.get("public", True))}
-        if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|order)", u.path):
-            cid, action = int(m[1]), m[2]
-            if action == "delete":
-                users_db.delete_collection(uid, cid)
-            elif action == "edit":
-                f = form()
-                users_db.update_collection(uid, cid, f.get("name"), f.get("description"), f.get("public"))
-            elif action == "pics":
-                users_db.add_pic(uid, cid, body)
-            elif action == "order":
-                users_db.reorder(uid, cid, form().get("order"))
-            else:
-                f = form()
-                art_id = art_id_of(f)
-                if action == "art":
-                    users_db.add_art(uid, cid, art_id, f.get("position"))
+        with denials_logged(uid, ip, u.path):  # someone else's collection or picture answers 404
+            if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|order)", u.path):
+                cid, action = int(m[1]), m[2]
+                if action == "delete":
+                    users_db.delete_collection(uid, cid)
+                elif action == "edit":
+                    f = form()
+                    users_db.update_collection(uid, cid, f.get("name"), f.get("description"), f.get("public"))
+                elif action == "pics":
+                    audited_upload(users_db.add_pic, uid, ip, cid, body)
+                elif action == "order":
+                    users_db.reorder(uid, cid, form().get("order"))
                 else:
-                    users_db.remove_art(uid, cid, art_id)
-            return {"ok": True}
-        if m := re.fullmatch(r"/api/pics/(\d{1,9})/(delete|caption)", u.path):
-            if m[2] == "delete":
-                users_db.delete_pic(uid, int(m[1]))
-            else:
-                users_db.caption_pic(uid, int(m[1]), form().get("title"))
-            return {"ok": True}
+                    f = form()
+                    art_id = art_id_of(f)
+                    if action == "art":
+                        users_db.add_art(uid, cid, art_id, f.get("position"))
+                    else:
+                        users_db.remove_art(uid, cid, art_id)
+                return {"ok": True}
+            if m := re.fullmatch(r"/api/pics/(\d{1,9})/(delete|caption)", u.path):
+                if m[2] == "delete":
+                    users_db.delete_pic(uid, int(m[1]))
+                else:
+                    users_db.caption_pic(uid, int(m[1]), form().get("title"))
+                return {"ok": True}
         raise users_db.Bad(404, "not found")
 
     def log_in(self, token):

@@ -5,6 +5,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,8 +14,12 @@ ROOT = Path(__file__).resolve().parent
 DB_PATH = ROOT / "users.db"
 UPLOADS = ROOT / "uploads"
 AUDIT_LOG = ROOT / "logs" / "auth.log"  # one JSON object per line: easy to feed to Wazuh / any SIEM
+AUDIT_MAX = 10 * 1024 * 1024  # then auth.log becomes auth.log.1 (one old file kept): a flood can't fill the disk
+audit_lock = threading.Lock()
 SESSION_DAYS = 30
 MAX_UPLOAD = 5 * 1024 * 1024  # 5 MB
+MAX_PICS = 500         # per account: with 5 MB each, one account can't fill the disk
+MAX_COLLECTIONS = 200  # per account
 # feed: how much each signal says about your taste
 SAVE_WEIGHT = 3     # you saved it in a collection
 VIEW_WEIGHT = 1     # you opened it (counted up to 3 times)
@@ -107,6 +112,7 @@ def connect():
 def init():
     """Create the tables if they don't exist yet. Safe to run every time the server starts."""
     con = connect()
+    con.execute("PRAGMA journal_mode = WAL")  # reads don't wait for writes (every opened work is a write); kept in the file
     con.executescript(schema)
     # IF NOT EXISTS never changes an old table, so new columns are added by hand
     columns = lambda table: {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
@@ -172,8 +178,11 @@ def audit(event, username, ip, **extra):
     AUDIT_LOG.parent.mkdir(exist_ok=True)
     line = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "event": event, "user": username, "ip": ip, **extra}
-    with open(AUDIT_LOG, "a") as f:
-        f.write(json.dumps(line) + "\n")
+    with audit_lock:
+        if AUDIT_LOG.exists() and AUDIT_LOG.stat().st_size > AUDIT_MAX:
+            AUDIT_LOG.replace(AUDIT_LOG.with_name(AUDIT_LOG.name + ".1"))
+        with open(AUDIT_LOG, "a") as f:
+            f.write(json.dumps(line) + "\n")  # JSON escapes newlines: a username can't fake a log line
 
 
 # ---------- 2. Sign up, log in ----------
@@ -186,9 +195,20 @@ def hash_pw(password, salt):
 DUMMY_SALT = os.urandom(16)
 
 
-def check_new_password(password):
+# what credential-stuffing lists try first (all 8+ characters, so the length rule alone lets them in)
+COMMON_PASSWORDS = {
+    "password", "password1", "password12", "password123", "passw0rd", "12345678", "123456789",
+    "1234567890", "87654321", "11111111", "00000000", "qwertyuiop", "qwerty123", "qwerty12",
+    "azertyuiop", "azerty123", "motdepasse", "1q2w3e4r", "1qaz2wsx", "abcdefgh", "abc12345",
+    "iloveyou", "sunshine", "princess", "football", "baseball", "welcome1", "admin123", "letmein1",
+}
+
+
+def check_new_password(password, username=""):
     if not isinstance(password, str) or not 8 <= len(password) <= 200:
         raise Bad(400, "Password: 8 to 200 characters")
+    if password.lower() in COMMON_PASSWORDS or password.lower() == username.lower():
+        raise Bad(400, "That password is too easy to guess: pick another")
 
 
 def password_ok(con, uid, password):
@@ -201,7 +221,7 @@ def signup(username, password):
     """Make an account + its profile. Returns a session token."""
     if not isinstance(username, str) or not re.fullmatch(r"[A-Za-z0-9_]{3,20}", username):
         raise Bad(400, "Username: 3 to 20 letters, numbers or _")
-    check_new_password(password)
+    check_new_password(password, username)
     salt = os.urandom(16)
     with closing(connect()) as con, con:
         try:
@@ -255,6 +275,12 @@ def logout(token):
     if token:
         with closing(connect()) as con, con:
             con.execute("DELETE FROM sessions WHERE token = ?", (token_hash(token),))
+
+
+def logout_everywhere(uid):
+    """End every session of this user: every device, this one too."""
+    with closing(connect()) as con, con:
+        con.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
 
 
 def username_of(uid):
@@ -324,15 +350,17 @@ def profile(username, viewer):
 
 
 def me(uid):
-    """Your profile + saved: {art id: [ids of your collections it's in]} (the viewer's Save button uses it)."""
-    username = username_of(uid)
+    """Just what the page keeps about you: names, avatar, your collections (for the Save menu)
+    and saved: {art id: [ids of your collections it's in]}. Asked often, so no covers or counts."""
     with closing(connect()) as con:
-        saved = {}
+        out = dict(con.execute("""SELECT u.username, p.display_name, p.avatar FROM users u
+                                  JOIN profiles p ON p.user_id = u.id WHERE u.id = ?""", (uid,)).fetchone())
+        out["collections"] = [dict(c) for c in con.execute(
+            "SELECT id, name FROM collections WHERE user_id = ? ORDER BY created, id", (uid,))]
+        out["saved"] = {}
         for art, cid in con.execute("""SELECT i.art_id, i.collection_id FROM collection_items i
                                        JOIN collections c ON c.id = i.collection_id WHERE c.user_id = ?""", (uid,)):
-            saved.setdefault(str(art), []).append(cid)
-    out = profile(username, uid)
-    out["saved"] = saved
+            out["saved"].setdefault(str(art), []).append(cid)
     return out
 
 
@@ -350,10 +378,46 @@ def save_upload(data):
     ext = next((e for magic, e in KINDS.items() if data.startswith(magic)), None)
     if not ext:
         raise Bad(415, "Only JPEG or PNG pictures")
+    data = (strip_jpeg if ext == ".jpg" else strip_png)(data)
     UPLOADS.mkdir(exist_ok=True)
     name = secrets.token_hex(16) + ext  # random: users never choose a path on our disk
     (UPLOADS / name).write_bytes(data)
     return name
+
+
+# Photos carry hidden data (EXIF: the GPS place, the camera, the time) that anyone viewing
+# the picture could read. The page already redraws pictures without it; this is the backstop.
+# A block we can't read ends the cleaning and the rest is kept as it is (nothing gets lost).
+
+def strip_jpeg(data):
+    """Drop APP1 (EXIF, XMP), APP13 (IPTC) and comment blocks, up to where the pixels start."""
+    out, i = bytearray(data[:2]), 2
+    while i + 4 <= len(data) and data[i] == 0xFF and data[i + 1] != 0xDA:  # DA = start of pixels
+        size = 2 + int.from_bytes(data[i + 2:i + 4], "big")
+        if data[i + 1] not in (0xE1, 0xED, 0xFE):
+            out += data[i:i + size]
+        i += size
+    return bytes(out + data[i:])
+
+
+def strip_png(data):
+    """Drop the eXIf, text and time chunks."""
+    out, i = bytearray(data[:8]), 8
+    while i + 12 <= len(data):
+        size = 12 + int.from_bytes(data[i:i + 4], "big")  # length + type + data + crc
+        if data[i + 4:i + 8] not in (b"eXIf", b"tEXt", b"iTXt", b"zTXt", b"tIME"):
+            out += data[i:i + size]
+        i += size
+    return bytes(out + data[i:])
+
+
+def can_see_file(name, viewer):
+    """A picture in a private collection is only for its owner, like the collection itself.
+    Avatars and pictures in public collections are for everyone."""
+    with closing(connect()) as con:
+        row = con.execute("""SELECT c.public, c.user_id FROM pics p JOIN collections c ON c.id = p.collection_id
+                             WHERE p.filename = ?""", (name,)).fetchone()
+    return not row or row["public"] or row["user_id"] == viewer
 
 
 def remove_file(name):
@@ -382,6 +446,8 @@ def create_collection(uid, name, description, public=True):
     name = text(name, "Name", 1, 60)
     description = text(description or "", "Description", 0, 300)
     with closing(connect()) as con, con:
+        if con.execute("SELECT count(*) FROM collections WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_COLLECTIONS:
+            raise Bad(403, f"You have {MAX_COLLECTIONS} collections, the most there can be: delete one first")
         try:
             return con.execute("INSERT INTO collections (user_id, name, description, public) VALUES (?, ?, ?, ?)",
                                (uid, name, description, int(bool(public)))).lastrowid
@@ -467,9 +533,28 @@ def record_view(uid, art_id):
                         (uid, uid, MAX_VIEWS))
 
 
+def recent_views(uid, limit=12):
+    """The works you opened last, newest first (your profile shows them; only you)."""
+    with closing(connect()) as con:
+        return [r[0] for r in con.execute("SELECT art_id FROM views WHERE user_id = ? ORDER BY seen DESC LIMIT ?",
+                                          (uid, limit))]
+
+
 def hide(uid, art_id):
     with closing(connect()) as con, con:
         con.execute("INSERT OR IGNORE INTO hidden (user_id, art_id) VALUES (?, ?)", (uid, art_id))
+
+
+def hidden_works(uid):
+    """Art ids you marked "Not interested", newest first."""
+    with closing(connect()) as con:
+        return [r[0] for r in con.execute("SELECT art_id FROM hidden WHERE user_id = ? ORDER BY added DESC, rowid DESC",
+                                          (uid,))]
+
+
+def unhide(uid, art_id):
+    with closing(connect()) as con, con:
+        con.execute("DELETE FROM hidden WHERE user_id = ? AND art_id = ?", (uid, art_id))
 
 
 def reset_feed(uid):
@@ -500,7 +585,8 @@ def signals(uid):
         add(art, VIEW_WEIGHT * min(count, 3), days)
     for art in hidden:
         add(art, -HIDE_WEIGHT)
-    skip = sorted({art for art, _ in saved} | set(hidden))  # already yours, or you said no
+    # already yours, already seen, or you said no: the feed shows you new things
+    skip = sorted({art for art, _ in saved} | {art for art, *_ in views} | set(hidden))
     return weights, skip
 
 
@@ -515,6 +601,10 @@ def remove_art(uid, cid, art_id):
 def add_pic(uid, cid, data):
     with closing(connect()) as con, con:
         owned(con, uid, cid)  # check before writing anything to disk
+        mine = con.execute("""SELECT count(*) FROM pics p JOIN collections c ON c.id = p.collection_id
+                              WHERE c.user_id = ?""", (uid,)).fetchone()[0]
+        if mine >= MAX_PICS:
+            raise Bad(403, f"You have {MAX_PICS} pictures, the most there can be: delete some first")
     name = save_upload(data)
     try:
         with closing(connect()) as con, con:

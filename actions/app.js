@@ -15,14 +15,15 @@ const SLIDE_TIME = 8000;       // milliseconds per slide
 const TYPING_PAUSE = 300;      // wait this long after typing before searching
 const LOAD_AHEAD = 900;        // pixels before the bottom where we load more
 const MAX_OTHER_VIEWS = 11;
-const MAX_LOOKUPS = 4;         // browsers allow 6 requests at once: keep some free for searching
+const BATCH_SIZE = 10;         // most works per /api/images request: small = images appear sooner
+const BATCH_WAIT = 30;         // milliseconds to wait for more works before sending
 
 let works = [];                // every work loaded so far
 let offset = 0;                // where the next page starts
 let total = 0;                 // how many works match the search
 let loading = false;
-let waitingCards = [];         // cards waiting for their image
-let lookups = 0;               // image lookups running now
+let waitingIds = new Map();    // work id -> list of {resolve, reject} waiting for its images
+let batchTimer = null;         // null = no batch is scheduled
 let searchNumber = 0;          // goes up at each new search, to ignore old answers
 let seed = newSeed();          // same seed = same shuffle order
 
@@ -64,9 +65,17 @@ function isOn(button) {
 }
 
 // Find the image links of a work. Asked once, then remembered in work.images.
+// The work waits in waitingIds; sendBatch() asks for all the waiting works at once.
 function getImages(work) {
   if (!work.images) {
-    work.images = getJSON('/api/image/' + work.id).catch(error => {
+    work.images = new Promise((resolve, reject) => {
+      // save resolve/reject: sendBatch() calls them later, when the answer is here
+      if (!waitingIds.has(work.id)) waitingIds.set(work.id, []);
+      waitingIds.get(work.id).push({ resolve, reject });
+
+      if (waitingIds.size >= BATCH_SIZE) sendBatch();                      // full: send now
+      else if (!batchTimer) batchTimer = setTimeout(sendBatch, BATCH_WAIT); // else soon
+    }).catch(error => {
       work.images = null;      // failed: allow another try later
       throw error;
     });
@@ -74,18 +83,38 @@ function getImages(work) {
   return work.images;
 }
 
+// Ask the server for every waiting work in ONE request, then answer each one.
+async function sendBatch() {
+  clearTimeout(batchTimer);
+  batchTimer = null;
+  const batch = waitingIds;
+  waitingIds = new Map();      // the next works start a new list
+
+  let answer = {};
+  try {
+    answer = await getJSON('/api/images?ids=' + [...batch.keys()].join(','));
+  } catch {
+    // the whole request failed: every work below gets rejected
+  }
+  for (const [id, askers] of batch) {
+    for (const asker of askers) {
+      if (answer[id]) asker.resolve(answer[id]);       // found: the buzzer rings
+      else asker.reject(new Error('no image info'));   // null (Met failed) or missing
+    }
+  }
+}
+
 
 // ========== 3. GRID ==========
 
 // Load a card's image only when the card gets close to the screen.
-const cardWatcher = new IntersectionObserver(entries => {
-  for (const entry of entries) {
-    if (!entry.isIntersecting) continue;
-    cardWatcher.unobserve(entry.target);
-    waitingCards.push(entry.target);
-  }
-  startLookups();
-}, { rootMargin: '500px' });
+  const cardWatcher = new IntersectionObserver(entries => {
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        cardWatcher.unobserve(entry.target);
+        showCardImage(entry.target);
+      }
+    }, { rootMargin: '500px' });
 
 function addCard(work) {
   const card = make('button', 'work');
@@ -106,17 +135,6 @@ function addCard(work) {
   cardWatcher.observe(card);
 }
 
-// Fill the waiting cards, a few at a time.
-function startLookups() {
-  while (lookups < MAX_LOOKUPS && waitingCards.length > 0) {
-    const card = waitingCards.shift();
-    lookups++;
-    showCardImage(card).finally(() => {
-      lookups--;
-      startLookups();
-    });
-  }
-}
 
 async function showCardImage(card) {
   const frame = card.querySelector('.frame');
@@ -214,7 +232,6 @@ function newSearch() {
   works = [];
   offset = 0;
   total = 0;
-  waitingCards = [];
   cardWatcher.disconnect();
   $('grid').replaceChildren();
   window.scrollTo(0, 0);

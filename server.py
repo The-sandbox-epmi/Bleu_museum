@@ -6,6 +6,7 @@ import sys
 import threading
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -13,15 +14,17 @@ import build_db
 
 PORT = 8765
 PAGE = 40
+MAX_IDS = 60  # most works one /api/images request may ask for
 API = "https://collectionapi.metmuseum.org/public/collection/v1/objects/{}"
 # the only files the browser may ask for
 FILES = {
     "/": ("index.html", "text/html"),
     "/style.css": ("style.css", "text/css"),
-    "/app.js": ("app.js", "text/javascript"),
-    "/zoom.js": ("zoom.js", "text/javascript"),
+    "/app.js": ("actions/app.js", "text/javascript"),
+    "/zoom.js": ("actions/zoom.js", "text/javascript"),
 }
 slots = threading.Semaphore(10)  # stay polite with the Met API
+pool = ThreadPoolExecutor(10)    # looks up the works of one /api/images request side by side
 
 
 def connect():
@@ -107,6 +110,18 @@ def image(oid):
         con.close()#important
 
 
+def images(ids):
+    """Image links of many works: {"id": {...}}, or {"id": None} if that one failed."""
+    def one(oid):
+        try:
+            return image(oid)
+        except Exception as e:  # one failed work must not lose the others
+            print("error: image", oid, e, file=sys.stderr)
+            return None
+    # pool.map runs one() on every id at the same time, and gives the answers back in order
+    return dict(zip(map(str, ids), pool.map(one, ids)))
+
+
 class Handler(BaseHTTPRequestHandler):
     def send(self, code, body, kind="application/json"):
         self.send_response(code)
@@ -123,6 +138,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, (build_db.ROOT / name).read_bytes(), kind)
             if u.path == "/api/search":
                 out = search(parse_qs(u.query))
+            elif u.path == "/api/images":
+                text = parse_qs(u.query).get("ids", [""])[0]
+                ids = [int(x) for x in text.split(",") if re.fullmatch(r"\d{1,9}", x)]
+                out = images(list(dict.fromkeys(ids))[:MAX_IDS])
             elif u.path == "/api/departments":
                 out = departments()
             elif m := re.fullmatch(r"/api/image/(\d{1,9})", u.path):

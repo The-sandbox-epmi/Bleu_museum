@@ -16,10 +16,14 @@ UPLOADS = ROOT / "uploads"
 AUDIT_LOG = ROOT / "logs" / "auth.log"  # one JSON object per line: easy to feed to Wazuh / any SIEM
 AUDIT_MAX = 10 * 1024 * 1024  # then auth.log becomes auth.log.1 (one old file kept): a flood can't fill the disk
 audit_lock = threading.Lock()
+upload_lock = threading.Lock()  # one upload at a time: see add_pic and set_avatar
+request = threading.local()  # the HTTP request this thread is answering: server.py puts its ip and User-Agent here
 SESSION_DAYS = 30
+MAX_SESSIONS = 20  # devices logged in at once, per account: the oldest is logged out
 MAX_UPLOAD = 5 * 1024 * 1024  # 5 MB
 MAX_PICS = 500         # per account: with 5 MB each, one account can't fill the disk
 MAX_COLLECTIONS = 200  # per account
+MAX_SAVES = 10_000     # saved works per account (200 collections x every work would be 52 million rows)
 # feed: how much each signal says about your taste
 SAVE_WEIGHT = 3     # you saved it in a collection
 VIEW_WEIGHT = 1     # you opened it (counted up to 3 times)
@@ -37,7 +41,10 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT NOT NULL UNIQUE COLLATE NOCASE,
     pw_hash  BLOB NOT NULL,
     salt     BLOB NOT NULL,
-    created  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_login TEXT,  -- the last login: shown at the next one ("wasn't me?")
+    last_ip    TEXT,
+    last_ua    TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -45,7 +52,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     token    TEXT NOT NULL UNIQUE ,
     expires  TEXT NOT NULL,
-    created  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    ip       TEXT,  -- where it logged in from, and with what (Settings lists them: spot a stranger)
+    ua       TEXT
 );
 CREATE TABLE IF NOT EXISTS profiles (
     user_id     INTEGER PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -118,6 +127,12 @@ def init():
     columns = lambda table: {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
     if "public" not in columns("collections"):
         con.execute("ALTER TABLE collections ADD COLUMN public INTEGER NOT NULL DEFAULT 1")
+    if "last_login" not in columns("users"):
+        for column in ("last_login", "last_ip", "last_ua"):
+            con.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+    if "ip" not in columns("sessions"):
+        con.execute("ALTER TABLE sessions ADD COLUMN ip TEXT")
+        con.execute("ALTER TABLE sessions ADD COLUMN ua TEXT")
     pics = columns("pics")
     if "title" not in pics:
         con.execute("ALTER TABLE pics ADD COLUMN title TEXT")  # a caption for an uploaded picture
@@ -178,6 +193,8 @@ def audit(event, username, ip, **extra):
     AUDIT_LOG.parent.mkdir(exist_ok=True)
     line = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "event": event, "user": username, "ip": ip, **extra}
+    if ua := getattr(request, "ua", None):
+        line["ua"] = ua  # "curl/8.7.1", "python-requests/2.32": scripts, not browsers
     with audit_lock:
         if AUDIT_LOG.exists() and AUDIT_LOG.stat().st_size > AUDIT_MAX:
             AUDIT_LOG.replace(AUDIT_LOG.with_name(AUDIT_LOG.name + ".1"))
@@ -256,8 +273,11 @@ def token_hash(token):
 def new_session(con, uid):
     con.execute("DELETE FROM sessions WHERE expires <= datetime('now')")  # tidy old ones
     token = secrets.token_urlsafe(32)
-    con.execute("INSERT INTO sessions (user_id, token, expires) VALUES (?, ?, datetime('now', ?))",
-                (uid, token_hash(token), f"+{SESSION_DAYS} days"))
+    con.execute("INSERT INTO sessions (user_id, token, expires, ip, ua) VALUES (?, ?, datetime('now', ?), ?, ?)",
+                (uid, token_hash(token), f"+{SESSION_DAYS} days", getattr(request, "ip", None), getattr(request, "ua", None)))
+    # the newest MAX_SESSIONS stay: a script logging in again and again can't grow the table
+    con.execute("""DELETE FROM sessions WHERE user_id = ? AND id NOT IN
+                   (SELECT id FROM sessions WHERE user_id = ? ORDER BY id DESC LIMIT ?)""", (uid, uid, MAX_SESSIONS))
     return token
 
 
@@ -283,6 +303,32 @@ def logout_everywhere(uid):
         con.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
 
 
+def note_login(uid):
+    """Remember this login (when, from where, which browser). Returns the one before, or None the first time."""
+    with closing(connect()) as con, con:
+        before = con.execute("SELECT last_login AS time, last_ip AS ip, last_ua AS ua FROM users WHERE id = ?",
+                             (uid,)).fetchone()
+        con.execute("UPDATE users SET last_login = CURRENT_TIMESTAMP, last_ip = ?, last_ua = ? WHERE id = ?",
+                    (getattr(request, "ip", None), getattr(request, "ua", None), uid))
+    return dict(before) if before and before["time"] else None
+
+
+def sessions(uid, token):
+    """Your devices logged in now, newest first. current = the one asking."""
+    with closing(connect()) as con:
+        return [{"id": r["id"], "created": r["created"], "ip": r["ip"], "ua": r["ua"],
+                 "current": r["token"] == token_hash(token or "")}
+                for r in con.execute("""SELECT id, created, ip, ua, token FROM sessions
+                                        WHERE user_id = ? AND expires > datetime('now') ORDER BY id DESC""", (uid,))]
+
+
+def end_session(uid, sid):
+    """Log out one of your devices. Someone else's session id: 404, like a missing one."""
+    with closing(connect()) as con, con:
+        if not con.execute("DELETE FROM sessions WHERE id = ? AND user_id = ?", (sid, uid)).rowcount:
+            raise Bad(404, "No such session")
+
+
 def username_of(uid):
     with closing(connect()) as con:
         row = con.execute("SELECT username FROM users WHERE id = ?", (uid,)).fetchone()
@@ -291,7 +337,7 @@ def username_of(uid):
 
 def change_password(uid, old, new):
     """New password. Logs out every other device. Returns a fresh session token for this one."""
-    check_new_password(new)
+    check_new_password(new, username_of(uid))
     salt = os.urandom(16)
     with closing(connect()) as con, con:
         if not password_ok(con, uid, old):
@@ -364,6 +410,25 @@ def me(uid):
     return out
 
 
+def export_data(uid):
+    """Everything stored about you, as plain data: your copy (GDPR art. 20). No password hash, no session tokens."""
+    with closing(connect()) as con:
+        def rows(sql, key=uid):
+            return [dict(r) for r in con.execute(sql, (key,))]
+        collections = rows("SELECT id, name, description, public, created FROM collections WHERE user_id = ? ORDER BY id")
+        for c in collections:
+            c["works"] = rows("SELECT art_id, position, created FROM collection_items WHERE collection_id = ? ORDER BY position", c["id"])
+            c["pictures"] = rows("SELECT filename, title, position, created FROM pics WHERE collection_id = ? ORDER BY position", c["id"])
+        return {
+            "account": rows("SELECT username, created, last_login, last_ip, last_ua FROM users WHERE id = ?")[0],
+            "profile": rows("SELECT display_name, bio, avatar, created FROM profiles WHERE user_id = ?")[0],
+            "sessions": rows("SELECT created, expires, ip, ua FROM sessions WHERE user_id = ? ORDER BY id"),
+            "collections": collections,
+            "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
+            "not_interested": rows("SELECT art_id, added FROM hidden WHERE user_id = ? ORDER BY added DESC"),
+        }
+
+
 def update_profile(uid, display_name, bio):
     display_name = text(display_name, "Display name", 1, 50)
     bio = text(bio or "", "Bio", 0, 500)
@@ -426,11 +491,12 @@ def remove_file(name):
 
 
 def set_avatar(uid, data):
-    name = save_upload(data)
-    with closing(connect()) as con, con:
-        old = con.execute("SELECT avatar FROM profiles WHERE user_id = ?", (uid,)).fetchone()["avatar"]
-        con.execute("UPDATE profiles SET avatar = ? WHERE user_id = ?", (name, uid))
-    remove_file(old)
+    with upload_lock:  # two at once would both read the same "old" and leave a file nobody deletes
+        name = save_upload(data)
+        with closing(connect()) as con, con:
+            old = con.execute("SELECT avatar FROM profiles WHERE user_id = ?", (uid,)).fetchone()["avatar"]
+            con.execute("UPDATE profiles SET avatar = ? WHERE user_id = ?", (name, uid))
+        remove_file(old)
     return name
 
 
@@ -446,6 +512,7 @@ def create_collection(uid, name, description, public=True):
     name = text(name, "Name", 1, 60)
     description = text(description or "", "Description", 0, 300)
     with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # count and insert in one locked step: parallel requests can't pass the limit together
         if con.execute("SELECT count(*) FROM collections WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_COLLECTIONS:
             raise Bad(403, f"You have {MAX_COLLECTIONS} collections, the most there can be: delete one first")
         try:
@@ -502,7 +569,12 @@ def collection(cid, viewer):
 def add_art(uid, cid, art_id, position=None):
     """Save a work at the end, or back at `position` (Undo puts it where it was)."""
     with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # count and insert in one locked step (see create_collection)
         owned(con, uid, cid)
+        there = con.execute("SELECT 1 FROM collection_items WHERE collection_id = ? AND art_id = ?", (cid, art_id)).fetchone()
+        if not there and con.execute("""SELECT count(*) FROM collection_items i JOIN collections c
+                                        ON c.id = i.collection_id WHERE c.user_id = ?""", (uid,)).fetchone()[0] >= MAX_SAVES:
+            raise Bad(403, f"You have {MAX_SAVES:,} saved works, the most there can be: remove some first")
         if type(position) is not int or position < 1:
             position = next_position(con, cid)
         con.execute("INSERT OR IGNORE INTO collection_items (collection_id, art_id, position) VALUES (?, ?, ?)",
@@ -599,20 +671,22 @@ def remove_art(uid, cid, art_id):
 # ---------- 7. Pictures ----------
 
 def add_pic(uid, cid, data):
-    with closing(connect()) as con, con:
-        owned(con, uid, cid)  # check before writing anything to disk
-        mine = con.execute("""SELECT count(*) FROM pics p JOIN collections c ON c.id = p.collection_id
-                              WHERE c.user_id = ?""", (uid,)).fetchone()[0]
-        if mine >= MAX_PICS:
-            raise Bad(403, f"You have {MAX_PICS} pictures, the most there can be: delete some first")
-    name = save_upload(data)
-    try:
+    # one upload at a time: 10 sent at once would all pass the count before any row exists
+    with upload_lock:
         with closing(connect()) as con, con:
-            return con.execute("INSERT INTO pics (collection_id, filename, position) VALUES (?, ?, ?)",
-                               (cid, name, next_position(con, cid))).lastrowid
-    except Exception:
-        remove_file(name)  # no row = nobody would ever delete this file
-        raise
+            owned(con, uid, cid)  # check before writing anything to disk
+            mine = con.execute("""SELECT count(*) FROM pics p JOIN collections c ON c.id = p.collection_id
+                                  WHERE c.user_id = ?""", (uid,)).fetchone()[0]
+            if mine >= MAX_PICS:
+                raise Bad(403, f"You have {MAX_PICS} pictures, the most there can be: delete some first")
+        name = save_upload(data)
+        try:
+            with closing(connect()) as con, con:
+                return con.execute("INSERT INTO pics (collection_id, filename, position) VALUES (?, ?, ?)",
+                                   (cid, name, next_position(con, cid))).lastrowid
+        except Exception:
+            remove_file(name)  # no row = nobody would ever delete this file
+            raise
 
 
 def owned_pic(con, uid, pic_id):

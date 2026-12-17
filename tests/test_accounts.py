@@ -3,10 +3,13 @@
 Each test uses a throwaway users.db, uploads/ and auth.log in a temp folder:
 your real accounts are never touched. The feed tests read met.db (read-only).
 """
+import contextlib
+import io
 import json
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -16,6 +19,28 @@ import users_db  # noqa: E402
 from users_db import Bad  # noqa: E402
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 20  # starts like a PNG: that's all the upload check looks at
+
+
+class Images(unittest.TestCase):
+    def test_unknown_id_never_reaches_the_met(self):
+        real = server.urllib.request.urlopen
+        def no_network(*args, **kwargs):
+            raise AssertionError("asked the Met about a work that isn't in met.db")
+        server.urllib.request.urlopen = no_network
+        try:
+            self.assertEqual(server.image(987654321), {"small": "", "large": "", "extra": []})
+        finally:
+            server.urllib.request.urlopen = real
+
+
+class Search(unittest.TestCase):
+    def test_long_queries_are_cut_to_ten_different_words(self):
+        same = server.search({"q": ["e"], "hl": ["0"]})["total"]
+        self.assertEqual(server.search({"q": [" ".join(["e"] * 200)], "hl": ["0"]})["total"], same)
+        ten = server.search({"q": ["a b c d e f g h i j"], "hl": ["0"]})["total"]
+        self.assertGreater(ten, 0)
+        # an 11th word that matches nothing is dropped, so it can't empty the results
+        self.assertEqual(server.search({"q": ["a b c d e f g h i j zzzzqqqq"], "hl": ["0"]})["total"], ten)
 
 
 class Base(unittest.TestCase):
@@ -74,6 +99,72 @@ class Auth(Base):
         users_db.audit("login_failed", "alice", "127.0.0.1")
         line = json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])
         self.assertEqual((line["event"], line["user"], line["ip"]), ("login_failed", "alice", "127.0.0.1"))
+        self.assertNotIn("ua", line)  # no request (a script calling audit directly): no ua key
+
+    def test_audit_log_has_the_user_agent(self):
+        users_db.request.ua = "curl/8.7.1"
+        try:
+            users_db.audit("login_failed", "alice", "127.0.0.1")
+        finally:
+            users_db.request.ua = None
+        self.assertEqual(json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])["ua"], "curl/8.7.1")
+
+
+class FakeRequest(server.Handler):
+    """A Handler without a socket: answer() writes into a buffer."""
+    def __init__(self, path, command="GET", body=b""):
+        self.path, self.command, self.headers = path, command, {"Content-Length": str(len(body))}
+        self.rfile = io.BytesIO(body)
+        self.client_address, self.request_version, self.requestline = ("10.0.0.5", 1), "HTTP/1.0", f"{command} {path}"
+        self.wfile = io.BytesIO()
+
+    def status(self):
+        return int(self.wfile.getvalue().split(b" ", 2)[1])
+
+
+class HandlerLogs(Base):
+    def last_line(self):
+        return json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])
+
+    def test_unknown_path_is_logged(self):
+        fake = FakeRequest("/.env")
+        fake.answer(fake.get)
+        line = self.last_line()
+        self.assertEqual((fake.status(), line["event"], line["path"], line["ip"]), (404, "unknown_path", "/.env", "10.0.0.5"))
+
+    def test_login_tries_sent_at_once_are_still_throttled(self):
+        server.fails.clear()
+        body = json.dumps({"username": "alice", "password": "wrong-password"}).encode()
+        requests = [FakeRequest("/api/login", "POST", body) for _ in range(12)]
+        threads = [threading.Thread(target=r.answer, args=(r.post,)) for r in requests]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        codes = sorted(r.status() for r in requests)
+        self.assertEqual(codes, [401] * server.MAX_FAILS + [429] * (12 - server.MAX_FAILS))
+        server.fails.clear()
+
+    def test_a_stolen_session_cant_guess_the_password_without_limit(self):
+        server.fails.clear()
+        token = users_db.login("alice", "alicepassword")
+        codes = []
+        for path, body in [("/api/password", {"old": "guess-one!", "new": "a fine new phrase"})] * 5 + [
+                ("/api/account/delete", {"password": "guess-six!"})]:
+            fake = FakeRequest(path, "POST", json.dumps(body).encode())
+            fake.answer(lambda u, uid: fake.post(u, self.alice))
+            codes.append(fake.status())
+        self.assertEqual(codes, [403] * 5 + [429])
+        self.assertEqual(users_db.user_of(token), self.alice)  # nothing changed, account still there
+        server.fails.clear()
+
+    def test_server_error_is_logged_without_details(self):
+        fake = FakeRequest("/api/boom")
+        with contextlib.redirect_stderr(io.StringIO()):  # the terminal line isn't the point here
+            fake.answer(lambda u, uid: 1 / 0)
+        line = self.last_line()
+        self.assertEqual((fake.status(), line["event"], line["error"]), (502, "server_error", "ZeroDivisionError"))
+        self.assertNotIn(b"division", fake.wfile.getvalue())  # the browser gets no details
 
 
 class Collections(Base):
@@ -244,6 +335,9 @@ class Feed(Base):
         self.assertRefused(400, users_db.signup, "carol_99", "Carol_99")  # same as the username
         self.assertRefused(400, users_db.change_password, self.alice, "alicepassword", "azertyuiop")
         users_db.signup("carol", "carol's own words")
+        users_db.signup("dave_1234", "dave's own words")
+        dave = users_db.user_of(users_db.login("dave_1234", "dave's own words"))
+        self.assertRefused(400, users_db.change_password, dave, "dave's own words", "DAVE_1234")  # its own username
 
     def test_refused_uploads_are_logged(self):
         cid = users_db.create_collection(self.alice, "Mine", "")
@@ -315,11 +409,131 @@ class Feed(Base):
         finally:
             users_db.MAX_PICS, users_db.MAX_COLLECTIONS = saved
 
+    def test_oldest_session_goes_past_the_limit(self):
+        saved, users_db.MAX_SESSIONS = users_db.MAX_SESSIONS, 2
+        try:
+            first = users_db.login("alice", "alicepassword")
+            users_db.login("alice", "alicepassword")
+            users_db.login("alice", "alicepassword")
+            self.assertIsNone(users_db.user_of(first))
+            self.assertEqual(users_db.user_of(users_db.login("alice", "alicepassword")), self.alice)
+            self.assertEqual(len(users_db.export_data(self.alice)["sessions"]), 2)
+        finally:
+            users_db.MAX_SESSIONS = saved
+
+    def test_sessions_list_where_from_and_end_one(self):
+        users_db.request.ip, users_db.request.ua = "10.0.0.7", "Mozilla/5.0 (iPhone)"
+        try:
+            phone = users_db.login("alice", "alicepassword")
+        finally:
+            users_db.request.ip = users_db.request.ua = None
+        laptop = users_db.login("alice", "alicepassword")
+        mine = users_db.sessions(self.alice, laptop)
+        self.assertEqual([(s["ip"], s["current"]) for s in mine[:2]], [(None, True), ("10.0.0.7", False)])
+        self.assertEqual(mine[1]["ua"], "Mozilla/5.0 (iPhone)")
+        self.assertNotIn("token", json.dumps(mine))
+        self.assertRefused(404, users_db.end_session, self.bob, mine[1]["id"])  # not bob's to end
+        users_db.end_session(self.alice, mine[1]["id"])
+        self.assertIsNone(users_db.user_of(phone))
+        self.assertEqual(users_db.user_of(laptop), self.alice)
+
+    def test_picture_limit_holds_for_uploads_sent_at_once(self):
+        saved, users_db.MAX_PICS = users_db.MAX_PICS, 3
+        cid = users_db.create_collection(self.alice, "Many", "")
+        results = []
+        def upload():
+            try:
+                users_db.add_pic(self.alice, cid, PNG)
+                results.append("ok")
+            except Bad:
+                results.append("refused")
+        threads = [threading.Thread(target=upload) for _ in range(10)]
+        try:
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        finally:
+            users_db.MAX_PICS = saved
+        self.assertEqual(results.count("ok"), 3)
+        self.assertEqual(len(list(users_db.UPLOADS.iterdir())), 3)  # no file left without its row
+
+    def test_collection_and_save_limits_hold_for_requests_sent_at_once(self):
+        saved = users_db.MAX_COLLECTIONS, users_db.MAX_SAVES
+        users_db.MAX_COLLECTIONS, users_db.MAX_SAVES = 3, 3
+        def run_at_once(fn, n=15):
+            results = []
+            def one(i):
+                try:
+                    fn(i)
+                    results.append("ok")
+                except Bad:
+                    results.append("refused")
+            threads = [threading.Thread(target=one, args=(i,)) for i in range(n)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            return results.count("ok")
+        try:
+            self.assertEqual(run_at_once(lambda i: users_db.create_collection(self.alice, f"c{i}", "")), 3)
+            cid = users_db.me(self.alice)["collections"][0]["id"]
+            self.assertEqual(run_at_once(lambda i: users_db.add_art(self.alice, cid, 1000 + i)), 3)
+        finally:
+            users_db.MAX_COLLECTIONS, users_db.MAX_SAVES = saved
+
+    def test_avatars_sent_at_once_leave_one_file(self):
+        threads = [threading.Thread(target=users_db.set_avatar, args=(self.alice, PNG)) for _ in range(10)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(len(list(users_db.UPLOADS.iterdir())), 1)  # the others were replaced and deleted
+
+    def test_last_login_is_the_one_before(self):
+        self.assertIsNone(users_db.note_login(self.alice))  # first time: nothing before
+        users_db.request.ip, users_db.request.ua = "10.0.0.9", "curl/8.7.1"
+        try:
+            users_db.note_login(self.alice)
+        finally:
+            users_db.request.ip = users_db.request.ua = None
+        last = users_db.note_login(self.alice)
+        self.assertEqual((last["ip"], last["ua"]), ("10.0.0.9", "curl/8.7.1"))
+        self.assertIsNone(users_db.note_login(self.bob))  # someone else's logins aren't yours
+
+    def test_saved_works_limit(self):
+        saved, users_db.MAX_SAVES = users_db.MAX_SAVES, 2
+        try:
+            one = users_db.create_collection(self.alice, "One", "")
+            two = users_db.create_collection(self.alice, "Two", "")
+            users_db.add_art(self.alice, one, 1)
+            users_db.add_art(self.alice, two, 2)  # counted across all your collections
+            self.assertRefused(403, users_db.add_art, self.alice, one, 3)
+            users_db.add_art(self.alice, one, 1)  # already there: not a new row, still fine
+            users_db.remove_art(self.alice, one, 1)
+            users_db.add_art(self.alice, one, 3)  # room again
+        finally:
+            users_db.MAX_SAVES = saved
+
     def test_hidden_works_newest_first(self):
         users_db.hide(self.alice, 5)
         users_db.hide(self.alice, 9)
         self.assertEqual(users_db.hidden_works(self.alice), [9, 5])
         self.assertEqual(users_db.hidden_works(self.bob), [])
+
+    def test_export_has_your_data_and_no_secrets(self):
+        cid = users_db.create_collection(self.alice, "Blues", "")
+        users_db.add_art(self.alice, cid, 42)
+        users_db.hide(self.alice, 7)
+        users_db.add_art(self.bob, users_db.create_collection(self.bob, "Bob's", ""), 99)
+        data = users_db.export_data(self.alice)
+        self.assertEqual(data["account"]["username"], "alice")
+        self.assertEqual([(c["name"], [w["art_id"] for w in c["works"]]) for c in data["collections"]], [("Blues", [42])])
+        self.assertEqual([h["art_id"] for h in data["not_interested"]], [7])
+        text = json.dumps(data)
+        self.assertNotIn("pw_hash", text)
+        self.assertNotIn("token", text)
+        self.assertNotIn("Bob", text)
 
     def test_unhide_undoes_hide(self):
         users_db.hide(self.alice, 7)
@@ -355,6 +569,8 @@ class Feed(Base):
         self.assertEqual(sum(n.startswith("Katsushika Hokusai") for n in names), 1)  # variants once
         self.assertIn("Katsushika Hokusai", server.suggest("katsushika hok"))
         self.assertEqual(server.suggest("h"), [])
+        for typed in ("un", "an", "anonymous british"):  # "no name" placeholders aren't suggested
+            self.assertFalse([n for n in server.suggest(typed) if n.split()[0].lower() in ("unknown", "unidentified", "anonymous")])
         self.assertEqual(server.suggest('"*) : ('), [])  # only symbols: nothing to look up
         self.assertIsInstance(server.suggest('"NEAR( or'), list)  # FTS words are quoted: no syntax error
 

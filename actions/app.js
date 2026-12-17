@@ -259,8 +259,17 @@ async function loadMore() {
 }
 
 function endMessage() {
-  if (total === 0) return 'Nothing found. Try another word, or turn off “Highlights only”.';
-  if (offset >= total) return 'That’s everything.';
+  if (total === 0) {
+    // name only the filters that are on: those are what to loosen
+    const on = [$('department').value && 'the department', $('era').value && 'the era',
+                isOn($('highlights')) && '“Highlights only”'].filter(Boolean);
+    return 'Nothing found. Try another word' + (on.length ? ', or turn off ' + on.join(', ') : '') + '.';
+  }
+  if (offset >= total) {
+    return isOn($('highlights')) && $('sort').value !== 'foryou'  // 1,559 highlights out of 260,000 works: "everything" would mislead
+      ? 'That’s every highlight. Turn off “Highlights only” for the whole collection.'
+      : 'That’s everything.';
+  }
   return '';
 }
 
@@ -420,10 +429,10 @@ function showOtherViews(images) {
   if (images.extra.length === 0) return;
 
   const links = [images.large, ...images.extra.slice(0, MAX_OTHER_VIEWS)].filter(Boolean);
-  for (const link of links) {
+  for (const [i, link] of links.entries()) {
     const thumbnail = make('img');
     thumbnail.loading = 'lazy';
-    thumbnail.alt = 'Another view';
+    thumbnail.alt = `View ${i + 1} of ${links.length}`;  // the button's name: each one different
     thumbnail.src = link.replace('/original/', '/web-large/');
 
     const button = make('button');
@@ -494,6 +503,13 @@ $('search').oninput = () => {
   clearTimeout(typingTimer);
   typingTimer = setTimeout(newSearch, TYPING_PAUSE);
   suggestArtists();
+};
+// Enter: search now. On a phone it also puts the keyboard away, so the results can be seen.
+$('search').onkeydown = event => {
+  if (event.key !== 'Enter' || event.isComposing) return;  // composing = picking a Japanese/Chinese character
+  clearTimeout(typingTimer);
+  newSearch();
+  if (matchMedia('(hover: none)').matches) $('search').blur();
 };
 
 // artists whose name matches what you type, in the search box's own drop-down (a <datalist>)
@@ -569,6 +585,21 @@ $('viewer').onkeydown = event => {
   if (event.key.toLowerCase() === 's' && !$('save-box').hidden &&
       !$('viewer-layout').classList.contains('picture')) $('save').click();
 };
+
+// phones: swipe the picture left for the next work, right for the one before
+// (not while zoomed: then a drag moves the picture; not with a second finger: that's a pinch)
+let swipe = null;
+$('stage').addEventListener('pointerdown', event => {
+  swipe = event.pointerType !== 'mouse' && event.isPrimary && !isZoomed() ? { x: event.clientX, y: event.clientY } : null;
+});
+$('stage').addEventListener('pointerup', event => {
+  if (!swipe || !event.isPrimary) return;
+  const dx = event.clientX - swipe.x;
+  const dy = event.clientY - swipe.y;
+  swipe = null;
+  if (Math.abs(dx) > 50 && Math.abs(dx) > 2 * Math.abs(dy)) goTo(dx < 0 ? 1 : -1);  // clearly sideways
+});
+$('stage').addEventListener('pointercancel', () => { swipe = null; });
 
 // "/" anywhere on the gallery: jump to the search box
 document.addEventListener('keydown', event => {
@@ -689,7 +720,7 @@ function route() {
   const match = location.hash.match(/^#(user|collection)\/(\w+)$/);
   if (match?.[1] === 'user') showProfile(match[2]);
   else if (match?.[1] === 'collection') showCollection(Number(match[2]));
-  else if (location.hash === '#settings') me ? showSettings() : showLogin();
+  else if (location.hash === '#settings') me ? showSettings() : showLogin(showSettings);  // log in, then on to Settings
   else if ($('account').open) $('account').close();
 }
 
@@ -702,6 +733,8 @@ async function openLinkedWork(id) {
     openWork(0);
   } catch {
     history.replaceState(null, '', location.pathname + location.search);  // no such work: just the gallery
+    $('account').close();  // the address is the gallery now: no account page left over it
+    toast('That work isn’t here (or the server is away)');
   }
 }
 
@@ -784,11 +817,17 @@ function showLogin(then = () => showProfile(me.username)) {
   const name = field('Username');
   const password = field('Password', 'password');
   name.input.autocomplete = 'username';
+  name.input.autocapitalize = 'none';  // phones would make "tester" into "Tester"
+  name.input.spellcheck = false;
+  name.input.maxLength = 20;           // the server's limits
+  password.input.maxLength = 200;
   password.input.autocomplete = 'current-password';
   const enter = async url => {
-    await post(url, { username: name.input.value, password: password.input.value });
+    const { last } = await post(url, { username: name.input.value, password: password.input.value });
     await refreshMe();
     then();
+    // the login before this one: if it wasn't you, someone has your password
+    if (last) toast(`Last login: ${deviceName(last.ua)} · ${last.ip || 'address not recorded'} · ${shortDate(last.time)}`);
   };
 
   const form = makeForm('Log in', [name, password], 'Log in', () => enter('/api/login'));
@@ -815,6 +854,7 @@ async function showProfile(username) {
   try {
     profile = await fetchPage('/api/profile/' + encodeURIComponent(username));
   } catch {
+    setTitle('Not found');  // not the last page's name
     return openAccount(make('p', '', 'No such user.'));
   }
 
@@ -841,6 +881,12 @@ async function showProfile(username) {
 function monthYear(sqliteTime) {
   const date = new Date(sqliteTime.replace(' ', 'T') + 'Z');
   return date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+}
+
+// "2026-12-22 17:35:18" (UTC, from SQLite) -> "22 Dec, 18:35" (your time zone)
+function shortDate(sqliteTime) {
+  return new Date(sqliteTime.replace(' ', 'T') + 'Z')
+    .toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
 // "A very long title that goes on" -> "A very long title th…"
@@ -870,7 +916,6 @@ function profileActions(profile) {
   return row;
 }
 
-// What the For you feed thinks you like. Click one: search for it.
 // Only you: the works you opened last. Click one: the viewer, with Back to your profile.
 function recentCard(works) {
   const card = make('div', 'taste');
@@ -899,6 +944,7 @@ function recentCard(works) {
   return card;
 }
 
+// What the For you feed thinks you like. Click one: search for it.
 function tasteCard(terms) {
   const card = make('div', 'taste');
   card.append(make('p', 'soft', 'The For you feed thinks you like'));
@@ -967,8 +1013,8 @@ function showSettings() {
   const back = make('button', 'quiet', '← Your profile');
   back.onclick = () => showProfile(me.username);
   openAccount(back, make('h2', '', 'Settings'), editProfileForm(me), passwordForm(),
-              make('h3', '', 'Feed'), hiddenList(), resetFeedButton(), make('h3', '', 'Session'), logoutButton(),
-              deleteAccountForm());
+              make('h3', '', 'Feed'), hiddenList(), resetFeedButton(), make('h3', '', 'Session'), sessionList(), logoutButton(),
+              make('h3', '', 'Your data'), exportButton(), deleteAccountForm());
   go('#settings', 'Settings');
 }
 
@@ -984,6 +1030,8 @@ function publicField(on) {
 function newCollectionForm() {
   const name = field('Name');
   const description = field('Description (optional)');
+  name.input.maxLength = 60;           // the server's limits
+  description.input.maxLength = 300;
   const isPublic = publicField(true);
   return makeForm('New collection', [name, description, isPublic], 'Create', async () => {
     const { id } = await post('/api/collections', {
@@ -1067,6 +1115,7 @@ function hiddenList() {
     for (const work of works) {
       const item = make('li');
       const back = make('button', 'quiet', 'Bring back');
+      back.setAttribute('aria-label', 'Bring back ' + work.title);
       back.onclick = async () => {
         try {
           await post('/api/unhide', { art_id: work.id });
@@ -1096,6 +1145,55 @@ function resetFeedButton() {
     if ($('sort').value === 'foryou') newSearch();
   };
   return button;
+}
+
+// your copy of everything stored about you, as a JSON file (the server sends it as a download)
+function exportButton() {
+  const button = make('button', 'quiet', 'Download my data (JSON)');
+  button.onclick = () => { location.href = '/api/export'; };
+  return button;
+}
+
+// Your devices logged in now. One you don't know means someone has your password:
+// log it out here, then change the password (that logs out every other device too).
+function sessionList() {
+  const list = make('ul', 'session-list');
+  list.setAttribute('aria-label', 'Devices logged in');
+  getJSON('/api/sessions').then(sessions => {
+    for (const session of sessions) {
+      const item = make('li');
+      item.append(make('span', '', `${deviceName(session.ua)} · ${session.ip || 'address not recorded'} · since ${shortDate(session.created)}`));
+      if (session.current) {
+        item.append(make('span', 'soft', 'This device'));
+      } else {
+        const end = make('button', 'quiet', 'Log out');
+        end.setAttribute('aria-label', `Log out ${deviceName(session.ua)}, ${session.ip || ''}`);  // which one, for screen readers
+        end.onclick = async () => {
+          try {
+            await post(`/api/sessions/${session.id}/end`);
+          } catch (problem) {
+            return toast(problem.message);
+          }
+          item.remove();
+          toast('That device is logged out');
+        };
+        item.append(end);
+      }
+      list.append(item);
+    }
+  }).catch(() => list.append(make('li', 'soft', 'Could not load your devices.')));
+  return list;
+}
+
+// "Mozilla/5.0 (Macintosh; Intel Mac OS X …) … Chrome/131 Safari/537" -> "Chrome on Mac"
+function deviceName(ua) {
+  if (!ua) return 'Unknown browser';
+  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\/|FxiOS/.test(ua) ? 'Firefox'
+    : /Chrome\/|CriOS/.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari'
+    : ua.split(/[\s/]/)[0];  // a script: "curl", "python-requests"
+  const system = /iPhone|iPad/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android'  // before Mac: iPhones say "like Mac OS X"
+    : /Mac OS X/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : '';
+  return system ? `${browser} on ${system}` : browser;
 }
 
 function logoutButton() {
@@ -1135,6 +1233,7 @@ async function showCollection(id) {
   try {
     collection = await fetchPage('/api/collections/' + id);
   } catch {
+    setTitle('Not found');  // not the last page's name
     return openAccount(make('p', '', 'This collection is gone.'));
   }
   go('#collection/' + id, collection.name);
@@ -1218,7 +1317,7 @@ async function showCollection(id) {
     const card = make('figure', 'mini');
     card.work = work;
     const image = make('img');
-    image.alt = work.isPicture ? (work.picture.title || 'Uploaded picture') : work.title;
+    image.alt = work.isPicture ? (work.picture.title || `Uploaded picture ${work.position}`) : work.title;  // a number: several have no caption
     image.loading = 'lazy';
     image.draggable = false;  // drag the whole card, not just the picture
     getImages(work).then(images => { image.src = images.small; }).catch(() => {});  // pictures have theirs already
@@ -1239,7 +1338,7 @@ async function showCollection(id) {
         // keyboard and touch can't drag: these move the card one step
         for (const [label, glyph, step] of [['Move earlier', '←', -1], ['Move later', '→', 1]]) {
           const move = make('button', 'quiet', glyph);
-          move.setAttribute('aria-label', label);
+          move.setAttribute('aria-label', `${label}: ${image.alt}`);  // every card has these: say which work
           move.title = label;
           move.onclick = () => {
             const other = step < 0 ? card.previousElementSibling : card.nextElementSibling;
@@ -1253,6 +1352,7 @@ async function showCollection(id) {
         }
       }
       const remove = make('button', 'quiet danger', 'Remove');
+      remove.setAttribute('aria-label', 'Remove ' + image.alt);
       remove.onclick = () => removeItem(work);
       tools.append(remove);
       card.append(tools);
@@ -1324,7 +1424,7 @@ function captionField(work) {
   input.placeholder = 'Add a caption';
   input.maxLength = 120;
   input.value = picture.title || '';
-  input.setAttribute('aria-label', 'Caption');
+  input.setAttribute('aria-label', `Caption of uploaded picture ${work.position}`);  // one box per picture: say which
   const save = async () => {
     if (input.value === (picture.title || '')) return;
     try {
@@ -1517,7 +1617,6 @@ function toast(message, action) {
   toastTimer = setTimeout(() => box.remove(), action ? 10000 : 5000);  // more time to reach Undo
 }
 
-// "Not interested": the feed hides this work and leans away from its artist and tags
 // logged out in the viewer: log in, then come straight back to this work, ready to save it
 $('login-to-save').onclick = () => {
   const list = viewing;
@@ -1531,6 +1630,7 @@ $('login-to-save').onclick = () => {
   });
 };
 
+// "Not interested": the feed hides this work and leans away from its artist and tags
 $('hide').onclick = async () => {
   const work = shown()[current];
   if (!work) return;

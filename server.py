@@ -23,6 +23,7 @@ import users_db
 PORT = 8765
 PAGE = 40
 MAX_IDS = 60  # most works one /api/images request may ask for
+MAX_WORDS = 10  # most words one search looks for
 FEED_TERMS = 8  # how many of your favourite artists/tags/cultures the feed looks for
 FEED_FIELDS = (("artist", 3), ("culture", 2), ("tags", 2), ("classification", 1))  # an artist says most
 TASTE_PER_PAGE = 32  # feed page = 32 works matching your taste...
@@ -71,7 +72,8 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, count=True
     offset = instead of the page's, count = False skips counting the matches."""
     get = lambda k: param(p, k)
     where, args, join = [], [], ""
-    words = re.findall(r"\w+", get("q"))
+    # 10 different words is more than anyone types; 200 cost the server 3 s a search
+    words = list(dict.fromkeys(re.findall(r"\w+", get("q").lower())))[:MAX_WORDS]
     fts = [" ".join(f'"{w}"*' for w in words)] if words else []
     if match:
         fts.append(match)
@@ -149,6 +151,9 @@ def image(oid):
     try:
         row = con.execute("SELECT small, large, extra FROM images WHERE id = ?", (oid,)).fetchone()
         if row is None:
+            if not con.execute("SELECT 1 FROM art WHERE id = ?", (oid,)).fetchone():
+                # not a work here: don't ask the Met (a script could get us blocked) and don't store it
+                return {"small": "", "large": "", "extra": []}
             o = {}
             with slots:
                 try:
@@ -218,6 +223,8 @@ def suggest(text):
     for artist, _ in sorted(rows, key=lambda r: ", " in r[0]):
         # "Teisai Hokuba 蹄斎北馬" -> "Teisai Hokuba": the name in another script at the end goes (search finds both)
         name = re.sub(r"\s+[^\u0000-\u024f\s]+$", "", artist) or artist
+        if re.match(r"(unknown|unidentified|anonymous)\b", name, re.I):
+            continue  # "no name" isn't an artist to suggest (searching for it still works)
         if name.lower() not in seen:
             seen.add(name.lower())
             names.append(name)
@@ -283,6 +290,26 @@ def taste(weighted):
         elif len(term) < len(same):
             chosen[chosen.index(same)] = term
     return chosen[:FEED_TERMS]
+
+
+def take_try(keys):
+    """Count one password try for each key ("ip:…", "user:…"). False when a key already had
+    MAX_FAILS this minute. Counted before the password is checked, in one locked step, so tries
+    sent all at once can't slip in while the first ones are still hashing."""
+    with fails_lock:
+        recent = {k: recent_times(fails, k, 60) for k in keys}
+        if any(len(r) >= MAX_FAILS for r in recent.values()):
+            return False
+        for k in keys:
+            fails[k] = recent[k] + [time.time()]
+        return True
+
+
+def forget_tries(keys):
+    """The right password: its tries no longer count."""
+    with fails_lock:
+        for k in keys:
+            fails.pop(k, None)
 
 
 def same_work(w):
@@ -365,6 +392,9 @@ def images(ids):
 
 
 class Handler(BaseHTTPRequestHandler):
+    # a connection that goes quiet for 30 s is closed: open-and-wait clients (slowloris) can't pile up threads
+    timeout = 30
+
     def send(self, code, body, kind="application/json", headers=()):
         self.send_response(code)
         self.send_header("Content-Type", kind if kind.startswith("image/") else kind + "; charset=utf-8")
@@ -380,6 +410,25 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
+
+    def version_string(self):
+        return "bleu-museum"  # not "BaseHTTP Python/3.x": no free hint about which exploits to try
+
+    def send_error(self, code, message=None, explain=None):
+        if code == 501:  # PUT, DELETE, TRACE…: the app only sends GET and POST, so someone is probing
+            users_db.audit("bad_method", None, self.client_address[0], method=self.command[:20], path=self.path[:200])
+        super().send_error(code, message, explain)
+
+    def handle_one_request(self):
+        users_db.request.ua = None  # this thread's last request is over: its User-Agent mustn't leak into the next
+        users_db.request.ip = self.client_address[0]
+        super().handle_one_request()
+
+    def parse_request(self):
+        ok = super().parse_request()
+        if ok:
+            users_db.request.ua = (self.headers.get("User-Agent") or "")[:200] or None  # for the audit log
+        return ok
 
     def do_GET(self):
         self.answer(self.get)
@@ -408,6 +457,7 @@ class Handler(BaseHTTPRequestHandler):
             pass
         except Exception as e:
             print("error:", u.path, e, file=sys.stderr)  # details stay in the terminal, not the browser
+            users_db.audit("server_error", None, self.client_address[0], path=self.path[:200], error=type(e).__name__)
             self.send(502, b'{"error":"Something went wrong on the server"}')
 
     def token(self):
@@ -464,6 +514,18 @@ class Handler(BaseHTTPRequestHandler):
             if not uid:
                 raise users_db.Bad(401, "Log in first")
             return arts(users_db.hidden_works(uid))
+        if u.path == "/api/sessions":  # your devices logged in now
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            return users_db.sessions(uid, self.token())
+        if u.path == "/api/export":  # "Download my data": a file, not a page
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            name = users_db.username_of(uid)
+            users_db.audit("data_exported", name, self.client_address[0])  # a stolen session's first move, too
+            self.send(200, json.dumps(users_db.export_data(uid), indent=1).encode(),
+                      headers=[("Content-Disposition", f'attachment; filename="bleu-museum-{name}.json"')])
+            return SENT
         if m := re.fullmatch(r"/api/profile/(\w{3,20})", u.path):
             out = users_db.profile(m[1], uid)
             if out["mine"]:  # only you see what the feed thinks you like, and what you opened
@@ -477,7 +539,13 @@ class Handler(BaseHTTPRequestHandler):
             c["items"] = [{**i, "art": found[i["art_id"]]} if i["type"] == "art" else i
                           for i in c["items"] if i["type"] == "pic" or i["art_id"] in found]
             return c
+        self.unknown_path(uid)
         raise users_db.Bad(404, "not found")
+
+    def unknown_path(self, uid):
+        """No such page: logged, because scanners (gobuster, nikto) try hundreds: /.env, /wp-admin, /phpmyadmin…"""
+        users_db.audit("unknown_path", users_db.username_of(uid) if uid else None, self.client_address[0],
+                       method=self.command, path=self.path[:200])
 
     def post(self, u, uid):
         size = self.headers.get("Content-Length", "0")
@@ -506,31 +574,28 @@ class Handler(BaseHTTPRequestHandler):
             if len(tries) >= MAX_SIGNUPS:
                 users_db.audit("signup_throttled", str(f.get("username"))[:40], ip)
                 raise users_db.Bad(429, "Too many new accounts from here: try again in an hour")
-            self.log_in(users_db.signup(f.get("username"), f.get("password")))
+            token = users_db.signup(f.get("username"), f.get("password"))
+            self.log_in(token)
+            users_db.note_login(users_db.user_of(token))  # so the next login can say where this one was
             users_db.audit("signup", f["username"], ip)
             return {"ok": True}
         if u.path == "/api/login":
             f = form()
             name = str(f.get("username"))[:40]
             keys = ["ip:" + ip, "user:" + name.lower()]
-            with fails_lock:
-                recent = {k: recent_times(fails, k, 60) for k in keys}
-            if any(len(r) >= MAX_FAILS for r in recent.values()):
+            if not take_try(keys):
                 users_db.audit("login_throttled", name, ip)
                 raise users_db.Bad(429, "Too many tries: wait a minute")
             try:
-                self.log_in(users_db.login(f.get("username"), f.get("password")))
+                token = users_db.login(f.get("username"), f.get("password"))
             except users_db.Bad:
-                with fails_lock:
-                    for k in keys:
-                        fails[k] = recent[k] + [time.time()]
                 users_db.audit("login_failed", name, ip)
                 raise
-            with fails_lock:
-                for k in keys:
-                    fails.pop(k, None)
-            users_db.audit("login", name, ip)
-            return {"ok": True}
+            self.log_in(token)
+            forget_tries(keys)
+            last = users_db.note_login(users_db.user_of(token))
+            users_db.audit("login", name, ip, new_ip=bool(last and last["ip"] != ip))  # not where they were last time
+            return {"ok": True, "last": last}  # the page shows it: "Last login: …" (wasn't me?)
         if u.path == "/api/logout":
             users_db.logout(self.token())
             self.cookie = LOGGED_OUT
@@ -540,6 +605,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if not uid:  # everything below needs an account
             raise users_db.Bad(401, "Log in first")
+        if m := re.fullmatch(r"/api/sessions/(\d{1,9})/end", u.path):  # log out one device
+            with denials_logged(uid, ip, u.path):  # trying other people's session ids: IDOR
+                users_db.end_session(uid, int(m[1]))
+            users_db.audit("session_ended", users_db.username_of(uid), ip, session=int(m[1]))
+            return {"ok": True}
         if u.path == "/api/logout/all":
             users_db.logout_everywhere(uid)
             self.cookie = LOGGED_OUT
@@ -551,18 +621,26 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True}
         if u.path == "/api/avatar":
             return {"avatar": audited_upload(users_db.set_avatar, uid, ip, body)}
+        if u.path in ("/api/password", "/api/account/delete"):
+            # these check your password too: a stolen session mustn't be a way to guess it without limit
+            name = users_db.username_of(uid)
+            if u.path == "/api/password":
+                users_db.check_new_password(form().get("new"), name)  # a too-easy new one isn't a guess: no try used
+            tries = ["ip:" + ip, "user:" + name.lower()]
+            if not take_try(tries):
+                users_db.audit("login_throttled", name, ip, path=u.path)
+                raise users_db.Bad(429, "Too many tries: wait a minute")
         if u.path == "/api/password":
             f = form()
-            name = users_db.username_of(uid)
             try:
                 self.log_in(users_db.change_password(uid, f.get("old"), f.get("new")))
             except users_db.Bad:
                 users_db.audit("password_change_failed", name, ip)
                 raise
+            forget_tries(tries)
             users_db.audit("password_changed", name, ip)
             return {"ok": True}
         if u.path == "/api/account/delete":
-            name = users_db.username_of(uid)
             try:
                 users_db.delete_account(uid, form().get("password"))
             except users_db.Bad:
@@ -609,6 +687,7 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     users_db.caption_pic(uid, int(m[1]), form().get("title"))
                 return {"ok": True}
+        self.unknown_path(uid)
         raise users_db.Bad(404, "not found")
 
     def log_in(self, token):
@@ -624,8 +703,12 @@ if __name__ == "__main__":
         print("First run: building the database (about 30 s)...")
         build_db.build()
     users_db.init()
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    except OSError:
+        sys.exit(f"Port {PORT} is busy: is server.py already running in another terminal?")
     print(f"Open http://localhost:{PORT}   (Ctrl+C to stop)")
     try:
-        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+        server.serve_forever()
     except KeyboardInterrupt:
         pass

@@ -663,13 +663,15 @@ dd {
   cursor: pointer;
 }
 
-.hidden-works ul {
+.hidden-works ul,
+.session-list {
   margin: 0 0 8px;
   padding: 0;
   list-style: none;
 }
 
-.hidden-works li {
+.hidden-works li,
+.session-list li {
   display: flex;
   align-items: center;
   justify-content: space-between;

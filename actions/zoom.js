@@ -100,6 +100,44 @@ stage.addEventListener('gesturechange', event => {
 });
 
 
+// Two fingers on other phones (Android): pinch. Safari has its gesture events above, so not there.
+const fingers = new Map();     // finger id -> where it is
+let pinch = null;              // finger distance and zoom when the pinch started, or null
+
+function fingerGap() {
+  const [a, b] = [...fingers.values()];
+  return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+}
+
+if (!('GestureEvent' in window)) {
+  stage.addEventListener('pointerdown', event => {
+    if (event.pointerType !== 'touch') return;
+    fingers.set(event.pointerId, event);
+    if (fingers.size === 2) {
+      pinch = { gap: fingerGap(), zoom };
+      drag = null;             // the first finger was moving the picture: now both zoom it
+    }
+  });
+  stage.addEventListener('pointermove', event => {
+    if (!fingers.has(event.pointerId)) return;
+    fingers.set(event.pointerId, event);
+    if (!pinch || fingers.size !== 2) return;
+    const [a, b] = [...fingers.values()];
+    const middle = pointOf({ clientX: (a.clientX + b.clientX) / 2, clientY: (a.clientY + b.clientY) / 2 });
+    setZoom(pinch.zoom * fingerGap() / pinch.gap, ...middle);
+  });
+  const lift = event => {
+    fingers.delete(event.pointerId);
+    if (fingers.size < 2 && pinch) {
+      pinch = null;
+      drag = null;             // lift and touch again to move: no jump to where the other finger was
+    }
+  };
+  stage.addEventListener('pointerup', lift);
+  stage.addEventListener('pointercancel', lift);
+}
+
+
 // ========== DRAG ==========
 
 let drag = null;               // where the mouse was, or null
@@ -111,7 +149,7 @@ stage.addEventListener('pointerdown', event => {
 });
 
 stage.addEventListener('pointermove', event => {
-  if (!drag) return;
+  if (!drag || pinch) return;
   moveX += event.clientX - drag.x;
   moveY += event.clientY - drag.y;
   drag = { x: event.clientX, y: event.clientY };

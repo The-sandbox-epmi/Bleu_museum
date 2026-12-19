@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import hmac
 import json
@@ -5,7 +6,10 @@ import os
 import re
 import secrets
 import sqlite3
+import struct
+import sys
 import threading
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,11 +20,12 @@ UPLOADS = ROOT / "uploads"
 AUDIT_LOG = ROOT / "logs" / "auth.log"  # one JSON object per line: easy to feed to Wazuh / any SIEM
 AUDIT_MAX = 10 * 1024 * 1024  # then auth.log becomes auth.log.1 (one old file kept): a flood can't fill the disk
 audit_lock = threading.Lock()
-upload_lock = threading.Lock()  # one upload at a time: see add_pic and set_avatar
+upload_lock = threading.Lock()  # one upload (or delete of files) at a time: see add_pic, set_avatar
 request = threading.local()  # the HTTP request this thread is answering: server.py puts its ip and User-Agent here
 SESSION_DAYS = 30
 MAX_SESSIONS = 20  # devices logged in at once, per account: the oldest is logged out
 MAX_UPLOAD = 5 * 1024 * 1024  # 5 MB
+MAX_PIXELS = 25_000_000  # per picture; the page shrinks uploads to 2400 px a side (5.8 million)
 MAX_PICS = 500         # per account: with 5 MB each, one account can't fill the disk
 MAX_COLLECTIONS = 200  # per account
 MAX_SAVES = 10_000     # saved works per account (200 collections x every work would be 52 million rows)
@@ -44,7 +49,10 @@ CREATE TABLE IF NOT EXISTS users (
     created  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     last_login TEXT,  -- the last login: shown at the next one ("wasn't me?")
     last_ip    TEXT,
-    last_ua    TEXT
+    last_ua    TEXT,
+    totp_secret  TEXT,     -- two-step login: the authenticator app's key (base32), NULL = off
+    totp_pending TEXT,     -- a key being set up, until the first code proves the app has it
+    totp_last    INTEGER   -- the last 30-second step whose code was used: no code works twice
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -97,6 +105,12 @@ CREATE TABLE IF NOT EXISTS views (
     seen    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (user_id, art_id)
 );
+-- two-step login backups: lost the phone? each of these works once instead of the app's code
+CREATE TABLE IF NOT EXISTS recovery_codes (
+    user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,  -- SHA-256 only: a leaked users.db holds no usable code
+    PRIMARY KEY (user_id, code_hash)
+);
 CREATE TABLE IF NOT EXISTS hidden (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     art_id  INTEGER NOT NULL,
@@ -130,6 +144,9 @@ def init():
     if "last_login" not in columns("users"):
         for column in ("last_login", "last_ip", "last_ua"):
             con.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+    if "totp_secret" not in columns("users"):
+        for column, kind in (("totp_secret", "TEXT"), ("totp_pending", "TEXT"), ("totp_last", "INTEGER")):
+            con.execute(f"ALTER TABLE users ADD COLUMN {column} {kind}")
     if "ip" not in columns("sessions"):
         con.execute("ALTER TABLE sessions ADD COLUMN ip TEXT")
         con.execute("ALTER TABLE sessions ADD COLUMN ua TEXT")
@@ -176,9 +193,10 @@ def next_position(con, cid):
 
 class Bad(Exception):
     """A request we refuse. code = HTTP status, the message is shown to the user."""
-    def __init__(self, code, message):
+    def __init__(self, code, message, **extra):
         super().__init__(message)
         self.code = code
+        self.extra = extra  # more for the page, e.g. mfa=True: "ask for the app's code"
 
 
 def text(value, name, low, high):
@@ -188,18 +206,23 @@ def text(value, name, low, high):
     return value.strip()
 
 
+def append_log(path, line):
+    """One line to a log in logs/. At AUDIT_MAX it becomes name.1 (one old file kept)."""
+    path.parent.mkdir(exist_ok=True)
+    with audit_lock:
+        if path.exists() and path.stat().st_size > AUDIT_MAX:
+            path.replace(path.with_name(path.name + ".1"))
+        with open(path, "a") as f:
+            f.write(line + "\n")
+
+
 def audit(event, username, ip, **extra):
     """Write one security event to logs/auth.log (who, what, from where, when)."""
-    AUDIT_LOG.parent.mkdir(exist_ok=True)
     line = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "event": event, "user": username, "ip": ip, **extra}
     if ua := getattr(request, "ua", None):
         line["ua"] = ua  # "curl/8.7.1", "python-requests/2.32": scripts, not browsers
-    with audit_lock:
-        if AUDIT_LOG.exists() and AUDIT_LOG.stat().st_size > AUDIT_MAX:
-            AUDIT_LOG.replace(AUDIT_LOG.with_name(AUDIT_LOG.name + ".1"))
-        with open(AUDIT_LOG, "a") as f:
-            f.write(json.dumps(line) + "\n")  # JSON escapes newlines: a username can't fake a log line
+    append_log(AUDIT_LOG, json.dumps(line))  # JSON escapes newlines: a username can't fake a log line
 
 
 # ---------- 2. Sign up, log in ----------
@@ -224,8 +247,11 @@ COMMON_PASSWORDS = {
 def check_new_password(password, username=""):
     if not isinstance(password, str) or not 8 <= len(password) <= 200:
         raise Bad(400, "Password: 8 to 200 characters")
-    if password.lower() in COMMON_PASSWORDS or password.lower() == username.lower():
+    if password.lower() in COMMON_PASSWORDS:
         raise Bad(400, "That password is too easy to guess: pick another")
+    # "alice2024", "Alice_123!": the username is the first thing a guesser tries, so the rest must stand alone
+    if username and len(password.lower().replace(username.lower(), "")) < 8:
+        raise Bad(400, "Too close to your username: pick something else")
 
 
 def password_ok(con, uid, password):
@@ -250,17 +276,107 @@ def signup(username, password):
         return new_session(con, uid)
 
 
-def login(username, password):
-    """Check the password. Returns a session token."""
+def login(username, password, code=None):
+    """Check the password (and the app's code, if two-step login is on). Returns a session token."""
     if not isinstance(username, str) or not isinstance(password, str) or len(password) > 200:
         raise Bad(401, "Wrong username or password")
     with closing(connect()) as con, con:
-        row = con.execute("SELECT id, pw_hash, salt FROM users WHERE username = ?", (username,)).fetchone()
+        row = con.execute("SELECT id, pw_hash, salt, totp_secret FROM users WHERE username = ?", (username,)).fetchone()
         # hash even when the user doesn't exist: same wait, so the timing doesn't reveal usernames
         given = hash_pw(password, row["salt"] if row else DUMMY_SALT)
         if not row or not hmac.compare_digest(given, row["pw_hash"]):
             raise Bad(401, "Wrong username or password")
+        if row["totp_secret"]:
+            if not code:
+                raise Bad(401, "Enter the 6-digit code from your authenticator app", mfa=True)
+            if not (totp_ok(con, row["id"], row["totp_secret"], code) or recovery_ok(con, row["id"], code)):
+                raise Bad(401, "Wrong code: use the newest one in your app", mfa=True, wrong_code=True)
         return new_session(con, row["id"])
+
+
+# ---------- Two-step login (TOTP, RFC 6238: what authenticator apps use) ----------
+
+TOTP_STEP = 30  # seconds a code lasts
+
+
+def totp_code(secret, step):
+    """The 6-digit code for one 30-second step: HMAC-SHA1 of the step number, cut down (RFC 4226)."""
+    digest = hmac.new(base64.b32decode(secret), struct.pack(">Q", step), hashlib.sha1).digest()
+    start = digest[-1] & 0x0F
+    return f"{(int.from_bytes(digest[start:start + 4], 'big') & 0x7FFFFFFF) % 1_000_000:06d}"
+
+
+def totp_ok(con, uid, secret, code):
+    """Is it the code of now (or 30 s either side: phone clocks drift)? A code that worked once never works
+    again, so a code someone saw over your shoulder is useless after you used it."""
+    if not isinstance(code, str) or not re.fullmatch(r"\d{6}", code.replace(" ", "")):
+        return False
+    code, now = code.replace(" ", ""), int(time.time()) // TOTP_STEP
+    last = con.execute("SELECT totp_last FROM users WHERE id = ?", (uid,)).fetchone()["totp_last"] or 0
+    for step in (now - 1, now, now + 1):
+        if step > last and hmac.compare_digest(totp_code(secret, step), code):
+            con.execute("UPDATE users SET totp_last = ? WHERE id = ?", (step, uid))
+            return True
+    return False
+
+
+RECOVERY_CODES = 8
+
+
+def recovery_hash(code):
+    return hashlib.sha256(re.sub(r"[^a-z0-9]", "", code.lower()).encode()).hexdigest()  # "AbCd-…" = "abcd…"
+
+
+def recovery_ok(con, uid, code):
+    """A recovery code instead of the app's: right ones work once (they're deleted)."""
+    if not isinstance(code, str) or len(code) > 40:
+        return False
+    used = con.execute("DELETE FROM recovery_codes WHERE user_id = ? AND code_hash = ?",
+                       (uid, recovery_hash(code))).rowcount == 1
+    if used:
+        request.used_recovery = True  # server.py logs it: the phone is lost, or someone has the codes
+    return used
+
+
+def mfa_start(uid, password):
+    """A new key for the app. Nothing changes until mfa_confirm gets a right code. Needs the password:
+    otherwise a stolen session could turn it on with the thief's phone and lock the owner out."""
+    secret = base64.b32encode(os.urandom(20)).decode()  # 160 bits, as RFC 4226 advises
+    with closing(connect()) as con, con:
+        if not password_ok(con, uid, password):
+            raise Bad(403, "Password is wrong")
+        con.execute("UPDATE users SET totp_pending = ? WHERE id = ?", (secret, uid))
+    return secret
+
+
+def mfa_confirm(uid, code):
+    """The app shows the right code: two-step login is on from now. Returns the recovery codes (shown once)."""
+    with closing(connect()) as con, con:
+        pending = con.execute("SELECT totp_pending FROM users WHERE id = ?", (uid,)).fetchone()["totp_pending"]
+        if not pending:
+            raise Bad(409, "Start again: no key is being set up")
+        if not totp_ok(con, uid, pending, code):
+            raise Bad(400, "Wrong code: check the key in your app and use the newest code")
+        con.execute("UPDATE users SET totp_secret = totp_pending, totp_pending = NULL WHERE id = ?", (uid,))
+        # shown once, kept only as hashes: "k3j9-x2pq-…", 60 random bits each
+        codes = ["-".join(re.findall("....", base64.b32encode(os.urandom(8)).decode()[:12].lower()))
+                 for _ in range(RECOVERY_CODES)]
+        con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (uid,))
+        con.executemany("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)",
+                        [(uid, recovery_hash(c)) for c in codes])
+        return codes
+
+
+def mfa_disable(uid, password, code):
+    """Off again. Needs the password AND a code: a stolen session alone can't turn it off."""
+    with closing(connect()) as con, con:
+        row = con.execute("SELECT totp_secret FROM users WHERE id = ?", (uid,)).fetchone()
+        if not password_ok(con, uid, password):
+            raise Bad(403, "Password is wrong")
+        if row["totp_secret"] and not (totp_ok(con, uid, row["totp_secret"], code) or recovery_ok(con, uid, code)):
+            raise Bad(403, "Wrong code")
+        con.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", (uid,))
+        con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (uid,))
 
 
 # ---------- 3. Sessions ----------
@@ -349,9 +465,10 @@ def change_password(uid, old, new):
 
 def delete_account(uid, password):
     """Delete the user, everything they own (cascade), and their files on disk."""
-    with closing(connect()) as con, con:
-        if not password_ok(con, uid, password):
+    with closing(connect()) as con:
+        if not password_ok(con, uid, password):  # outside the lock: scrypt is slow, uploads needn't wait
             raise Bad(403, "Password is wrong")
+    with upload_lock, closing(connect()) as con, con:  # an upload landing mid-delete would leave a file nobody owns
         files = [r[0] for r in con.execute("""SELECT p.filename FROM pics p
                                               JOIN collections c ON c.id = p.collection_id
                                               WHERE c.user_id = ?
@@ -399,8 +516,11 @@ def me(uid):
     """Just what the page keeps about you: names, avatar, your collections (for the Save menu)
     and saved: {art id: [ids of your collections it's in]}. Asked often, so no covers or counts."""
     with closing(connect()) as con:
-        out = dict(con.execute("""SELECT u.username, p.display_name, p.avatar FROM users u
+        out = dict(con.execute("""SELECT u.username, p.display_name, p.avatar, u.totp_secret IS NOT NULL AS mfa FROM users u
                                   JOIN profiles p ON p.user_id = u.id WHERE u.id = ?""", (uid,)).fetchone())
+        out["mfa"] = bool(out["mfa"])
+        if out["mfa"]:  # Settings says how many are left
+            out["recovery_left"] = con.execute("SELECT count(*) FROM recovery_codes WHERE user_id = ?", (uid,)).fetchone()[0]
         out["collections"] = [dict(c) for c in con.execute(
             "SELECT id, name FROM collections WHERE user_id = ? ORDER BY created, id", (uid,))]
         out["saved"] = {}
@@ -420,7 +540,8 @@ def export_data(uid):
             c["works"] = rows("SELECT art_id, position, created FROM collection_items WHERE collection_id = ? ORDER BY position", c["id"])
             c["pictures"] = rows("SELECT filename, title, position, created FROM pics WHERE collection_id = ? ORDER BY position", c["id"])
         return {
-            "account": rows("SELECT username, created, last_login, last_ip, last_ua FROM users WHERE id = ?")[0],
+            "account": rows("""SELECT username, created, last_login, last_ip, last_ua,
+                               totp_secret IS NOT NULL AS two_step_login FROM users WHERE id = ?""")[0],  # on/off, never the key
             "profile": rows("SELECT display_name, bio, avatar, created FROM profiles WHERE user_id = ?")[0],
             "sessions": rows("SELECT created, expires, ip, ua FROM sessions WHERE user_id = ? ORDER BY id"),
             "collections": collections,
@@ -443,6 +564,9 @@ def save_upload(data):
     ext = next((e for magic, e in KINDS.items() if data.startswith(magic)), None)
     if not ext:
         raise Bad(415, "Only JPEG or PNG pictures")
+    width, height = picture_size(data)
+    if width * height > MAX_PIXELS:  # 5 MB can hold 50000 x 50000 px of one colour: it'd freeze every viewer's tab
+        raise Bad(413, f"That picture is too big: at most {MAX_PIXELS // 1_000_000} million pixels")
     data = (strip_jpeg if ext == ".jpg" else strip_png)(data)
     UPLOADS.mkdir(exist_ok=True)
     name = secrets.token_hex(16) + ext  # random: users never choose a path on our disk
@@ -463,6 +587,18 @@ def strip_jpeg(data):
             out += data[i:i + size]
         i += size
     return bytes(out + data[i:])
+
+
+def picture_size(data):
+    """(width, height) from the header, or (0, 0) if it isn't there (then no browser can draw it either)."""
+    if data.startswith(b"\x89PNG") and data[12:16] == b"IHDR":
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    i = 2
+    while i + 9 <= len(data) and data[i] == 0xFF and data[i + 1] != 0xDA:
+        if 0xC0 <= data[i + 1] <= 0xCF and data[i + 1] not in (0xC4, 0xC8, 0xCC):  # SOF: the frame's size
+            return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+        i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
+    return 0, 0
 
 
 def strip_png(data):
@@ -500,6 +636,15 @@ def set_avatar(uid, data):
     return name
 
 
+def remove_avatar(uid):
+    """Back to no picture: the file goes from the disk too."""
+    with upload_lock:
+        with closing(connect()) as con, con:
+            old = con.execute("SELECT avatar FROM profiles WHERE user_id = ?", (uid,)).fetchone()["avatar"]
+            con.execute("UPDATE profiles SET avatar = NULL WHERE user_id = ?", (uid,))
+        remove_file(old)
+
+
 # ---------- 5. Collections ----------
 
 def owned(con, uid, cid):
@@ -535,10 +680,11 @@ def update_collection(uid, cid, name, description, public):
 
 
 def delete_collection(uid, cid):
-    with closing(connect()) as con, con:
-        owned(con, uid, cid)
-        files = [r["filename"] for r in con.execute("SELECT filename FROM pics WHERE collection_id = ?", (cid,))]
-        con.execute("DELETE FROM collections WHERE id = ?", (cid,))  # cascade removes items + pics rows
+    with upload_lock:  # an upload into it right now would hit a gone collection halfway (a 500)
+        with closing(connect()) as con, con:
+            owned(con, uid, cid)
+            files = [r["filename"] for r in con.execute("SELECT filename FROM pics WHERE collection_id = ?", (cid,))]
+            con.execute("DELETE FROM collections WHERE id = ?", (cid,))  # cascade removes items + pics rows
     for f in files:  # ...but not the files on disk
         remove_file(f)
 
@@ -712,6 +858,36 @@ def delete_pic(uid, pic_id):
     remove_file(filename)
 
 
+def admin_reset(username, what, new_password=None):
+    """For whoever runs the server, when a user is locked out: turn off two-step login, or set a new
+    password. Either way every session of theirs ends, and it goes to the audit log."""
+    with closing(connect()) as con, con:
+        row = con.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        if not row:
+            raise Bad(404, f"No user called {username}")
+        if what == "2fa":
+            con.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", (row["id"],))
+            con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (row["id"],))
+        else:
+            check_new_password(new_password, username)
+            salt = os.urandom(16)
+            con.execute("UPDATE users SET pw_hash = ?, salt = ? WHERE id = ?", (hash_pw(new_password, salt), salt, row["id"]))
+        con.execute("DELETE FROM sessions WHERE user_id = ?", (row["id"],))
+    audit(f"admin_reset_{what}", username, "console")
+
+
 if __name__ == "__main__":
+    # python3 users_db.py                         create the tables
+    # python3 users_db.py reset-2fa alice         alice lost her phone and her recovery codes
+    # python3 users_db.py reset-password alice    alice forgot her password (asks for the new one)
+    import getpass
     init()
-    print("users.db ready")
+    if len(sys.argv) == 3 and sys.argv[1] in ("reset-2fa", "reset-password"):
+        what = sys.argv[1].removeprefix("reset-")
+        try:
+            admin_reset(sys.argv[2], what, getpass.getpass("New password: ") if what == "password" else None)
+        except Bad as e:
+            sys.exit(str(e))
+        print(f"Done: {sys.argv[2]} is logged out everywhere.")
+    else:
+        print("users.db ready")

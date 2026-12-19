@@ -6,3 +6,5 @@ met.tmp
 __pycache__/
 uploads/
 logs/
+cert.pem
+key.pem

@@ -40,6 +40,7 @@ body {
 html {
   accent-color: var(--accent);
   caret-color: var(--accent);
+  scroll-padding-top: 120px;  /* Tab to a card half under the sticky bar: it scrolls out from under it */
 }
 
 a {
@@ -115,6 +116,29 @@ button[aria-pressed=true] {
 
 /* ========== 1. TOP BAR ========== */
 /* grey-white bar under the petrol name band; glass once it sticks */
+/* off screen until a keyboard user tabs to it */
+#skip {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  z-index: 10;
+  padding: 10px 16px;
+  border-radius: 10px;
+  background: #fff;  /* it opens over the blue band: white stands out */
+  color: var(--blue);
+  font-weight: 600;
+  text-decoration: none;
+  transform: translateY(-200%);
+}
+
+#skip:focus {
+  transform: none;
+}
+
+#grid:focus {
+  outline: none;  /* only the fallback target when there's no work yet */
+}
+
 header {
   position: sticky;
   top: 0;
@@ -217,7 +241,8 @@ header option {
 
 /* ========== 2. GRID ========== */
 /* hidden on screen, still read out by screen readers (app.js fills it) */
-#count {
+#count,
+#now-showing {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -680,6 +705,10 @@ dd {
   border-bottom: .5px solid var(--hair);
 }
 
+.session-list .soft {
+  white-space: nowrap;  /* "This device" on one line, even on a phone */
+}
+
 .session-buttons {
   display: flex;
   flex-wrap: wrap;
@@ -783,6 +812,12 @@ dd {
     transition: none !important;
     animation: none !important;
   }
+}
+
+/* ========== WINDOWS HIGH CONTRAST ========== */
+/* it drops background colours, and our controls have no border: without this they'd be bare text */
+@media (forced-colors: active) {
+  input, select, button, textarea { border: 1px solid; }
 }
 
 /* ========== 4. ACCOUNT ========== */
@@ -1068,6 +1103,76 @@ button.danger {
   font-weight: 600;
   letter-spacing: 0;
   text-transform: none;
+}
+
+/* the Show/Hide button sits inside the password box, on the right */
+.eye-box {
+  position: relative;
+  display: grid;
+}
+
+.eye-box input {
+  padding-right: 64px;
+}
+
+.show-password {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  transform: translateY(-50%);
+  min-height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  background: none;
+  color: var(--accent-text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.caps-warning {
+  color: #b25000;  /* orange: a heads-up, not an error (4.6:1 on white) */
+  font-weight: 600;
+}
+
+.caps-warning[hidden] {
+  display: none;
+}
+
+.show-password:hover {
+  background: var(--fill);
+}
+
+.field[hidden] {
+  display: none;  /* .field's grid would beat [hidden] */
+}
+
+.mfa {
+  display: grid;
+  gap: 10px;
+  justify-items: start;
+}
+
+.mfa p {
+  margin: 0;
+}
+
+.mfa-key {
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--fill);
+  font: 600 17px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
+  letter-spacing: .04em;
+  user-select: all;  /* one click selects the whole key, to copy it */
+}
+
+.recovery-codes {
+  display: block;
+  white-space: pre;  /* one code per line */
+  margin: 10px 0;
+}
+
+.mfa .stack {
+  width: 100%;
 }
 
 .field {

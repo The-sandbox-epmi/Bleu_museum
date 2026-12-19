@@ -3,13 +3,18 @@
 Each test uses a throwaway users.db, uploads/ and auth.log in a temp folder:
 your real accounts are never touched. The feed tests read met.db (read-only).
 """
+import base64
 import contextlib
 import io
+import http.client
 import json
+import socket
 import sqlite3
 import sys
 import tempfile
 import threading
+import time
+import types
 import unittest
 from pathlib import Path
 
@@ -18,10 +23,22 @@ import server  # noqa: E402
 import users_db  # noqa: E402
 from users_db import Bad  # noqa: E402
 
+def met_db_ready():
+    """met.db is built from the Met's CSV (a big Git LFS download): CI doesn't have it."""
+    try:  # mode=ro: opening a missing file must not create an empty one
+        with sqlite3.connect(f"file:{server.build_db.DB}?mode=ro", uri=True) as con:
+            return bool(con.execute("SELECT 1 FROM sqlite_master WHERE name = 'art'").fetchone())
+    except sqlite3.Error:
+        return False
+
+
+needs_met = unittest.skipUnless(met_db_ready(), "needs met.db (python3 server.py builds it from the Met's CSV)")
+
 PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 20  # starts like a PNG: that's all the upload check looks at
 
 
 class Images(unittest.TestCase):
+    @needs_met
     def test_unknown_id_never_reaches_the_met(self):
         real = server.urllib.request.urlopen
         def no_network(*args, **kwargs):
@@ -34,6 +51,7 @@ class Images(unittest.TestCase):
 
 
 class Search(unittest.TestCase):
+    @needs_met
     def test_long_queries_are_cut_to_ten_different_words(self):
         same = server.search({"q": ["e"], "hl": ["0"]})["total"]
         self.assertEqual(server.search({"q": [" ".join(["e"] * 200)], "hl": ["0"]})["total"], same)
@@ -167,6 +185,76 @@ class HandlerLogs(Base):
         self.assertNotIn(b"division", fake.wfile.getvalue())  # the browser gets no details
 
 
+class ConnectionCap(Base):
+    def test_one_address_cant_hold_every_thread(self):
+        saved, server.MAX_CONNECTIONS = server.MAX_CONNECTIONS, 3
+        httpd = server.Server(("127.0.0.1", 0), server.Handler)  # port 0: any free one
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        idle = [socket.create_connection(httpd.server_address) for _ in range(5)]  # open, send nothing
+        try:
+            time.sleep(0.3)
+            closed = 0
+            for sock in idle:
+                sock.settimeout(0.2)
+                try:
+                    closed += sock.recv(1) == b""
+                except socket.timeout:
+                    pass  # still open: one of the 3 allowed
+            self.assertEqual(closed, 2)
+            self.assertEqual(json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])["event"], "too_many_connections")
+        finally:
+            for sock in idle:
+                sock.close()
+            httpd.shutdown()
+            httpd.server_close()
+            server.MAX_CONNECTIONS = saved
+            server.refused_logged.clear()
+
+
+class Head(Base):
+    def test_head_is_get_without_the_body(self):
+        httpd = server.Server(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            answers = {}
+            for method in ("GET", "HEAD"):
+                con = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+                con.request(method, "/")
+                r = con.getresponse()
+                answers[method] = (r.status, r.getheader("Content-Length"), r.read())
+                con.close()
+            self.assertEqual(answers["HEAD"][:2], answers["GET"][:2])  # same status, same length
+            self.assertEqual(answers["HEAD"][2], b"")
+            self.assertGreater(len(answers["GET"][2]), 0)
+            log = users_db.AUDIT_LOG.read_text() if users_db.AUDIT_LOG.exists() else ""
+            self.assertNotIn("bad_method", log)  # a HEAD isn't a probe
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+class AccessLog(Base):
+    def test_every_request_is_one_combined_line(self):
+        httpd = server.Server(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            for raw in (b'GET /nothing?q=1%27%20OR%201=1 HTTP/1.1\r\nUser-Agent: sqlmap/1.8\r\nReferer: x"y\r\n\r\n',
+                        b'GET /a"b\x01 HTTP/1.1\r\n\r\n'):  # a quote and a control character: must stay one line
+                with socket.create_connection(httpd.server_address) as sock:
+                    sock.sendall(raw)
+                    sock.recv(65536)
+            time.sleep(0.2)
+            lines = users_db.AUDIT_LOG.with_name("access.log").read_text().splitlines()
+            self.assertEqual(len(lines), 2)
+            # what Wazuh's "web-accesslog" decoder expects: ip - - [date] "request" status size "referer" "agent"
+            self.assertRegex(lines[0], r'^127\.0\.0\.1 - - \[\d\d/\w{3}/\d{4}:\d\d:\d\d:\d\d \+0000\] '
+                                       r'"GET /nothing\?q=1%27%20OR%201=1 HTTP/1\.1" 404 - "x\\"y" "sqlmap/1\.8"$')
+            self.assertIn(r'/a\"b\u0001', lines[1])
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
 class Collections(Base):
     def test_private_collection_is_hidden_from_others(self):
         cid = users_db.create_collection(self.alice, "Secret", "", public=False)
@@ -199,7 +287,7 @@ class Collections(Base):
         users_db.add_art(self.alice, b, 7)
         mine = users_db.me(self.alice)
         self.assertEqual(sorted(mine["saved"]["7"]), [a, b])
-        self.assertEqual({"username", "display_name", "avatar", "collections", "saved"}, set(mine))
+        self.assertEqual({"username", "display_name", "avatar", "mfa", "collections", "saved"}, set(mine))
 
     def order_of(self, cid):
         return [f'{i["type"]}:{i.get("art_id") or i["id"]}' for i in users_db.collection(cid, self.alice)["items"]]
@@ -247,6 +335,7 @@ class Collections(Base):
 
 
 class Feed(Base):
+    @needs_met
     def test_feed_mixes_artists_and_skips_saved(self):
         gogh = [w["id"] for w in server.search({"q": ["van gogh"], "hl": ["0"]})["items"][:3]]
         cid = users_db.create_collection(self.alice, "A", "")
@@ -259,6 +348,7 @@ class Feed(Base):
         top = [w["artist"] for w in out["items"][:10]]
         self.assertLessEqual(top.count("Vincent van Gogh"), 2)
 
+    @needs_met
     def test_feed_explains_itself_and_adds_surprises(self):
         cid = users_db.create_collection(self.alice, "A", "")
         for w in server.search({"q": ["hokusai"], "hl": ["0"]})["items"][:3]:
@@ -268,6 +358,7 @@ class Feed(Base):
         self.assertTrue(any(r and r.startswith("Because you like") for r in reasons))
         self.assertIn("Something different", reasons)
 
+    @needs_met
     def test_hidden_works_leave_the_feed(self):
         cid = users_db.create_collection(self.alice, "A", "")
         for w in server.search({"q": ["hokusai"], "hl": ["0"]})["items"][:3]:
@@ -277,6 +368,7 @@ class Feed(Base):
         again = server.feed({"sort": ["foryou"], "hl": ["0"]}, self.alice)["items"]
         self.assertNotIn(first, [w["id"] for w in again])
 
+    @needs_met
     def test_opened_works_leave_the_feed(self):
         cid = users_db.create_collection(self.alice, "A", "")
         for w in server.search({"q": ["hokusai"], "hl": ["0"]})["items"][:3]:
@@ -286,6 +378,7 @@ class Feed(Base):
         again = server.feed({"sort": ["foryou"], "hl": ["0"]}, self.alice)["items"]
         self.assertNotIn(first, [w["id"] for w in again])
 
+    @needs_met
     def test_views_alone_start_a_feed_and_reset_forgets(self):
         art = server.search({"q": ["hokusai"], "hl": ["0"]})["items"][0]["id"]
         users_db.record_view(self.bob, art)
@@ -303,12 +396,14 @@ class Feed(Base):
         self.assertAlmostEqual(weights[2], weights[1] / 2, places=2)  # half-life: 30 days = half
         self.assertEqual(skip, [1, 2])
 
+    @needs_met
     def test_taste_prefers_rare_terms(self):
         # "Men" scores more raw points (2 works x 2) than Hokusai (1 work x 3), but it's on thousands of works
         hokusai = {"artist": "Katsushika Hokusai", "culture": "", "tags": "Men", "classification": ""}
         other = {"artist": "", "culture": "", "tags": "Men", "classification": ""}
         self.assertEqual(server.taste([(hokusai, 1), (other, 1)])[0], "Katsushika Hokusai")
 
+    @needs_met
     def test_name_variants_share_one_slot(self):
         a = {"artist": "Katsushika Hokusai 葛飾北斎", "culture": "", "tags": "", "classification": ""}
         b = {"artist": "Katsushika Hokusai", "culture": "", "tags": "", "classification": ""}
@@ -330,6 +425,19 @@ class Feed(Base):
         self.assertNotIn(b"GPS", (users_db.UPLOADS / name).read_bytes())
         self.assertEqual(users_db.strip_jpeg(b"\xff\xd8\xff"), b"\xff\xd8\xff")  # too short: kept as is
 
+    def test_pixel_bombs_are_refused(self):
+        # tiny files that claim a huge picture: decoding one would freeze the tab of everyone who views it
+        png = lambda w, h: (b"\x89PNG\r\n\x1a\n" + (13).to_bytes(4, "big") + b"IHDR"
+                            + w.to_bytes(4, "big") + h.to_bytes(4, "big") + b"\x08\x02\0\0\0crc!")
+        sof = lambda w, h: b"\xff\xc2\x00\x11\x08" + h.to_bytes(2, "big") + w.to_bytes(2, "big") + b"\x03" + b"\0" * 9
+        jpeg = lambda w, h: b"\xff\xd8" + b"\xff\xe0\x00\x07JFIF\0" + sof(w, h) + b"\xff\xda\x00\x02\xff\xd9"
+        self.assertEqual(users_db.picture_size(png(2400, 1600)), (2400, 1600))
+        self.assertEqual(users_db.picture_size(jpeg(2400, 1600)), (2400, 1600))
+        users_db.save_upload(png(2400, 1600))
+        users_db.save_upload(jpeg(2400, 1600))
+        self.assertRefused(413, users_db.save_upload, png(50000, 50000))
+        self.assertRefused(413, users_db.save_upload, jpeg(65000, 65000))
+
     def test_easy_passwords_are_refused(self):
         self.assertRefused(400, users_db.signup, "carol", "Password123")
         self.assertRefused(400, users_db.signup, "carol_99", "Carol_99")  # same as the username
@@ -338,6 +446,9 @@ class Feed(Base):
         users_db.signup("dave_1234", "dave's own words")
         dave = users_db.user_of(users_db.login("dave_1234", "dave's own words"))
         self.assertRefused(400, users_db.change_password, dave, "dave's own words", "DAVE_1234")  # its own username
+        self.assertRefused(400, users_db.change_password, dave, "dave's own words", "Dave_1234!!")  # username + a bit
+        self.assertRefused(400, users_db.signup, "erin", "erin2024!")
+        users_db.signup("erin", "erin likes boats")  # the username inside a real sentence is fine
 
     def test_refused_uploads_are_logged(self):
         cid = users_db.create_collection(self.alice, "Mine", "")
@@ -501,6 +612,81 @@ class Feed(Base):
         self.assertEqual((last["ip"], last["ua"]), ("10.0.0.9", "curl/8.7.1"))
         self.assertIsNone(users_db.note_login(self.bob))  # someone else's logins aren't yours
 
+    def test_totp_matches_rfc_6238(self):
+        secret = base64.b32encode(b"12345678901234567890").decode()  # the RFC's test key
+        self.assertEqual(users_db.totp_code(secret, 59 // 30), "287082")            # T = 59 s
+        self.assertEqual(users_db.totp_code(secret, 1111111109 // 30), "081804")    # T = 1111111109 s
+
+    def test_two_step_login(self):
+        now = lambda: int(time.time()) // users_db.TOTP_STEP
+        secret = users_db.mfa_start(self.alice, "alicepassword")
+        self.assertRefused(400, users_db.mfa_confirm, self.alice, "000000" if users_db.totp_code(secret, now()) != "000000" else "111111")
+        self.assertIsNotNone(users_db.login("alice", "alicepassword"))  # not on until confirmed
+        users_db.mfa_confirm(self.alice, users_db.totp_code(secret, now()))
+        self.assertTrue(users_db.me(self.alice)["mfa"])
+        with self.assertRaises(Bad) as asked:
+            users_db.login("alice", "alicepassword")
+        self.assertEqual(asked.exception.extra, {"mfa": True})
+        self.assertRefused(401, users_db.login, "alice", "wrong-password", users_db.totp_code(secret, now() + 1))
+        token = users_db.login("alice", "alicepassword", users_db.totp_code(secret, now() + 1))
+        self.assertEqual(users_db.user_of(token), self.alice)
+        self.assertRefused(401, users_db.login, "alice", "alicepassword", users_db.totp_code(secret, now() + 1))  # used: never twice
+        self.assertRefused(403, users_db.mfa_disable, self.alice, "wrong-password", "123456")
+        self.assertRefused(403, users_db.mfa_disable, self.alice, "alicepassword", "12345x")
+        self.assertRefused(403, users_db.mfa_disable, self.alice, "alicepassword",
+                           users_db.totp_code(secret, now()))  # older than the last code used: refused too
+        real = users_db.time
+        users_db.time = types.SimpleNamespace(time=lambda: real.time() + 90)  # 90 s later
+        try:
+            users_db.mfa_disable(self.alice, "alicepassword", users_db.totp_code(secret, now() + 3))
+        finally:
+            users_db.time = real
+        self.assertFalse(users_db.me(self.alice)["mfa"])
+        self.assertIsNotNone(users_db.login("alice", "alicepassword"))  # off: the password alone again
+
+    def test_turning_on_two_step_needs_the_password(self):
+        self.assertRefused(403, users_db.mfa_start, self.alice, "not-the-password")  # a stolen session alone can't
+
+    def test_recovery_codes_work_once(self):
+        secret = users_db.mfa_start(self.alice, "alicepassword")
+        codes = users_db.mfa_confirm(self.alice, users_db.totp_code(secret, int(time.time()) // 30))
+        self.assertEqual(len(set(codes)), users_db.RECOVERY_CODES)
+        with sqlite3.connect(users_db.DB_PATH) as con:  # only hashes are kept
+            stored = [r[0] for r in con.execute("SELECT code_hash FROM recovery_codes")]
+        self.assertFalse(set(codes) & set(stored))
+        users_db.request.used_recovery = False
+        token = users_db.login("alice", "alicepassword", codes[0].upper())  # case and dashes don't matter
+        self.assertEqual(users_db.user_of(token), self.alice)
+        self.assertTrue(users_db.request.used_recovery)
+        users_db.request.used_recovery = False
+        self.assertRefused(401, users_db.login, "alice", "alicepassword", codes[0])  # once only
+        self.assertEqual(users_db.me(self.alice)["recovery_left"], users_db.RECOVERY_CODES - 1)
+        users_db.mfa_disable(self.alice, "alicepassword", codes[1])  # lost phone: a code turns it off too
+        self.assertIsNotNone(users_db.login("alice", "alicepassword"))
+        with sqlite3.connect(users_db.DB_PATH) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM recovery_codes").fetchone()[0], 0)
+
+    def test_admin_reset(self):
+        secret = users_db.mfa_start(self.alice, "alicepassword")
+        users_db.mfa_confirm(self.alice, users_db.totp_code(secret, int(time.time()) // 30))
+        token = users_db.login("alice", "alicepassword", users_db.totp_code(secret, int(time.time()) // 30 + 1))
+        users_db.admin_reset("alice", "2fa")
+        self.assertIsNone(users_db.user_of(token))  # logged out everywhere
+        self.assertIsNotNone(users_db.login("alice", "alicepassword"))  # no code needed now
+        self.assertRefused(400, users_db.admin_reset, "alice", "password", "password123")  # still no easy ones
+        users_db.admin_reset("alice", "password", "a brand new phrase")
+        self.assertRefused(401, users_db.login, "alice", "alicepassword")
+        self.assertIsNotNone(users_db.login("alice", "a brand new phrase"))
+        self.assertRefused(404, users_db.admin_reset, "nobody", "2fa")
+        self.assertEqual(json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])["event"], "admin_reset_password")
+
+    def test_remove_avatar_deletes_the_file(self):
+        name = users_db.set_avatar(self.alice, PNG)
+        users_db.remove_avatar(self.alice)
+        self.assertFalse((users_db.UPLOADS / name).exists())
+        self.assertIsNone(users_db.me(self.alice)["avatar"])
+        users_db.remove_avatar(self.alice)  # nothing to remove: fine
+
     def test_saved_works_limit(self):
         saved, users_db.MAX_SAVES = users_db.MAX_SAVES, 2
         try:
@@ -532,6 +718,7 @@ class Feed(Base):
         self.assertEqual([h["art_id"] for h in data["not_interested"]], [7])
         text = json.dumps(data)
         self.assertNotIn("pw_hash", text)
+        self.assertEqual(data["account"]["two_step_login"], 0)
         self.assertNotIn("token", text)
         self.assertNotIn("Bob", text)
 
@@ -548,6 +735,7 @@ class Feed(Base):
         self.assertNotIn("old", store)  # nothing in the last minute: gone, so memory stays small
         self.assertEqual(server.recent_times(store, "nobody", 60), [])
 
+    @needs_met
     def test_feed_skips_other_prints_of_saved_works(self):
         prints = server.arts([45434, 39799])  # two prints of Hokusai's Great Wave
         if len(prints) < 2:
@@ -563,6 +751,7 @@ class Feed(Base):
         self.assertEqual(server.same_work(a), server.same_work(b))
         self.assertIsNone(server.same_work({"artist": "", "title": "Bowl"}))
 
+    @needs_met
     def test_suggest_artists(self):
         names = server.suggest("hoku")
         self.assertEqual(names[0], "Katsushika Hokusai")
@@ -574,6 +763,7 @@ class Feed(Base):
         self.assertEqual(server.suggest('"*) : ('), [])  # only symbols: nothing to look up
         self.assertIsInstance(server.suggest('"NEAR( or'), list)  # FTS words are quoted: no syntax error
 
+    @needs_met
     def test_feed_without_saves_is_a_shuffle(self):
         self.assertNotIn("taste", server.feed({"sort": ["foryou"]}, self.bob))
         self.assertNotIn("taste", server.feed({"sort": ["foryou"]}, None))

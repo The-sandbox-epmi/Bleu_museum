@@ -60,6 +60,8 @@ function make(tag, className = '', text = '') {
   return element;
 }
 
+const SERVER_DOWN = 'Could not reach the local server. Is server.py still running?';
+
 async function getJSON(url, signal) {
   const response = await fetch(url, { signal });
   if (!response.ok) throw new Error(response.status);
@@ -246,7 +248,7 @@ async function loadMore() {
   } catch {
     if (!isOld()) {
       if (offset === 0) clearGrid();
-      $('message').textContent = 'Could not reach the local server. Is server.py still running?';
+      $('message').textContent = SERVER_DOWN;
     }
   } finally {
     if (!isOld()) {
@@ -329,7 +331,8 @@ async function openWork(position) {
   current = position;
   // every work has an address: the link opens it, and Back (a phone's too) closes the viewer
   const hash = '#work/' + work.id;
-  if (!$('viewer').open) {
+  const flipping = $('viewer').open;  // next / previous / slideshow, not a fresh open
+  if (!flipping) {
     $('big-image').removeAttribute('src');  // fresh open: don't flash the last work you saw
     $('viewer').showModal();
     if (location.hash !== hash) history.pushState(null, '', hash);
@@ -350,6 +353,8 @@ async function openWork(position) {
   $('big-image').classList.add('changing');  // the old picture fades back until the new one is ready
   $('detail-status').textContent = '';
   $('big-image').alt = work.title;
+  // a screen reader says the new title (a fresh open already reads it: the dialog is named after it)
+  $('now-showing').textContent = flipping ? [work.title, makerOf(work)].filter(Boolean).join(', ') : '';
 
   let images = null;
   try {
@@ -565,6 +570,9 @@ $('viewer').onclose = () => {
   setTitle();
   if (location.hash.startsWith('#work/')) history.replaceState(null, '', location.pathname + location.search);
   stopSlideshow();
+  // back on the gallery at the work you ended on, not the one you opened (keyboard users keep their place)
+  const last = viewing ? null : works[current];
+  if (last) [...$('grid').children].find(card => card.work === last)?.focus();
   current = -1;
   viewing = null;
   if (backTo) backTo();  // came from a collection or a profile: go back to it
@@ -574,8 +582,8 @@ $('viewer').onclose = () => {
 $('viewer').onkeydown = event => {
   // with Cmd/Ctrl/Alt it's the browser's shortcut (Cmd+← = Back, Cmd+S = save the page), not ours
   if (event.target.matches('input, select, textarea') || event.metaKey || event.ctrlKey || event.altKey) return;
-  if (event.key === 'ArrowRight') goTo(1);
-  if (event.key === 'ArrowLeft') goTo(-1);
+  if (event.key === 'ArrowRight' && !isZoomed()) goTo(1);  // zoomed: the arrows move the picture (zoom.js)
+  if (event.key === 'ArrowLeft' && !isZoomed()) goTo(-1);
   // F = full screen (a slideshow on the big screen); Esc or F again to leave
   if (event.key.toLowerCase() === 'f') {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -600,6 +608,12 @@ $('stage').addEventListener('pointerup', event => {
   if (Math.abs(dx) > 50 && Math.abs(dx) > 2 * Math.abs(dy)) goTo(dx < 0 ? 1 : -1);  // clearly sideways
 });
 $('stage').addEventListener('pointercancel', () => { swipe = null; });
+
+// "Skip to the art": focus the first work (not the address: "#grid" would go through route())
+$('skip').onclick = event => {
+  event.preventDefault();
+  (document.querySelector('#grid .work') || $('grid')).focus();
+};
 
 // "/" anywhere on the gallery: jump to the search box
 document.addEventListener('keydown', event => {
@@ -659,7 +673,12 @@ async function post(url, body = {}) {
     body: isFile ? body : JSON.stringify(body),
   });
   const answer = await response.json().catch(() => ({}));
-  if (!response.ok) throw new Error(answer.error || 'Error ' + response.status);
+  if (response.status === 401 && me) {  // the session ended elsewhere ("Log out everywhere", expired)
+    refreshMe().catch(() => {});        // the header shows "Log in" again
+    answer.error = 'You were logged out: log in again';
+  }
+  // the whole answer rides along: a login can say "now the app's code" (answer.mfa)
+  if (!response.ok) throw Object.assign(new Error(answer.error || 'Error ' + response.status), { answer });
   return answer;
 }
 
@@ -784,6 +803,31 @@ function field(text, type = 'text', value = '') {
   if (type !== 'textarea') input.type = type;
   if (type !== 'file') input.value = value;
   label.append(input);
+  if (type === 'password') {
+    // see what you typed (a typo in a password is invisible otherwise)
+    const eye = make('button', 'show-password', 'Show');
+    eye.type = 'button';  // not the form's submit
+    eye.setAttribute('aria-pressed', 'false');
+    eye.setAttribute('aria-label', 'Show password');
+    eye.onclick = event => {
+      event.preventDefault();  // a click inside a label would also move focus around
+      const shown = input.type === 'password';
+      input.type = shown ? 'text' : 'password';
+      eye.textContent = shown ? 'Hide' : 'Show';
+      eye.setAttribute('aria-pressed', String(shown));
+      input.focus();
+    };
+    const box = make('span', 'eye-box');  // the button sits on the input, whatever comes below it
+    input.replaceWith(box);
+    box.append(input, eye);
+    // Caps Lock: the usual reason a right password "doesn't work"
+    const caps = make('span', 'caps-warning', 'Caps Lock is on');
+    caps.hidden = true;
+    caps.setAttribute('role', 'status');
+    input.addEventListener('keyup', event => { caps.hidden = !event.getModifierState?.('CapsLock'); });
+    input.addEventListener('blur', () => { caps.hidden = true; });
+    label.append(caps);
+  }
   return { label, input };
 }
 
@@ -822,15 +866,29 @@ function showLogin(then = () => showProfile(me.username)) {
   name.input.maxLength = 20;           // the server's limits
   password.input.maxLength = 200;
   password.input.autocomplete = 'current-password';
+  const code = codeField();
+  code.label.hidden = true;  // shown when the server asks for it (two-step login is on)
   const enter = async url => {
-    const { last } = await post(url, { username: name.input.value, password: password.input.value });
+    let last;
+    try {
+      ({ last } = await post(url, { username: name.input.value, password: password.input.value,
+                                    ...(code.label.hidden ? {} : { code: code.input.value }) }));
+    } catch (problem) {
+      if (problem.answer?.mfa) {
+        code.label.hidden = false;
+        lostPhone.hidden = false;
+        code.input.value = '';
+        code.input.focus();
+      }
+      throw problem;  // its message says what to do: "Enter the 6-digit code…" or "Wrong code…"
+    }
     await refreshMe();
     then();
     // the login before this one: if it wasn't you, someone has your password
     if (last) toast(`Last login: ${deviceName(last.ua)} · ${last.ip || 'address not recorded'} · ${shortDate(last.time)}`);
   };
 
-  const form = makeForm('Log in', [name, password], 'Log in', () => enter('/api/login'));
+  const form = makeForm('Log in', [name, password, code], 'Log in', () => enter('/api/login'));
 
   // same fields, other button: make the account instead
   const signup = make('button', 'quiet', 'New here? Sign up with these');
@@ -843,7 +901,18 @@ function showLogin(then = () => showProfile(me.username)) {
       error.textContent = problem.message;
     }
   };
-  form.append(signup);
+  // the phone's number pad can't type a recovery code: switch to letters
+  const lostPhone = make('button', 'quiet', 'Lost your phone? Use a recovery code');
+  lostPhone.type = 'button';
+  lostPhone.hidden = true;
+  lostPhone.onclick = () => {
+    code.input.inputMode = 'text';
+    code.input.autocomplete = 'off';
+    code.label.firstChild.textContent = 'Recovery code';
+    lostPhone.hidden = true;
+    code.input.focus();
+  };
+  form.append(lostPhone, signup);
   openAccount(form);
 }
 
@@ -853,7 +922,12 @@ async function showProfile(username) {
   let profile;
   try {
     profile = await fetchPage('/api/profile/' + encodeURIComponent(username));
-  } catch {
+  } catch (problem) {
+    // only a 404 means it's gone; anything else (server stopped, a crash) is worth another try
+    if (problem.message !== '404') {
+      setTitle('Not loaded');
+      return openAccount(make('p', '', SERVER_DOWN));
+    }
     setTitle('Not found');  // not the last page's name
     return openAccount(make('p', '', 'No such user.'));
   }
@@ -877,16 +951,19 @@ async function showProfile(username) {
   go('#user/' + profile.username, profile.display_name);
 }
 
-// "2026-12-18 17:35:18" (UTC, from SQLite) -> "December 2026"
-function monthYear(sqliteTime) {
-  const date = new Date(sqliteTime.replace(' ', 'T') + 'Z');
-  return date.toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+// SQLite writes UTC as "2026-12-18 17:35:18" (no zone): say so, or the browser reads it as local time
+function fromSqlite(sqliteTime) {
+  return new Date(sqliteTime.replace(' ', 'T') + 'Z');
 }
 
-// "2026-12-22 17:35:18" (UTC, from SQLite) -> "22 Dec, 18:35" (your time zone)
+// -> "December 2026"
+function monthYear(sqliteTime) {
+  return fromSqlite(sqliteTime).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+}
+
+// -> "22 Dec, 18:35" (your time zone)
 function shortDate(sqliteTime) {
-  return new Date(sqliteTime.replace(' ', 'T') + 'Z')
-    .toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  return fromSqlite(sqliteTime).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
 
 // "A very long title that goes on" -> "A very long title th…"
@@ -1012,8 +1089,13 @@ function newCollectionButton() {
 function showSettings() {
   const back = make('button', 'quiet', '← Your profile');
   back.onclick = () => showProfile(me.username);
-  openAccount(back, make('h2', '', 'Settings'), editProfileForm(me), passwordForm(),
-              make('h3', '', 'Feed'), hiddenList(), resetFeedButton(), make('h3', '', 'Session'), sessionList(), logoutButton(),
+  // you first, then keeping the account safe, then the feed, then your data (and leaving)
+  openAccount(back, make('h2', '', 'Settings'),
+              editProfileForm(me),
+              passwordForm(),
+              make('h3', '', 'Two-step login'), mfaSection(),
+              make('h3', '', 'Devices logged in'), sessionList(), logoutButton(),
+              make('h3', '', 'Feed'), hiddenList(), resetFeedButton(),
               make('h3', '', 'Your data'), exportButton(), deleteAccountForm());
   go('#settings', 'Settings');
 }
@@ -1062,13 +1144,31 @@ function editProfileForm(profile) {
   };
   avatar.label.prepend(preview);
 
-  return makeForm('Edit profile', [name, bio, avatar], 'Save profile', async () => {
+  const form = makeForm('Edit profile', [name, bio, avatar], 'Save profile', async () => {
     await post('/api/profile', { display_name: name.input.value, bio: bio.input.value });
     const file = avatar.input.files[0];
     if (file) await postPicture('/api/avatar', file);
     await refreshMe();
     showProfile(profile.username);
   });
+  if (profile.avatar) {
+    // your face off the site: the file is deleted, not just hidden
+    const remove = make('button', 'quiet', 'Remove picture');
+    remove.type = 'button';
+    remove.onclick = async () => {
+      try {
+        await post('/api/avatar/remove');
+      } catch (problem) {
+        return toast(problem.message);
+      }
+      await refreshMe();
+      preview.removeAttribute('src');
+      remove.remove();
+      toast('Picture removed');
+    };
+    avatar.label.after(remove);
+  }
+  return form;
 }
 
 function passwordForm() {
@@ -1104,13 +1204,14 @@ function hiddenList() {
   const list = make('ul');
   details.append(summary, list);
   details.ontoggle = async () => {
-    if (!details.open || list.childElementCount) return;
+    if (!details.open) return;
     let works;
     try {
-      works = await getJSON('/api/hidden');
+      works = await getJSON('/api/hidden');  // fresh at every open: a failed load gets its retry, new hides show up
     } catch {
-      return list.append(make('li', 'soft', 'Could not load them. Try again later.'));
+      return list.replaceChildren(make('li', 'soft', 'Could not load them. Close and open again to retry.'));
     }
+    list.replaceChildren();
     if (!works.length) return list.append(make('li', 'soft', 'None. The feed shows you everything it finds.'));
     for (const work of works) {
       const item = make('li');
@@ -1152,6 +1253,81 @@ function exportButton() {
   const button = make('button', 'quiet', 'Download my data (JSON)');
   button.onclick = () => { location.href = '/api/export'; };
   return button;
+}
+
+// The authenticator app's 6-digit code (the phone's keyboard shows numbers, and can fill it from a text)
+function codeField() {
+  const code = field('6-digit code from your authenticator app');
+  code.input.inputMode = 'numeric';
+  code.input.autocomplete = 'one-time-code';
+  code.input.maxLength = 20;  // "123 456", or a recovery code "k3j9-x2pq-7mzt"
+  return code;
+}
+
+// Two-step login: after the password, a code from an app on your phone. A stolen password isn't enough.
+function mfaSection() {
+  const box = make('div', 'mfa');
+  const redraw = async message => {
+    await refreshMe();
+    box.replaceChildren(...(me.mfa ? whenOn() : whenOff()));
+    toast(message);
+  };
+  const whenOn = () => {
+    const password = field('Password', 'password');
+    password.input.autocomplete = 'current-password';
+    const code = codeField();
+    // turning it off needs both: someone with only your session (or only your phone) can't
+    const form = makeForm('', [password, code], 'Turn off two-step login', async () => {
+      await post('/api/mfa/disable', { password: password.input.value, code: code.input.value });
+      await redraw('Two-step login is off');
+    });
+    form.querySelector('button').classList.add('danger');
+    const left = make('p', me.recovery_left < 3 ? 'error' : 'soft',  // running out: say it in red
+      `${me.recovery_left} recovery code${me.recovery_left === 1 ? '' : 's'} left. For new ones, turn two-step login off and on again.`);
+    return [make('p', '', 'On: logging in asks for a code from your authenticator app.'), left, form];
+  };
+  const whenOff = () => {
+    // your password first: a stolen session must not turn it on with the thief's phone (you'd be locked out)
+    const password = field('Password', 'password');
+    password.input.autocomplete = 'current-password';
+    const start = makeForm('', [password], 'Turn on two-step login', async () => {
+      const setup = await post('/api/mfa/start', { password: password.input.value });
+      const key = make('code', 'mfa-key', setup.secret.match(/.{1,4}/g).join(' '));
+      const link = make('a', '', 'On this phone? Add it to your app');
+      link.href = setup.uri;  // otpauth://… opens the authenticator app
+      const code = codeField();
+      const form = makeForm('', [code], 'Turn on', async () => {
+        const { recovery } = await post('/api/mfa/confirm', { code: code.input.value });
+        await redraw('Two-step login is on');
+        box.prepend(recoveryCard(recovery));
+      });
+      box.replaceChildren(
+        make('p', '', 'In your authenticator app (Aegis, Google Authenticator, 1Password…), add an account with this key, then type the code it shows:'),
+        key, link, form);
+      code.input.focus();
+    });
+    return [make('p', 'soft', 'Off: your password alone logs you in.'), start];
+  };
+  box.append(...(me.mfa ? whenOn() : whenOff()));
+  return box;
+}
+
+// Shown once, right after turning two-step login on: the way back in without the phone
+function recoveryCard(codes) {
+  const card = make('div', 'taste');
+  const list = make('code', 'mfa-key recovery-codes', codes.join('\n'));
+  const copy = make('button', '', 'Copy the codes');
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(codes.join('\n'));
+      copy.textContent = 'Copied ✓';
+    } catch {
+      copy.textContent = 'Select them and copy';  // no clipboard here: the box selects all on click
+    }
+  };
+  card.append(make('p', '', 'Recovery codes: if you lose your phone, each one works once instead of the app’s code. Save them somewhere safe now (a password manager): they won’t be shown again.'),
+              list, copy);
+  return card;
 }
 
 // Your devices logged in now. One you don't know means someone has your password:
@@ -1232,7 +1408,12 @@ async function showCollection(id) {
   let collection;
   try {
     collection = await fetchPage('/api/collections/' + id);
-  } catch {
+  } catch (problem) {
+    // only a 404 means it's gone; anything else (server stopped, a crash) is worth another try
+    if (problem.message !== '404') {
+      setTitle('Not loaded');
+      return openAccount(make('p', '', SERVER_DOWN));
+    }
     setTitle('Not found');  // not the last page's name
     return openAccount(make('p', '', 'This collection is gone.'));
   }

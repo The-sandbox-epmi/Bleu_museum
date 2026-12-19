@@ -1,10 +1,13 @@
 """Local Met art viewer.  Run:  python3 server.py  then open http://localhost:8765"""
+import errno
 import functools
 import hashlib
 import json
 import math
+import os
 import re
 import sqlite3
+import ssl
 import sys
 import threading
 import time
@@ -13,14 +16,18 @@ import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 import build_db
 import users_db
 
-PORT = 8765
+PORT = int(os.environ.get("PORT", 8765))
+# only this computer by default. The lab's attacker VM needs HOST=0.0.0.0 (every network card): then the
+# audit log shows its real address, not 127.0.0.1. Use HTTPS then (README), passwords cross the network.
+HOST = os.environ.get("HOST", "127.0.0.1")
 PAGE = 40
 MAX_IDS = 60  # most works one /api/images request may ask for
 MAX_WORDS = 10  # most words one search looks for
@@ -48,7 +55,11 @@ MAX_SIGNUPS = 10  # per hour, per address: no account farms, no guessing usernam
 CSP = ("default-src 'self'; img-src 'self' blob: data: https://*.metmuseum.org; "
        "style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
-LOGGED_OUT = "sid=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
+# HTTPS when cert.pem and key.pem are next to this file (see README); then cookies are Secure too
+CERT, KEY = build_db.ROOT / "cert.pem", build_db.ROOT / "key.pem"
+HTTPS = CERT.exists() and KEY.exists()
+SECURE = "; Secure" if HTTPS else ""  # the browser never sends the cookie over plain HTTP
+LOGGED_OUT = "sid=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict" + SECURE
 SENT = object()  # a route returns this when it already sent its own answer (files, pictures)
 
 
@@ -391,6 +402,39 @@ def images(ids):
     return dict(zip(map(str, ids), pool.map(one, ids)))
 
 
+MAX_CONNECTIONS = 32  # open at once per address (a browser uses ~6): one slowloris can't take every thread
+connections = {}      # "1.2.3.4" -> connections open now
+refused_logged = {}   # "1.2.3.4" -> when its last refusal was logged
+connections_lock = threading.Lock()
+
+
+class Server(ThreadingHTTPServer):
+    def process_request(self, request, client_address):
+        ip = client_address[0]
+        with connections_lock:
+            full = connections.get(ip, 0) >= MAX_CONNECTIONS
+            if not full:
+                connections[ip] = connections.get(ip, 0) + 1
+            log_it = full and time.time() - refused_logged.get(ip, 0) > 10  # once per 10 s: no log flood
+            if log_it:
+                refused_logged[ip] = time.time()
+        if full:
+            if log_it:
+                users_db.audit("too_many_connections", None, ip, open=MAX_CONNECTIONS)
+            self.shutdown_request(request)  # closed at once: no thread for it
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with connections_lock:
+                connections[client_address[0]] -= 1
+                if not connections[client_address[0]]:
+                    del connections[client_address[0]]  # the dict only holds addresses connected now
+
+
 class Handler(BaseHTTPRequestHandler):
     # a connection that goes quiet for 30 s is closed: open-and-wait clients (slowloris) can't pile up threads
     timeout = 30
@@ -404,23 +448,27 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")  # never needed
         self.send_header("Cross-Origin-Opener-Policy", "same-origin")  # a page we open (the Met) can't reach back
+        if HTTPS:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")  # this browser: HTTPS only from now on
         if kind == "application/json":
             self.send_header("Cache-Control", "no-store")  # answers can hold private data
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def version_string(self):
         return "bleu-museum"  # not "BaseHTTP Python/3.x": no free hint about which exploits to try
 
     def send_error(self, code, message=None, explain=None):
-        if code == 501:  # PUT, DELETE, TRACE…: the app only sends GET and POST, so someone is probing
+        if code == 501:  # PUT, DELETE, TRACE…: the app only uses GET, HEAD and POST, so someone is probing
             users_db.audit("bad_method", None, self.client_address[0], method=self.command[:20], path=self.path[:200])
         super().send_error(code, message, explain)
 
     def handle_one_request(self):
         users_db.request.ua = None  # this thread's last request is over: its User-Agent mustn't leak into the next
+        users_db.request.used_recovery = False
         users_db.request.ip = self.client_address[0]
         super().handle_one_request()
 
@@ -430,7 +478,20 @@ class Handler(BaseHTTPRequestHandler):
             users_db.request.ua = (self.headers.get("User-Agent") or "")[:200] or None  # for the audit log
         return ok
 
+    def send_revalidated(self, body, kind, tag):
+        """The browser keeps a copy but asks every time ("no-cache"); unchanged = a tiny 304, no body."""
+        if self.headers.get("If-None-Match") == tag:
+            self.send_response(304)
+            self.send_header("ETag", tag)
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+        else:
+            self.send(200, body, kind, [("ETag", tag), ("Cache-Control", "no-cache")])
+
     def do_GET(self):
+        self.answer(self.get)
+
+    def do_HEAD(self):  # GET without the body (curl -I, uptime checks, link previews): HTTP says every server has it
         self.answer(self.get)
 
     def do_POST(self):
@@ -452,7 +513,7 @@ class Handler(BaseHTTPRequestHandler):
                 headers = [("Set-Cookie", self.cookie)] if self.cookie else []
                 self.send(200, json.dumps(out).encode(), headers=headers)
         except users_db.Bad as e:
-            self.send(e.code, json.dumps({"error": str(e)}).encode())
+            self.send(e.code, json.dumps({"error": str(e), **e.extra}).encode())
         except (BrokenPipeError, ConnectionResetError):
             pass
         except Exception as e:
@@ -472,24 +533,17 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in FILES:
             name, kind = FILES[u.path]
             body = (build_db.ROOT / name).read_bytes()
-            # the browser asks again every time ("no-cache") and gets a tiny 304 if nothing changed,
-            # so an update to app.js or style.css shows at the next reload, never a stale copy
-            tag = '"' + hashlib.sha256(body).hexdigest()[:16] + '"'
-            if self.headers.get("If-None-Match") == tag:
-                self.send_response(304)
-                self.send_header("ETag", tag)
-                self.send_header("Cache-Control", "no-cache")
-                self.end_headers()
-            else:
-                self.send(200, body, kind, [("ETag", tag), ("Cache-Control", "no-cache")])
+            # an update to app.js or style.css shows at the next reload, never a stale copy
+            self.send_revalidated(body, kind, '"' + hashlib.sha256(body).hexdigest()[:16] + '"')
             return SENT
         # only names we made ourselves (32 hex + .jpg/.png): no "../" tricks possible
         if m := re.fullmatch(r"/uploads/([0-9a-f]{32})\.(jpg|png)", u.path):
             file = users_db.UPLOADS / f"{m[1]}.{m[2]}"
             if not file.exists() or not users_db.can_see_file(file.name, uid):  # 404 either way: nothing revealed
                 raise users_db.Bad(404, "not found")
-            self.send(200, file.read_bytes(), "image/jpeg" if m[2] == "jpg" else "image/png",
-                      [("Cache-Control", "private, max-age=31536000, immutable")])  # a name is never reused
+            # asked again every time (a 304 costs almost nothing): a picture made private stops showing,
+            # even in the browser of someone who saw it while it was public
+            self.send_revalidated(file.read_bytes(), "image/jpeg" if m[2] == "jpg" else "image/png", f'"{m[1]}"')
             return SENT
         if u.path == "/api/search":
             p = parse_qs(u.query)
@@ -587,12 +641,17 @@ class Handler(BaseHTTPRequestHandler):
                 users_db.audit("login_throttled", name, ip)
                 raise users_db.Bad(429, "Too many tries: wait a minute")
             try:
-                token = users_db.login(f.get("username"), f.get("password"))
-            except users_db.Bad:
-                users_db.audit("login_failed", name, ip)
+                token = users_db.login(f.get("username"), f.get("password"), f.get("code"))
+            except users_db.Bad as e:
+                if e.extra.get("wrong_code"):  # the password was right: someone may have it
+                    users_db.audit("mfa_failed", name, ip)
+                elif not e.extra.get("mfa"):  # (asking for the code isn't a failure)
+                    users_db.audit("login_failed", name, ip)
                 raise
             self.log_in(token)
             forget_tries(keys)
+            if getattr(users_db.request, "used_recovery", False):  # the phone is lost, or someone has the codes
+                users_db.audit("recovery_code_used", name, ip)
             last = users_db.note_login(users_db.user_of(token))
             users_db.audit("login", name, ip, new_ip=bool(last and last["ip"] != ip))  # not where they were last time
             return {"ok": True, "last": last}  # the page shows it: "Last login: …" (wasn't me?)
@@ -619,9 +678,16 @@ class Handler(BaseHTTPRequestHandler):
             f = form()
             users_db.update_profile(uid, f.get("display_name"), f.get("bio"))
             return {"ok": True}
+        if u.path == "/api/avatar/remove":
+            users_db.remove_avatar(uid)
+            return {"ok": True}
         if u.path == "/api/avatar":
             return {"avatar": audited_upload(users_db.set_avatar, uid, ip, body)}
-        if u.path in ("/api/password", "/api/account/delete"):
+        if u.path == "/api/mfa/confirm":
+            codes = users_db.mfa_confirm(uid, form().get("code"))
+            users_db.audit("mfa_enabled", users_db.username_of(uid), ip)
+            return {"recovery": codes}
+        if u.path in ("/api/password", "/api/account/delete", "/api/mfa/start", "/api/mfa/disable"):
             # these check your password too: a stolen session mustn't be a way to guess it without limit
             name = users_db.username_of(uid)
             if u.path == "/api/password":
@@ -639,6 +705,16 @@ class Handler(BaseHTTPRequestHandler):
                 raise
             forget_tries(tries)
             users_db.audit("password_changed", name, ip)
+            return {"ok": True}
+        if u.path == "/api/mfa/start":
+            secret = users_db.mfa_start(uid, form().get("password"))
+            forget_tries(tries)
+            return {"secret": secret, "uri": f"otpauth://totp/{quote('Bleu Museum:' + name)}?secret={secret}&issuer=Bleu%20Museum"}
+        if u.path == "/api/mfa/disable":
+            f = form()
+            users_db.mfa_disable(uid, f.get("password"), f.get("code"))
+            forget_tries(tries)
+            users_db.audit("mfa_disabled", name, ip)
             return {"ok": True}
         if u.path == "/api/account/delete":
             try:
@@ -692,10 +768,21 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_in(self, token):
         # HttpOnly: page JavaScript can't read it. SameSite=Strict: other sites can't send it.
-        self.cookie = f"sid={token}; Max-Age={users_db.SESSION_DAYS * 86400}; Path=/; HttpOnly; SameSite=Strict"
+        self.cookie = f"sid={token}; Max-Age={users_db.SESSION_DAYS * 86400}; Path=/; HttpOnly; SameSite=Strict{SECURE}"
 
     def log_message(self, *a):
-        pass
+        pass  # not stderr: every request goes to logs/access.log instead (log_request)
+
+    def log_request(self, code="-", size="-"):
+        """Every answer, one line in Apache's "combined" format: Wazuh's built-in web rules (SQL injection,
+        XSS, scanners, floods of 400s) read it as it is. Quotes and control characters come escaped (\\" and \\n),
+        so a request can't fake a line. Next to auth.log, so the tests write theirs to a temp folder."""
+        esc = lambda text: json.dumps(text or "-")[1:-1]
+        headers = getattr(self, "headers", None) or {}  # a garbled request line has none
+        when = datetime.now(timezone.utc).strftime("%d/%b/%Y:%H:%M:%S +0000")
+        users_db.append_log(users_db.AUDIT_LOG.with_name("access.log"),
+                            f'{self.client_address[0]} - - [{when}] "{esc(self.requestline)}" {int(code)} - '
+                            f'"{esc(headers.get("Referer"))}" "{esc(headers.get("User-Agent"))}"')
 
 
 if __name__ == "__main__":
@@ -704,10 +791,20 @@ if __name__ == "__main__":
         build_db.build()
     users_db.init()
     try:
-        server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
-    except OSError:
-        sys.exit(f"Port {PORT} is busy: is server.py already running in another terminal?")
-    print(f"Open http://localhost:{PORT}   (Ctrl+C to stop)")
+        server = Server((HOST, PORT), Handler)
+    except OSError as e:
+        busy = e.errno == errno.EADDRINUSE
+        sys.exit(f"Can't listen on {HOST}:{PORT} ({e.strerror})." +
+                 (" Is server.py already running in another terminal?" if busy else " Is HOST this computer's address?"))
+    if HTTPS:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(CERT, KEY)
+        # the handshake happens in each request's own thread: a slow one can't stall the others
+        server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
+    print(f"Open {'https' if HTTPS else 'http'}://localhost:{PORT}   (Ctrl+C to stop)")
+    if HOST != "127.0.0.1":
+        print(f"Listening on {HOST}: other computers on the network can reach it" + ("" if HTTPS else ", over plain HTTP"))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -2,7 +2,7 @@
 //   Scroll or pinch = zoom where the mouse is
 //   Drag            = move around
 //   Double-click    = zoom in, or back to normal
-//   Keys + - 0      = zoom in, zoom out, normal
+//   Keys + - 0      = zoom in, zoom out, normal; arrows move around when zoomed
 
 
 // ========== SETTINGS AND STATE ==========
@@ -173,11 +173,21 @@ $('zoom-in').onclick = () => setZoom(zoom * BUTTON_STEP);
 $('zoom-out').onclick = () => setZoom(zoom / BUTTON_STEP);
 $('zoom-level').onclick = resetZoom;
 
+// zoomed in, the arrow keys move around the picture (what a drag does), so the keyboard can see it all
+const ARROWS = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
+
 $('viewer').addEventListener('keydown', event => {
-  if (event.metaKey || event.ctrlKey) return;        // leave browser shortcuts alone
+  if (event.metaKey || event.ctrlKey || event.target.matches('input, select, textarea')) return;  // shortcuts, typing
   if (event.key === '+' || event.key === '=') setZoom(zoom * BUTTON_STEP);
   if (event.key === '-') setZoom(zoom / BUTTON_STEP);
   if (event.key === '0') resetZoom();
+  if (isZoomed() && ARROWS[event.key]) {
+    event.preventDefault();  // not a page scroll
+    const [x, y] = ARROWS[event.key];
+    moveX += x * stage.clientWidth * 0.15;
+    moveY += y * stage.clientHeight * 0.15;
+    drawZoom();
+  }
 });
 
 

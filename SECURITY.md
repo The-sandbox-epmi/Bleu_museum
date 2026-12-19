@@ -17,11 +17,18 @@ Bleu Museum is the "defended org" of my SOC home lab: a small web app with real 
 **Passwords**
 - Hashed with `scrypt` (n=2¹⁴, r=8, p=1) and a random 16-byte salt per user. No plain text, no fast hash.
 - Compared with `hmac.compare_digest` (constant time).
-- New passwords can't be one of the ~30 that credential-stuffing lists try first (`password123`, `azertyuiop`…), or the username itself.
+- New passwords can't be one of the ~30 that credential-stuffing lists try first (`password123`, `azertyuiop`…), or built from the username (`alice2024`, `Alice_123!`: what's left without the username must still be 8 characters).
 - A failed login does the same scrypt work when the username doesn't exist, so response time doesn't reveal which usernames are real.
 - One generic error, "Wrong username or password", for both cases.
 - Throttling: 5 failed logins per minute, counted per address **and** per username, so a botnet can't hammer one account. Refused attempts get `429`. A try is counted before its password is checked, in one locked step, so tries sent all at once can't slip past the limit while the first ones are still hashing (that race let 30 parallel guesses through before). **Change password** and **Delete account** check your password too, so they share the same limit: a stolen session can't be used to guess the real password (to reuse it elsewhere). Those throttles are logged as `login_throttled` with a `path`.
 - Signups: 10 tries per hour per address. That stops account farms, and guessing which usernames exist from "already taken".
+
+**Two-step login (optional, Settings)**
+- After the password, a 6-digit code from an authenticator app (TOTP, RFC 6238, built from `hmac` and `base64`: no extra library). A stolen password alone isn't enough.
+- Turning it on needs the password (a stolen session alone could otherwise turn it on with the thief's phone and lock the owner out), then a right code, so a typo in the key can't lock you out either. Turning it off needs the password **and** a code.
+- Each code works once (the last used 30-second step is stored), so a code seen over your shoulder is useless after you used it. Codes from 30 s either side are accepted (phone clocks drift).
+- Wrong codes count against the same 5-per-minute login limit: guessing 1 in a million at 5 a minute is hopeless.
+- Turning it on gives 8 **recovery codes** (60 random bits each), shown once. Each works once instead of the app's code (to log in, or to turn two-step login off after losing the phone). Only their SHA-256 is stored.
 
 **Sessions**
 - 32-byte random tokens (`secrets.token_urlsafe`). The database stores only their SHA-256, so a leaked `users.db` contains no usable session.
@@ -40,13 +47,14 @@ Bleu Museum is the "defended org" of my SOC home lab: a small web app with real 
 - **Expensive searches:** a search uses at most 10 different words (200 took the server 3 s each; 10 take 0.2 s).
 - **Image lookups** only go to the Met's API for ids that are works in `met.db`, so nobody can use the server to flood the Met with made-up ids (and get it blocked) or fill the image cache.
 - **No version leak:** the `Server` header says `bleu-museum`, not `BaseHTTP Python/3.x`.
-- **Slow clients:** a connection that sends nothing for 30 seconds is closed, so open-and-wait clients (slowloris) can't tie up the server's threads.
+- **Slow clients:** a connection that sends nothing for 30 seconds is closed, and one address can hold at most 32 connections at once (more are closed straight away), so open-and-wait clients (slowloris) can't tie up the server's threads.
 
 **Uploads**
 - The file type comes from the file's first bytes (JPEG or PNG magic numbers), never from its name or the browser's `Content-Type`.
+- At most 25 million pixels per picture, read from the file's header. A few KB can claim 50000 × 50000 px (a *pixel bomb*), and every browser that shows it would try to decode gigabytes. The page shrinks real uploads to 2400 px a side anyway.
 - Files are saved under a random 128-bit name. Users never choose a path.
 - They're served only if the URL matches `^/uploads/[0-9a-f]{32}\.(jpg|png)$`, which rules out `../` tricks.
-- A picture in a private collection is served only to its owner (`404` to everyone else), so a leaked link shows nothing.
+- A picture in a private collection is served only to its owner (`404` to everyone else), so a leaked link shows nothing. Browsers keep a copy but must ask again each time (`no-cache` + `ETag`: an unchanged picture is a tiny `304`), so a picture made private disappears even for someone who saw it while it was public.
 - Deleting a picture, collection or account also deletes the files on disk.
 - Each account can have at most 500 pictures, 200 collections and 10,000 saved works, so one account can't fill the disk (500 × 5 MB of pictures at most, and no script saving every work into every collection). The limits hold for requests sent all at once too: the count and the insert happen in one locked step (`BEGIN IMMEDIATE`, and one upload at a time). Before, 10 parallel uploads all got past a limit of 3.
 - **Hidden data:** photos can carry EXIF (the GPS place, the camera, the time), which anyone viewing the picture could read. The page redraws every picture on a canvas before upload, which drops it (and shrinks photos to 2400 px; WebP, HEIC and the like become JPEG, so the server still only ever accepts JPEG and PNG). The server also strips EXIF/XMP/IPTC/comment blocks from JPEGs and eXIf/text/time chunks from PNGs, in case someone skips the page.
@@ -58,6 +66,7 @@ Bleu Museum is the "defended org" of my SOC home lab: a small web app with real 
 - `Permissions-Policy`: no camera, microphone, location or payment, even for an injected script.
 - `Cross-Origin-Opener-Policy: same-origin`: a window this page opens, or that opens it, can't script it.
 - `Cache-Control: no-store` on API answers.
+- With HTTPS on: `Strict-Transport-Security` (the browser refuses plain HTTP for a year) and the `Secure` cookie flag.
 - The front end builds HTML with `textContent` only (no `innerHTML`), so user-written names and bios can't inject markup.
 - Server errors return a generic message. Details go to the terminal, not the browser.
 
@@ -67,6 +76,19 @@ Security events go to `logs/auth.log`, one JSON object per line, ready for Wazuh
 
 ```json
 {"time": "2026-12-22T21:09:55+00:00", "event": "login_failed", "user": "ghost", "ip": "127.0.0.1", "ua": "curl/8.7.1"}
+```
+
+**Every request** also goes to `logs/access.log`, in Apache's "combined" format (same 10 MB rotation). Wazuh decodes that format out of the box, so its built-in web rules (SQL injection and XSS in URLs, scanners like Nikto, floods of 400/404s) work with no custom decoder. Quotes and control characters are escaped (`\"`, `\n`), so a request can't fake a line. The size field is always `-`. Only the request line, Referer and User-Agent are kept: never a body or a cookie, so no password or session token lands in it (the app never puts one in a URL).
+
+```
+127.0.0.1 - - [23/Dec/2026:03:03:06 +0000] "GET /.env HTTP/1.1" 404 - "-" "curl/8.7.1"
+```
+
+Wazuh agent (`ossec.conf`), with the real path:
+
+```xml
+<localfile><log_format>json</log_format><location>/path/to/bleu_museum/logs/auth.log</location></localfile>
+<localfile><log_format>syslog</log_format><location>/path/to/bleu_museum/logs/access.log</location></localfile>
 ```
 
 `ua` is the request's User-Agent (cut at 200 characters, left out when empty). Browsers send `Mozilla/5.0 …`; attack scripts often send `curl/…`, `python-requests/…` or nothing.
@@ -83,9 +105,14 @@ Security events go to `logs/auth.log`, one JSON object per line, ready for Wazuh
 | `blocked_origin` | a cross-site POST was refused: likely CSRF |
 | `not_owner_or_missing` | a change to a collection or picture that isn't yours (or doesn't exist). The user sees a plain `404`; many in a row = someone trying other people's ids (IDOR) |
 | `unknown_path` | a page that doesn't exist (`method`, `path` with its query). The app never asks for one, so a burst from one IP (`/.env`, `/wp-admin`, `/phpmyadmin`…) is a scanner, and `'` or `OR 1=1` in a path is an injection try |
-| `bad_method` | `PUT`, `DELETE`, `TRACE`… (answered `501`). The app only sends GET and POST: a scanner or someone probing by hand |
+| `bad_method` | `PUT`, `DELETE`, `TRACE`… (answered `501`). The app only answers GET, HEAD and POST: a scanner or someone probing by hand |
 | `server_error` | the server hit a bug (`502` for the user; `error` = the Python exception's name, details only in the terminal). A burst from one IP = someone fuzzing for a crash |
 | `session_ended` | the user logged out one device from Settings (`session` = its id): they likely saw one they don't know |
+| `mfa_enabled`, `mfa_disabled` | two-step login turned on or off. Off right after a `login` from a `new_ip` = an attacker removing it |
+| `recovery_code_used` | someone logged in with a recovery code: the phone is lost, or the codes were stolen. Worth a call to the user |
+| `mfa_failed` | the password was right but the code wasn't: **someone has the password** |
+| `admin_reset_2fa`, `admin_reset_password` | done from the server's console (`ip`: console) for a locked-out user. Unexpected ones = someone has the server |
+| `too_many_connections` | one address tried to hold more than 32 connections: a slowloris or a flood (logged at most once per 10 s per address) |
 | `data_exported` | the user downloaded their data. Normal once in a while; right after a login from a new IP, it looks like a stolen session grabbing everything |
 | `upload_rejected` | a file that isn't a JPEG or PNG (or is too big). `head` = its first 8 bytes in hex: `3c3f706870` is `<?php`, `3c68746d6c` is `<html` |
 
@@ -97,17 +124,24 @@ The "For you" feed learns from what you save, what you open (the last 500 works,
 
 ## Known limits
 
-- It's served over plain HTTP on `127.0.0.1`. Put it online only behind HTTPS, and then add the `Secure` cookie flag.
-- One thread per connection, with no cap. A client that trickles a byte every few seconds still holds one (the 30 s timeout is per read). Online, a reverse proxy (nginx) in front handles that.
+- Plain HTTP unless `cert.pem` and `key.pem` are there (README). With them: TLS 1.2+, `Secure` cookies and HSTS. A self-signed certificate is fine for the lab; online, use a real one (Let's Encrypt) or a reverse proxy.
+- At most 32 connections at once per address: a slowloris from many addresses (a botnet) can still use up threads, and many people behind one router share the 32. Online, a reverse proxy (nginx) in front handles that better.
 - The log keeps 10 MB plus one old file, so a flood (a scan is ~180 bytes a line) can push older events out on disk. Ship it as it's written (the Wazuh agent does) so nothing is lost there.
 - The login and signup throttles live in memory, so restarting the server resets them.
-- There's no email verification and no password reset.
-- There's no MFA.
-- Pictures are cached by the browser for a year (their names never change). Someone who saw a picture while its collection was public keeps that copy after it's made private.
+- There's no email verification.
+- Lose the phone **and** the recovery codes, and only whoever runs the server can help: `python3 users_db.py reset-2fa USER` (or `reset-password USER`). Both end every session of that user and are audited. There's no self-service reset (no email).
+- The app keys (`totp_secret`) are stored as they are, since the server must read them to check codes. A stolen `users.db` gives them, but not the passwords (those are hashed).
 
 ## Tests
 
 ```
 python3 -m unittest discover tests
 ```
-The tests cover hashing, hashed session storage, password change, account deletion with file cleanup, upload metadata stripping, privacy (`404` for others), ownership checks, the schema migration, the audit log format, and the feed.
+The tests cover:
+- **Passwords and logins:** hashing, easy passwords, the login throttle (also for tries sent all at once), the same limit on change password / delete account / two-step, last login.
+- **Two-step login:** the RFC 6238 test vectors, codes working once, recovery codes, turning it on and off, the admin reset.
+- **Sessions:** hashed storage, the 20-per-account limit, the devices list, logging out one or all.
+- **Privacy and ownership:** `404` for others' collections and pictures, IDOR logging, Download my data (no secrets in it).
+- **Abuse:** the per-account limits (also under parallel requests), orphan files, upload metadata stripping, pixel bombs, image lookups, search word cap, the per-address connection cap.
+- **The audit log:** JSON lines, rotation, injection, the access log's format (and escaping), the User-Agent, `unknown_path`, `server_error`, and `HEAD` not counted as a probe.
+- **The feed** (these need `met.db`, so CI skips them).

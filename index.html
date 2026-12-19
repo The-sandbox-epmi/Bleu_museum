@@ -9,6 +9,9 @@
   <meta name="description" content="Open Access works from The Met: search, collect, and a feed that learns what you like.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230e4c6e'/%3E%3Ctext x='16' y='23' font-family='Georgia,serif' font-size='20' font-weight='600' text-anchor='middle' fill='%23fff'%3EB%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <!-- every picture comes from images. and is redirected to images2.: open both connections early -->
+  <link rel="preconnect" href="https://images.metmuseum.org">
+  <link rel="preconnect" href="https://images2.metmuseum.org">
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600&display=swap">
   <link rel="stylesheet" href="style.css">
   <script src="app.js" defer></script>
@@ -16,6 +19,8 @@
 </head>
 
 <body>
+  <!-- keyboard: the first Tab offers to jump over the search and filters, straight to the art -->
+  <a id="skip" href="#grid">Skip to the art</a>
 
   <!-- 0. NAME OF THE GALLERY -->
   <div id="brand">
@@ -63,7 +68,7 @@
 
   <!-- 2. GRID: app.js fills it with art -->
   <div id="count" role="status"></div>
-  <main id="grid"></main>
+  <main id="grid" tabindex="-1"></main>
   <div id="message" role="status"></div>
 
   <!-- 3. VIEWER: opens when you click a work -->
@@ -73,6 +78,7 @@
       <div id="stage">
         <img id="big-image" alt="" draggable="false">
         <div id="detail-status" role="status"></div>
+        <div id="now-showing" role="status"></div>
 
         <div id="zoom-buttons">
           <button id="zoom-out" aria-label="Zoom out"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 12h14"/></svg></button>

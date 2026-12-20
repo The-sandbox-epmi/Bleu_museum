@@ -34,6 +34,7 @@ let current = -1;              // position of the work open in the viewer
 let direction = 1;             // 1 = forward, -1 = backward
 let slideTimer = null;         // null = slideshow is off
 let viewing = null;            // a collection's works while the viewer walks through it, else null (= the grid)
+let saveCount = 0;             // grows when a save starts and ends: an answer from /api/me asked before is then too old
 let backTo = null;             // the page to reopen when the viewer closes (a function), or null
 
 // The list the viewer walks through: a collection, or the grid's works.
@@ -132,6 +133,16 @@ const cardWatcher = new IntersectionObserver(entries => {
   }
 }, { rootMargin: '700px 0px' });  // not more: far cards would slow down the ones on screen
 
+// The same on a collection's wall (it scrolls inside the account dialog). All at once, a collection of
+// 1,000 works was 1,000 questions to the Met in a few seconds, and it blocks bursts.
+const miniWatcher = new IntersectionObserver(entries => {
+  for (const { isIntersecting, target } of entries) {
+    if (!isIntersecting) continue;
+    miniWatcher.unobserve(target);
+    getImages(target.work).then(images => { target.querySelector('img').src = images.small; }).catch(() => {});
+  }
+}, { root: $('account'), rootMargin: '700px 0px' });
+
 // Masonry: each card spans as many 8px grid rows as it is tall (+ the gap under it).
 // Runs when a card is first drawn, when its image loads, and when the window resizes.
 const CARD_GAP = 48;           // px under each work
@@ -178,12 +189,18 @@ async function showCardImage(card) {
     // on screen now: download first. Coming up later: after those.
     const box = card.getBoundingClientRect();
     image.fetchPriority = box.top < innerHeight && box.bottom > 0 ? 'high' : 'low';
-    image.onload = () => image.classList.add('loaded');
-    image.onerror = () => removeCard(card);
     image.src = images.small;
     frame.append(image);
+    await new Promise((resolve, reject) => {
+      image.onload = resolve;
+      image.onerror = () => {
+        image.remove();
+        reject(new Error('picture did not load'));
+      };
+    });
+    image.classList.add('loaded');
   } catch {
-    // Met API busy: keep the breathing plate and try again later (twice), then say so
+    // Met busy or no network: keep the breathing plate and try again later (twice), then say so
     card.tries = (card.tries || 0) + 1;
     if (card.tries <= 2) {
       setTimeout(() => card.isConnected && showCardImage(card), card.tries * RETRY_AFTER);
@@ -219,6 +236,9 @@ function searchURL() {
   return '/api/search?' + params;
 }
 
+const RETRY_TIME = 5000;  // ms between tries while the server is away
+let retryTimer = null;
+
 async function loadMore() {
   const reachedEnd = offset > 0 && offset >= total;
   if (loading || reachedEnd) return;
@@ -235,12 +255,15 @@ async function loadMore() {
     if (offset === 0) clearGrid();  // first page of a new search: now swap the old results out
     total = page.total;
     offset += page.page;
-    works.push(...page.items);
-    page.items.forEach(addCard);
+    // the feed can send a work twice: as a match and as a surprise, or because opening works changed your taste
+    const here = new Set(works.map(work => work.id));
+    const fresh = page.items.filter(work => !here.has(work.id));
+    works.push(...fresh);
+    fresh.forEach(addCard);
 
     $('count').textContent = page.taste
       ? 'For you · because you like ' + page.taste.slice(0, 5).join(', ')
-      : $('sort').value === 'foryou'  // nothing to learn from yet: a shuffle, and say how to change that
+      : $('sort').value === 'foryou' && !$('search').value.trim()  // nothing to learn from yet: a shuffle, and say how to change that
         ? (me ? 'For you learns from what you open and save. For now, a shuffle.'
               : 'Log in, and For you learns what you like. For now, a shuffle.')
         : total.toLocaleString() + (total === 1 ? ' work' : ' works');
@@ -249,6 +272,12 @@ async function loadMore() {
     if (!isOld()) {
       if (offset === 0) clearGrid();
       $('message').textContent = SERVER_DOWN;
+      // try again by itself: restart server.py and the page carries on, no reload or scroll needed
+      clearTimeout(retryTimer);
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        if (!isOld()) loadMore();
+      }, RETRY_TIME);
     }
   } finally {
     if (!isOld()) {
@@ -276,6 +305,7 @@ function endMessage() {
 }
 
 function loadIfNearBottom() {
+  if (retryTimer) return;  // the server is away: wait for the retry, not a request per frame or scroll
   const bottom = $('message').getBoundingClientRect().top;
   if (bottom < window.innerHeight + LOAD_AHEAD) loadMore();
 }
@@ -287,6 +317,8 @@ function newSearch() {
   searchAbort.abort();         // the old search's request is no longer needed
   searchAbort = new AbortController();
   loading = false;
+  clearTimeout(retryTimer);    // the old search's retry isn't needed either
+  retryTimer = null;
   works = [];
   offset = 0;
   total = 0;
@@ -333,6 +365,7 @@ async function openWork(position) {
   const hash = '#work/' + work.id;
   const flipping = $('viewer').open;  // next / previous / slideshow, not a fresh open
   if (!flipping) {
+    leavePage();  // a profile still loading must not open over the work
     $('big-image').removeAttribute('src');  // fresh open: don't flash the last work you saw
     $('viewer').showModal();
     if (location.hash !== hash) history.pushState(null, '', hash);
@@ -356,18 +389,26 @@ async function openWork(position) {
   // a screen reader says the new title (a fresh open already reads it: the dialog is named after it)
   $('now-showing').textContent = flipping ? [work.title, makerOf(work)].filter(Boolean).join(', ') : '';
 
-  let images = null;
-  try {
-    images = await getImages(work);
-  } catch {
-    // handled just below: no images
-  }
-
   // The user moved on while we were waiting.
   const movedOn = () => current !== position || shown()[position] !== work || !$('viewer').open;
-  if (movedOn()) return;
 
-  if (!images || !images.small) {
+  let images = null;
+  while (!images) {
+    try {
+      images = await getImages(work);
+    } catch {
+      // server or Met away: that's not "no picture". Skipping would run through every work and lose them all
+      if (movedOn()) return;
+      $('big-image').removeAttribute('src');  // not the last work's picture next to this title
+      $('full-image').removeAttribute('href');
+      $('detail-status').textContent = 'This picture did not load. Trying again…';
+      await new Promise(resolve => setTimeout(resolve, RETRY_AFTER));
+    }
+    if (movedOn()) return;
+  }
+  $('detail-status').textContent = '';
+
+  if (!images.small) {
     work.gone = true;
     goTo(direction);           // nothing to show: skip it
     return;
@@ -584,6 +625,7 @@ $('viewer').onkeydown = event => {
   if (event.target.matches('input, select, textarea') || event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.key === 'ArrowRight' && !isZoomed()) goTo(1);  // zoomed: the arrows move the picture (zoom.js)
   if (event.key === 'ArrowLeft' && !isZoomed()) goTo(-1);
+  if (event.repeat) return;  // a key held down: S and F would flip on and off
   // F = full screen (a slideshow on the big screen); Esc or F again to leave
   if (event.key.toLowerCase() === 'f') {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
@@ -651,10 +693,21 @@ $('search').value = linked.get('q') || '';
 choose($('era'), linked.get('era'));
 choose($('sort'), linked.get('sort'));
 if (linked.get('hl') === '0') $('highlights').ariaPressed = 'false';
-const departmentsReady = fillDepartments().catch(() => {});   // the page still works without this menu
+// the page opened while the server was restarting: ask again until it answers, like the gallery does
+async function untilItWorks(ask) {
+  for (;;) {
+    try {
+      return await ask();
+    } catch {
+      if (!works.length) $('message').textContent = SERVER_DOWN;
+      await new Promise(resolve => setTimeout(resolve, RETRY_TIME));
+    }
+  }
+}
+const departmentsReady = untilItWorks(fillDepartments);
 if (linked.has('dept')) departmentsReady.then(() => { choose($('department'), linked.get('dept')); loadMore(); });
 else loadMore();
-refreshMe().then(route).catch(() => {});
+untilItWorks(refreshMe).then(() => $('account').open || route());  // open already: you're logging in, stay there
 
 
 // ========== 9. ACCOUNTS ==========
@@ -671,7 +724,7 @@ async function post(url, body = {}) {
     method: 'POST',
     headers: { 'Content-Type': isFile ? body.type : 'application/json' },
     body: isFile ? body : JSON.stringify(body),
-  });
+  }).catch(() => { throw new Error(SERVER_DOWN); });  // not the browser's "Failed to fetch"
   const answer = await response.json().catch(() => ({}));
   if (response.status === 401 && me) {  // the session ended elsewhere ("Log out everywhere", expired)
     refreshMe().catch(() => {});        // the header shows "Log in" again
@@ -711,7 +764,12 @@ async function cleanPicture(file) {
 }
 
 async function refreshMe() {
-  me = await getJSON('/api/me');
+  let fresh, asked;
+  do {
+    asked = saveCount;
+    fresh = await getJSON('/api/me');
+  } while (asked !== saveCount);  // you pressed Save meanwhile: this one doesn't know it, and would undo the button
+  me = fresh;
   const button = $('account-button');
   button.replaceChildren();
   if (me?.avatar) button.append(miniAvatar(me.avatar));
@@ -740,10 +798,21 @@ function route() {
   if (match?.[1] === 'user') showProfile(match[2]);
   else if (match?.[1] === 'collection') showCollection(Number(match[2]));
   else if (location.hash === '#settings') me ? showSettings() : showLogin(showSettings);  // log in, then on to Settings
-  else if ($('account').open) $('account').close();
+  else {
+    leavePage();  // Back while a page was loading
+    if ($('account').open) $('account').close();
+  }
 }
 
 window.addEventListener('popstate', route);
+
+// Back on this tab or window: another one may have logged out, changed account or saved works meanwhile.
+// An open page of the account before goes away, or its Settings would be saved onto the new account.
+window.addEventListener('focus', async () => {
+  const before = me?.username;
+  await refreshMe().catch(() => {});
+  if (me?.username !== before && $('account').open) route();
+});
 
 async function openLinkedWork(id) {
   if ($('viewer').open && shown()[current]?.id === id) return;
@@ -781,19 +850,39 @@ function shareButton(link, fallback = link) {
   return share;
 }
 
-function openAccount(...parts) {
+let pageNumber = 0;  // grows when you open or close a page: an answer still on its way is then too late
+
+function leavePage() {
+  pageNumber++;
   clearTimeout(loadingTimer);
+}
+
+function openAccount(...parts) {
+  leavePage();
   $('account-body').replaceChildren(...parts);
   if (!$('account').open) $('account').showModal();
 }
 
 // A page is on its way: if it takes more than a blink, open with "Loading…" so the click
 // is answered at once. Fast answers never show it.
+// Gives null when you went elsewhere meanwhile: a late page must not cover the one you're on.
 let loadingTimer = null;
-function fetchPage(url) {
-  clearTimeout(loadingTimer);
-  loadingTimer = setTimeout(() => openAccount(make('p', 'loading', 'Loading…')), 150);
-  return getJSON(url).finally(() => clearTimeout(loadingTimer));
+async function fetchPage(url) {
+  leavePage();
+  let mine = pageNumber;
+  loadingTimer = setTimeout(() => {
+    openAccount(make('p', 'loading', 'Loading…'));
+    mine = pageNumber;  // that was us, not you
+  }, 150);
+  try {
+    const page = await getJSON(url);
+    return mine === pageNumber ? page : null;
+  } catch (problem) {
+    if (mine !== pageNumber) return null;
+    throw problem;
+  } finally {
+    if (mine === pageNumber) clearTimeout(loadingTimer);  // else it's the next page's timer
+  }
 }
 
 // A label with an input inside:  field('Name')  ->  { label, input }
@@ -912,7 +1001,9 @@ function showLogin(then = () => showProfile(me.username)) {
     lostPhone.hidden = true;
     code.input.focus();
   };
-  form.append(lostPhone, signup);
+  // no email here, so no reset link: say who can help instead of leaving people stuck
+  const forgot = make('p', 'soft', 'Forgot your password? Ask whoever runs this server: they can set a new one.');
+  form.append(lostPhone, signup, forgot);
   openAccount(form);
 }
 
@@ -931,6 +1022,7 @@ async function showProfile(username) {
     setTitle('Not found');  // not the last page's name
     return openAccount(make('p', '', 'No such user.'));
   }
+  if (!profile) return;
 
   const head = make('div', 'profile-head');
   const avatar = make('img', 'avatar');
@@ -1095,6 +1187,7 @@ function showSettings() {
               passwordForm(),
               make('h3', '', 'Two-step login'), mfaSection(),
               make('h3', '', 'Devices logged in'), sessionList(), logoutButton(),
+              make('h3', '', 'Recent activity'), activityList(),
               make('h3', '', 'Feed'), hiddenList(), resetFeedButton(),
               make('h3', '', 'Your data'), exportButton(), deleteAccountForm());
   go('#settings', 'Settings');
@@ -1282,8 +1375,21 @@ function mfaSection() {
       await redraw('Two-step login is off');
     });
     form.querySelector('button').classList.add('danger');
+    // same password and code, other button: 8 new recovery codes (the old ones stop working)
+    const renew = make('button', 'quiet', 'Get new recovery codes instead');
+    renew.type = 'button';
+    renew.onclick = async () => {
+      try {
+        const { recovery } = await post('/api/mfa/codes', { password: password.input.value, code: code.input.value });
+        await redraw('New recovery codes: the old ones no longer work');
+        box.prepend(recoveryCard(recovery));
+      } catch (problem) {
+        form.querySelector('.error').textContent = problem.message;
+      }
+    };
+    form.append(renew);
     const left = make('p', me.recovery_left < 3 ? 'error' : 'soft',  // running out: say it in red
-      `${me.recovery_left} recovery code${me.recovery_left === 1 ? '' : 's'} left. For new ones, turn two-step login off and on again.`);
+      `${me.recovery_left} recovery code${me.recovery_left === 1 ? '' : 's'} left. Type your password and the app's code below for new ones.`);
     return [make('p', '', 'On: logging in asks for a code from your authenticator app.'), left, form];
   };
   const whenOff = () => {
@@ -1338,7 +1444,7 @@ function sessionList() {
   getJSON('/api/sessions').then(sessions => {
     for (const session of sessions) {
       const item = make('li');
-      item.append(make('span', '', `${deviceName(session.ua)} · ${session.ip || 'address not recorded'} · since ${shortDate(session.created)}`));
+      item.append(make('span', '', `${deviceName(session.ua)} · ${session.ip || 'address not recorded'} · active ${shortDate(session.seen)}`));
       if (session.current) {
         item.append(make('span', 'soft', 'This device'));
       } else {
@@ -1358,6 +1464,42 @@ function sessionList() {
       list.append(item);
     }
   }).catch(() => list.append(make('li', 'soft', 'Could not load your devices.')));
+  return list;
+}
+
+// your account's last logins, wrong passwords and changes (from the server's audit log)
+const ACTIVITY_TEXT = {
+  signup: 'Account created', login: 'Logged in', login_failed: 'Wrong password', mfa_failed: 'Wrong app code',
+  login_throttled: 'Too many wrong tries: paused a minute', recovery_code_used: 'Logged in with a recovery code',
+  password_changed: 'Password changed', password_change_failed: 'Wrong current password',
+  mfa_enabled: 'Two-step login turned on', mfa_disabled: 'Two-step login turned off',
+  mfa_change_failed: 'Two-step login not changed (refused)',
+  account_delete_failed: 'Wrong password (delete account)',
+  session_ended: 'A device was logged out', logout_everywhere: 'Logged out everywhere',
+  data_exported: 'Data downloaded', admin_reset_2fa: 'Two-step login reset by the admin',
+  admin_reset_password: 'Password reset by the admin', admin_reset_sessions: 'Logged out everywhere by the admin', recovery_codes_renewed: 'New recovery codes',
+  recovery_codes_failed: 'Wrong password or code (new recovery codes)',
+  session_new_ip: 'Device moved to a new address',
+};
+const WARNING_EVENTS = ['login_failed', 'mfa_failed', 'login_throttled', 'password_change_failed', 'recovery_codes_failed'];
+
+function activityList() {
+  const list = make('ul', 'session-list activity-list');
+  list.setAttribute('aria-label', 'Recent activity');
+  getJSON('/api/activity').then(events => {
+    if (!events.length) return list.append(make('li', 'soft', 'Nothing yet.'));
+    for (const event of events) {
+      const item = make('li');
+      const text = make('span');
+      text.append(make('b', WARNING_EVENTS.includes(event.event) ? 'warning' : '', ACTIVITY_TEXT[event.event] || event.event),
+                  ` · ${deviceName(event.ua)} · ${event.ip || 'no address'}${event.new_ip ? ' (new)' : ''} · ${shortDate(event.time)}`);
+      item.append(text);
+      list.append(item);
+    }
+    if (events.some(event => WARNING_EVENTS.includes(event.event))) {
+      list.append(make('li', 'soft', 'Wrong passwords you didn’t type? Someone is guessing: use a long password, and turn on two-step login.'));
+    }
+  }).catch(() => list.append(make('li', 'soft', 'Could not load your activity.')));
   return list;
 }
 
@@ -1417,8 +1559,12 @@ async function showCollection(id) {
     setTitle('Not found');  // not the last page's name
     return openAccount(make('p', '', 'This collection is gone.'));
   }
+  if (!collection) return;
   go('#collection/' + id, collection.name);
-  const reload = () => showCollection(id);
+  // after a change; not if you left during it (a long upload): that would pull you back here
+  const reload = async () => {
+    if ($('account').open && location.hash === '#collection/' + id) await showCollection(id);
+  };
 
   // everything in the owner's order, as viewer-ready works (pictures have their links already)
   const everything = collection.items.map(item => item.type === 'art'
@@ -1463,6 +1609,7 @@ async function showCollection(id) {
 
   // --- the wall ---
   const grid = make('div', 'mini-grid');
+  miniWatcher.disconnect();  // the last wall's cards are gone
   for (const work of everything) grid.append(miniCard(work));
   if (everything.length === 0) {
     grid.append(make('p', 'soft', collection.mine
@@ -1501,7 +1648,7 @@ async function showCollection(id) {
     image.alt = work.isPicture ? (work.picture.title || `Uploaded picture ${work.position}`) : work.title;  // a number: several have no caption
     image.loading = 'lazy';
     image.draggable = false;  // drag the whole card, not just the picture
-    getImages(work).then(images => { image.src = images.small; }).catch(() => {});  // pictures have theirs already
+    miniWatcher.observe(card);  // its picture, when it's near the screen
 
     const opener = make('button', 'open-work');
     opener.setAttribute('aria-label', 'Open ' + image.alt);
@@ -1756,23 +1903,35 @@ $('save-to').onchange = async () => {
   }
 };
 
+const saving = new Set();  // "work/collection" with a request on its way
 $('save').onclick = async () => {
   // no collection yet (a new account) or "+ New collection…" picked: make one, then save there
   if ($('save-to').value === 'new') return $('save-to').onchange();
   const work = shown()[current];
   const cid = Number($('save-to').value);
-  if (!work || !cid) return;
+  const key = work && work.id + '/' + cid;
+  // one at a time: a double click's two requests could arrive in the other order
+  if (!work || !cid || saving.has(key)) return;
   const saved = isSavedHere(work);
+  const mark = on => {
+    if (!me) return;  // logged out meanwhile
+    me.saved[work.id] = (me.saved[work.id] || []).filter(other => other !== cid).concat(on ? cid : []);
+    paintSave();
+  };
   // change the button at once, then tell the server (and undo the change if it says no)
-  const list = me.saved[work.id] ||= [];
-  if (saved) list.splice(list.indexOf(cid), 1);
-  else list.push(cid);
-  paintSave();
+  mark(!saved);
+  saving.add(key);
+  saveCount++;
   try {
     await post(`/api/collections/${cid}/${saved ? 'unart' : 'art'}`, { art_id: work.id });
+    mark(!saved);  // again: me may have been read just before the server had it
   } catch (problem) {
-    await refreshMe();
+    mark(saved);  // here first: with the server away, refreshMe can't
     toast(problem.message);
+    refreshMe().catch(() => {});  // maybe the collection was deleted on another device
+  } finally {
+    saving.delete(key);
+    saveCount++;
   }
 };
 
@@ -1835,6 +1994,7 @@ $('account-button').onclick = () => (me ? showProfile(me.username) : showLogin()
 $('account-close').onclick = () => $('account').close();
 // closing the account page: the address goes back to the plain gallery
 $('account').addEventListener('close', () => {
+  leavePage();
   if ($('viewer').open) return;  // opening a work from a collection: the viewer has the address and the tab now
   if (location.hash) history.pushState(null, '', location.pathname + location.search);
   setTitle();

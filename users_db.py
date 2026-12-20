@@ -10,9 +10,14 @@ import struct
 import sys
 import threading
 import time
+import unicodedata
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
+
+if not hasattr(hashlib, "scrypt"):  # else the site opens, and every signup and login fails
+    sys.exit("This Python can't hash passwords (macOS's own python3 lacks scrypt).\n"
+             "Install one from python.org or with: brew install python")
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = ROOT / "users.db"
@@ -62,7 +67,9 @@ CREATE TABLE IF NOT EXISTS sessions (
     expires  TEXT NOT NULL,
     created  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     ip       TEXT,  -- where it logged in from, and with what (Settings lists them: spot a stranger)
-    ua       TEXT
+    ua       TEXT,
+    seen     TEXT,  -- last used (to 5 minutes), and from where: a new address may be a stolen cookie
+    seen_ip  TEXT
 );
 CREATE TABLE IF NOT EXISTS profiles (
     user_id     INTEGER PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -134,6 +141,21 @@ def connect():
 
 def init():
     """Create the tables if they don't exist yet. Safe to run every time the server starts."""
+    # only the account running the server: the db holds the two-step keys, uploads/ the private pictures, and
+    # logs/ people's IPs and whatever they typed as a username (sometimes their password). Wazuh's agent is root: it still reads
+    DB_PATH.touch()
+    UPLOADS.mkdir(exist_ok=True)
+    for path, mode in ((DB_PATH, 0o600), (UPLOADS, 0o700)):
+        path.chmod(mode)
+    try:
+        AUDIT_LOG.parent.mkdir(exist_ok=True)
+        AUDIT_LOG.parent.chmod(0o700)
+    except OSError as e:  # someone else's folder: a log problem never stops the site (see append_log)
+        print(f"warning: can't make {AUDIT_LOG.parent.name}/ private ({e.strerror})", file=sys.stderr)
+    for extra in ("-wal", "-shm"):  # SQLite gives new ones the db's mode; these may be left from before
+        side = DB_PATH.with_name(DB_PATH.name + extra)
+        if side.exists():
+            side.chmod(0o600)
     con = connect()
     con.execute("PRAGMA journal_mode = WAL")  # reads don't wait for writes (every opened work is a write); kept in the file
     con.executescript(schema)
@@ -150,6 +172,9 @@ def init():
     if "ip" not in columns("sessions"):
         con.execute("ALTER TABLE sessions ADD COLUMN ip TEXT")
         con.execute("ALTER TABLE sessions ADD COLUMN ua TEXT")
+    if "seen" not in columns("sessions"):
+        con.execute("ALTER TABLE sessions ADD COLUMN seen TEXT")
+        con.execute("ALTER TABLE sessions ADD COLUMN seen_ip TEXT")
     pics = columns("pics")
     if "title" not in pics:
         con.execute("ALTER TABLE pics ADD COLUMN title TEXT")  # a caption for an uploaded picture
@@ -199,21 +224,34 @@ class Bad(Exception):
         self.extra = extra  # more for the page, e.g. mfa=True: "ask for the app's code"
 
 
+# control characters (not the new line, for bios) and the ones that flip the direction of what follows: "exe.png" shown
+# for "gnp.exe". The invisible joiners stay: Persian and family emojis need them
+UNWANTED = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
+BLANK_LETTERS = "\u115f\u1160\u2800\u3164\uffa0"  # letters and symbols to Unicode, but nothing to see
+
+
 def text(value, name, low, high):
-    """Check a text field from the browser: must be a string of low..high characters."""
-    if not isinstance(value, str) or not low <= len(value.strip()) <= high:
+    """Check a text field from the browser: must be a string of low..high characters. Returns it cleaned."""
+    value = UNWANTED.sub("", value.replace("\r\n", "\n").replace("\t", " ")).strip() if isinstance(value, str) else None
+    if value is None or not low <= len(value) <= high:
         raise Bad(400, f"{name}: {low} to {high} characters")
-    return value.strip()
+    # Z = spaces, C = invisible: a name made only of those would be a blank line, or a button with no text
+    if low and not any(unicodedata.category(c)[0] not in "ZC" and c not in BLANK_LETTERS for c in value):
+        raise Bad(400, f"{name}: use characters people can see")
+    return value
 
 
 def append_log(path, line):
     """One line to a log in logs/. At AUDIT_MAX it becomes name.1 (one old file kept)."""
-    path.parent.mkdir(exist_ok=True)
-    with audit_lock:
-        if path.exists() and path.stat().st_size > AUDIT_MAX:
-            path.replace(path.with_name(path.name + ".1"))
-        with open(path, "a") as f:
-            f.write(line + "\n")
+    try:
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+        with audit_lock:
+            if path.exists() and path.stat().st_size > AUDIT_MAX:
+                path.replace(path.with_name(path.name + ".1"))
+            with open(path, "a") as f:
+                f.write(line + "\n")
+    except OSError as e:  # disk full, no permission: every request logs, so the site would go down with the log
+        print(f"error: can't write {path.name} ({e.strerror}): {line}", file=sys.stderr)
 
 
 def audit(event, username, ip, **extra):
@@ -223,6 +261,48 @@ def audit(event, username, ip, **extra):
     if ua := getattr(request, "ua", None):
         line["ua"] = ua  # "curl/8.7.1", "python-requests/2.32": scripts, not browsers
     append_log(AUDIT_LOG, json.dumps(line))  # JSON escapes newlines: a username can't fake a log line
+
+
+# what Settings shows you under "Recent activity": your own account's events, not other people's
+ACTIVITY = {"signup", "login", "login_failed", "mfa_failed", "login_throttled", "recovery_code_used", "password_changed",
+            "password_change_failed", "account_delete_failed", "mfa_enabled", "mfa_disabled", "mfa_change_failed", "session_ended", "logout_everywhere",
+            "data_exported", "admin_reset_2fa", "admin_reset_password", "admin_reset_sessions", "recovery_codes_renewed",
+            "recovery_codes_failed", "session_new_ip"}
+ACTIVITY_READ = 1024 * 1024  # bytes from the end of auth.log: "recent", and a page load stays cheap
+
+
+def log_tail(path):
+    """The last ACTIVITY_READ bytes of a log, newest line first ([] if there's no such file)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, f.seek(0, 2) - ACTIVITY_READ))
+            return f.read().decode(errors="replace").splitlines()[::-1]
+    except FileNotFoundError:
+        return []
+
+
+def activity(uid, limit=20):
+    """Your last security events, newest first. A wrong password you didn't type is someone else trying."""
+    with closing(connect()) as con:
+        username, created = con.execute("SELECT username, created FROM users WHERE id = ?", (uid,)).fetchone()
+    found = []
+    # auth.log.1 too: a flood (a scan) can rotate the log, and your history mustn't vanish with it
+    for line in log_tail(AUDIT_LOG) + log_tail(AUDIT_LOG.with_name(AUDIT_LOG.name + ".1")):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue  # the first line may be cut in half by the seek
+        # login_failed logs the name as typed: "ALICE" is a try at alice too
+        if e.get("event") not in ACTIVITY or str(e.get("user") or "").lower() != username.lower():  # None: no name, not "none"
+            continue
+        time = e["time"][:19].replace("T", " ")  # SQLite's form: the page reads it, and it compares with created
+        if time < created:
+            break  # an older account with the same name (deleted since): its events aren't yours
+        found.append({"time": time, "event": e["event"], "ip": e.get("ip"), "ua": e.get("ua"),
+                      "new_ip": bool(e.get("new_ip"))})  # a login from an address not seen last time
+        if len(found) == limit:
+            break
+    return found
 
 
 # ---------- 2. Sign up, log in ----------
@@ -286,6 +366,13 @@ def login(username, password, code=None):
         given = hash_pw(password, row["salt"] if row else DUMMY_SALT)
         if not row or not hmac.compare_digest(given, row["pw_hash"]):
             raise Bad(401, "Wrong username or password")
+        # hashing took a while: did the password change meanwhile? Then everyone was just logged out, and this
+        # login must not come in behind it. From here on nobody else can write until we're done.
+        con.execute("BEGIN IMMEDIATE")
+        checked = row["pw_hash"]
+        row = con.execute("SELECT id, pw_hash, totp_secret FROM users WHERE id = ?", (row["id"],)).fetchone()
+        if not row or row["pw_hash"] != checked:
+            raise Bad(401, "Wrong username or password")
         if row["totp_secret"]:
             if not code:
                 raise Bad(401, "Enter the 6-digit code from your authenticator app", mfa=True)
@@ -309,13 +396,13 @@ def totp_code(secret, step):
 def totp_ok(con, uid, secret, code):
     """Is it the code of now (or 30 s either side: phone clocks drift)? A code that worked once never works
     again, so a code someone saw over your shoulder is useless after you used it."""
-    if not isinstance(code, str) or not re.fullmatch(r"\d{6}", code.replace(" ", "")):
+    if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code.replace(" ", "")):
         return False
     code, now = code.replace(" ", ""), int(time.time()) // TOTP_STEP
-    last = con.execute("SELECT totp_last FROM users WHERE id = ?", (uid,)).fetchone()["totp_last"] or 0
     for step in (now - 1, now, now + 1):
-        if step > last and hmac.compare_digest(totp_code(secret, step), code):
-            con.execute("UPDATE users SET totp_last = ? WHERE id = ?", (step, uid))
+        # check and mark as used in one step: the same code sent 8 times at once got in up to 4 times before
+        if hmac.compare_digest(totp_code(secret, step), code) and con.execute(
+                "UPDATE users SET totp_last = ? WHERE id = ? AND coalesce(totp_last, 0) < ?", (step, uid, step)).rowcount:
             return True
     return False
 
@@ -345,7 +432,9 @@ def mfa_start(uid, password):
     with closing(connect()) as con, con:
         if not password_ok(con, uid, password):
             raise Bad(403, "Password is wrong")
-        con.execute("UPDATE users SET totp_pending = ? WHERE id = ?", (secret, uid))
+        # already on: a new key would replace the owner's phone with the thief's, without the code that turning it off needs
+        if not con.execute("UPDATE users SET totp_pending = ? WHERE id = ? AND totp_secret IS NULL", (secret, uid)).rowcount:
+            raise Bad(409, "Two-step login is already on: turn it off first")
     return secret
 
 
@@ -357,14 +446,35 @@ def mfa_confirm(uid, code):
             raise Bad(409, "Start again: no key is being set up")
         if not totp_ok(con, uid, pending, code):
             raise Bad(400, "Wrong code: check the key in your app and use the newest code")
-        con.execute("UPDATE users SET totp_secret = totp_pending, totp_pending = NULL WHERE id = ?", (uid,))
-        # shown once, kept only as hashes: "k3j9-x2pq-…", 60 random bits each
-        codes = ["-".join(re.findall("....", base64.b32encode(os.urandom(8)).decode()[:12].lower()))
-                 for _ in range(RECOVERY_CODES)]
-        con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (uid,))
-        con.executemany("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)",
-                        [(uid, recovery_hash(c)) for c in codes])
-        return codes
+        if not con.execute("""UPDATE users SET totp_secret = totp_pending, totp_pending = NULL
+                              WHERE id = ? AND totp_secret IS NULL""", (uid,)).rowcount:  # turned on meanwhile
+            raise Bad(409, "Two-step login is already on: turn it off first")
+        return fresh_recovery_codes(con, uid)
+
+
+def fresh_recovery_codes(con, uid):
+    """New recovery codes; the old ones stop working. Shown once, kept only as hashes."""
+    # "k3j9-x2pq-…", 60 random bits each
+    codes = ["-".join(re.findall("....", base64.b32encode(os.urandom(8)).decode()[:12].lower()))
+             for _ in range(RECOVERY_CODES)]
+    con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (uid,))
+    con.executemany("INSERT INTO recovery_codes (user_id, code_hash) VALUES (?, ?)",
+                    [(uid, recovery_hash(c)) for c in codes])
+    return codes
+
+
+def mfa_new_codes(uid, password, code):
+    """Running out of recovery codes (or they leaked): 8 new ones. Needs the password AND the app's code,
+    not a recovery code: whoever found one mustn't be able to swap them all for their own."""
+    with closing(connect()) as con, con:
+        secret = con.execute("SELECT totp_secret FROM users WHERE id = ?", (uid,)).fetchone()["totp_secret"]
+        if not secret:
+            raise Bad(409, "Two-step login is off")
+        if not password_ok(con, uid, password):
+            raise Bad(403, "Password is wrong")
+        if not totp_ok(con, uid, secret, code):
+            raise Bad(403, "Wrong code: use the newest one in your app")
+        return fresh_recovery_codes(con, uid)
 
 
 def mfa_disable(uid, password, code):
@@ -389,8 +499,10 @@ def token_hash(token):
 def new_session(con, uid):
     con.execute("DELETE FROM sessions WHERE expires <= datetime('now')")  # tidy old ones
     token = secrets.token_urlsafe(32)
-    con.execute("INSERT INTO sessions (user_id, token, expires, ip, ua) VALUES (?, ?, datetime('now', ?), ?, ?)",
-                (uid, token_hash(token), f"+{SESSION_DAYS} days", getattr(request, "ip", None), getattr(request, "ua", None)))
+    ip = getattr(request, "ip", None)
+    con.execute("""INSERT INTO sessions (user_id, token, expires, ip, ua, seen, seen_ip)
+                   VALUES (?, ?, datetime('now', ?), ?, ?, datetime('now'), ?)""",
+                (uid, token_hash(token), f"+{SESSION_DAYS} days", ip, getattr(request, "ua", None), ip))
     # the newest MAX_SESSIONS stay: a script logging in again and again can't grow the table
     con.execute("""DELETE FROM sessions WHERE user_id = ? AND id NOT IN
                    (SELECT id FROM sessions WHERE user_id = ? ORDER BY id DESC LIMIT ?)""", (uid, uid, MAX_SESSIONS))
@@ -401,10 +513,29 @@ def user_of(token):
     """The user id a session token belongs to, or None if it's unknown or expired."""
     if not token:
         return None
-    with closing(connect()) as con:
-        row = con.execute("SELECT user_id FROM sessions WHERE token = ? AND expires > datetime('now')",
-                          (token_hash(token),)).fetchone()
-    return row["user_id"] if row else None
+    ip = getattr(request, "ip", None)
+    with closing(connect()) as con, con:
+        row = con.execute("""SELECT s.id, s.user_id, s.seen_ip, u.username,
+                                    s.seen IS NULL OR s.seen < datetime('now', '-5 minutes') AS stale
+                             FROM sessions s JOIN users u ON u.id = s.user_id
+                             WHERE s.token = ? AND s.expires > datetime('now')""", (token_hash(token),)).fetchone()
+        if not row:
+            return None
+        moved = ip is not None and ip != row["seen_ip"]
+        if row["stale"] or moved:  # written at most every 5 minutes, or when the address changes
+            # "seen_ip IS ?": of a page's requests sent at once, only the first one makes the move (and logs it)
+            try:
+                first = con.execute("UPDATE sessions SET seen = datetime('now'), seen_ip = ? WHERE id = ? AND seen_ip IS ?",
+                                    (ip or row["seen_ip"], row["id"], row["seen_ip"])).rowcount
+                con.commit()
+                moved = moved and first
+            except sqlite3.DatabaseError as e:  # disk full: "last active" isn't worth refusing every page (a move is still logged)
+                con.rollback()
+                print("error: can't note the session's last use:", e, file=sys.stderr)
+    if moved and row["seen_ip"]:
+        # the same cookie from another address: a phone between networks, or a stolen cookie
+        audit("session_new_ip", row["username"], ip, was=row["seen_ip"], session=row["id"])
+    return row["user_id"]
 
 
 def logout(token):
@@ -417,6 +548,14 @@ def logout_everywhere(uid):
     """End every session of this user: every device, this one too."""
     with closing(connect()) as con, con:
         con.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
+
+
+def known_address(username, ip):
+    """Has this user logged in from here before (last time, or on a device still logged in)?"""
+    with closing(connect()) as con:
+        return con.execute("""SELECT 1 FROM users u WHERE u.username = ? AND (u.last_ip = ?
+                              OR EXISTS (SELECT 1 FROM sessions s WHERE s.user_id = u.id AND s.ip = ?))""",
+                           (username, ip, ip)).fetchone() is not None
 
 
 def note_login(uid):
@@ -432,9 +571,9 @@ def note_login(uid):
 def sessions(uid, token):
     """Your devices logged in now, newest first. current = the one asking."""
     with closing(connect()) as con:
-        return [{"id": r["id"], "created": r["created"], "ip": r["ip"], "ua": r["ua"],
-                 "current": r["token"] == token_hash(token or "")}
-                for r in con.execute("""SELECT id, created, ip, ua, token FROM sessions
+        return [{"id": r["id"], "created": r["created"], "ip": r["seen_ip"] or r["ip"], "ua": r["ua"],
+                 "seen": r["seen"] or r["created"], "current": r["token"] == token_hash(token or "")}
+                for r in con.execute("""SELECT id, created, ip, ua, token, seen, seen_ip FROM sessions
                                         WHERE user_id = ? AND expires > datetime('now') ORDER BY id DESC""", (uid,))]
 
 
@@ -456,6 +595,7 @@ def change_password(uid, old, new):
     check_new_password(new, username_of(uid))
     salt = os.urandom(16)
     with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # two changes at once: the second one must see the first one's password
         if not password_ok(con, uid, old):
             raise Bad(403, "Current password is wrong")
         con.execute("UPDATE users SET pw_hash = ?, salt = ? WHERE id = ?", (hash_pw(new, salt), salt, uid))
@@ -513,10 +653,10 @@ def profile(username, viewer):
 
 
 def me(uid):
-    """Just what the page keeps about you: names, avatar, your collections (for the Save menu)
+    """Just what the page keeps about you: names, bio (Settings edits it), avatar, your collections (for the Save menu)
     and saved: {art id: [ids of your collections it's in]}. Asked often, so no covers or counts."""
     with closing(connect()) as con:
-        out = dict(con.execute("""SELECT u.username, p.display_name, p.avatar, u.totp_secret IS NOT NULL AS mfa FROM users u
+        out = dict(con.execute("""SELECT u.username, p.display_name, p.bio, p.avatar, u.totp_secret IS NOT NULL AS mfa FROM users u
                                   JOIN profiles p ON p.user_id = u.id WHERE u.id = ?""", (uid,)).fetchone())
         out["mfa"] = bool(out["mfa"])
         if out["mfa"]:  # Settings says how many are left
@@ -547,6 +687,7 @@ def export_data(uid):
             "collections": collections,
             "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
             "not_interested": rows("SELECT art_id, added FROM hidden WHERE user_id = ? ORDER BY added DESC"),
+            "security_events": activity(uid, limit=1000),  # the audit log keeps your IPs too: that's your data
         }
 
 
@@ -565,12 +706,18 @@ def save_upload(data):
     if not ext:
         raise Bad(415, "Only JPEG or PNG pictures")
     width, height = picture_size(data)
+    if not width or not height:
+        raise Bad(415, "That picture can't be read: save it again as JPEG or PNG")
     if width * height > MAX_PIXELS:  # 5 MB can hold 50000 x 50000 px of one colour: it'd freeze every viewer's tab
         raise Bad(413, f"That picture is too big: at most {MAX_PIXELS // 1_000_000} million pixels")
     data = (strip_jpeg if ext == ".jpg" else strip_png)(data)
     UPLOADS.mkdir(exist_ok=True)
     name = secrets.token_hex(16) + ext  # random: users never choose a path on our disk
-    (UPLOADS / name).write_bytes(data)
+    try:
+        (UPLOADS / name).write_bytes(data)
+    except OSError:  # disk full halfway: half a file that no row points to would stay forever
+        remove_file(name)
+        raise
     return name
 
 
@@ -582,6 +729,9 @@ def strip_jpeg(data):
     """Drop APP1 (EXIF, XMP), APP13 (IPTC) and comment blocks, up to where the pixels start."""
     out, i = bytearray(data[:2]), 2
     while i + 4 <= len(data) and data[i] == 0xFF and data[i + 1] != 0xDA:  # DA = start of pixels
+        if data[i + 1] == 0xFF:  # padding before a block: skip it, or the EXIF behind it would stay
+            i += 1
+            continue
         size = 2 + int.from_bytes(data[i + 2:i + 4], "big")
         if data[i + 1] not in (0xE1, 0xED, 0xFE):
             out += data[i:i + size]
@@ -590,11 +740,16 @@ def strip_jpeg(data):
 
 
 def picture_size(data):
-    """(width, height) from the header, or (0, 0) if it isn't there (then no browser can draw it either)."""
+    """(width, height) from the header, or (0, 0) if we can't read it: refused then, a browser may still draw it."""
     if data.startswith(b"\x89PNG") and data[12:16] == b"IHDR":
         return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
     i = 2
     while i + 9 <= len(data) and data[i] == 0xFF and data[i + 1] != 0xDA:
+        if data[i + 1] == 0xFF:  # padding: allowed before any block, and browsers skip it
+            i += 1
+            continue
+        if data[i + 1] == 0x01 or 0xD0 <= data[i + 1] <= 0xD9:  # no length after these: not in a real header
+            break
         if 0xC0 <= data[i + 1] <= 0xCF and data[i + 1] not in (0xC4, 0xC8, 0xCC):  # SOF: the frame's size
             return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
         i += 2 + int.from_bytes(data[i + 2:i + 4], "big")
@@ -692,6 +847,7 @@ def delete_collection(uid, cid):
 def collection(cid, viewer):
     """One collection: its art ids (server.py looks them up in met.db) and pictures."""
     with closing(connect()) as con:
+        con.execute("BEGIN")  # every read below sees the same moment: a picture added between two of them was a crash
         c = con.execute("""SELECT c.id, c.name, c.description, c.public, c.user_id, u.username,
                                   p.display_name, p.avatar
                            FROM collections c JOIN users u ON u.id = c.user_id
@@ -858,9 +1014,19 @@ def delete_pic(uid, pic_id):
     remove_file(filename)
 
 
+def list_users():
+    """For whoever runs the server: every account at a glance (no secrets). Times are UTC."""
+    with closing(connect()) as con:
+        return [dict(r) for r in con.execute("""
+            SELECT u.username, u.last_login, u.last_ip, u.totp_secret IS NOT NULL AS mfa,
+                   (SELECT count(*) FROM sessions s WHERE s.user_id = u.id AND s.expires > datetime('now')) AS devices
+            FROM users u ORDER BY u.username""")]
+
+
 def admin_reset(username, what, new_password=None):
-    """For whoever runs the server, when a user is locked out: turn off two-step login, or set a new
-    password. Either way every session of theirs ends, and it goes to the audit log."""
+    """For whoever runs the server: turn off two-step login (lost phone), set a new password (forgotten),
+    or "sessions" only (an account looks taken over: throw the attacker out first). Every session of
+    theirs ends, and it goes to the audit log."""
     with closing(connect()) as con, con:
         row = con.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
         if not row:
@@ -868,7 +1034,7 @@ def admin_reset(username, what, new_password=None):
         if what == "2fa":
             con.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", (row["id"],))
             con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (row["id"],))
-        else:
+        elif what == "password":
             check_new_password(new_password, username)
             salt = os.urandom(16)
             con.execute("UPDATE users SET pw_hash = ?, salt = ? WHERE id = ?", (hash_pw(new_password, salt), salt, row["id"]))
@@ -880,14 +1046,25 @@ if __name__ == "__main__":
     # python3 users_db.py                         create the tables
     # python3 users_db.py reset-2fa alice         alice lost her phone and her recovery codes
     # python3 users_db.py reset-password alice    alice forgot her password (asks for the new one)
+    # python3 users_db.py logout alice            alice's account looks taken over: end all its sessions
+    # python3 users_db.py users                   every account: last login, two-step, devices
     import getpass
     init()
-    if len(sys.argv) == 3 and sys.argv[1] in ("reset-2fa", "reset-password"):
-        what = sys.argv[1].removeprefix("reset-")
+    if sys.argv[1:] == ["users"]:
+        for u in list_users():
+            print(f"{u['username']:<20} last login {u['last_login'] or '-':<19}  from {u['last_ip'] or '-':<15}"
+                  f"  two-step {'on ' if u['mfa'] else 'off'}  devices {u['devices']}")
+    elif len(sys.argv) == 3 and sys.argv[1] in ("reset-2fa", "reset-password", "logout"):
+        what = "sessions" if sys.argv[1] == "logout" else sys.argv[1].removeprefix("reset-")
+        new = getpass.getpass("New password: ") if what == "password" else None
+        if new and getpass.getpass("Again: ") != new:  # it doesn't show: a typo would be a password nobody knows
+            sys.exit("Not the same twice: nothing changed.")
         try:
-            admin_reset(sys.argv[2], what, getpass.getpass("New password: ") if what == "password" else None)
+            admin_reset(sys.argv[2], what, new)
         except Bad as e:
             sys.exit(str(e))
         print(f"Done: {sys.argv[2]} is logged out everywhere.")
+    elif sys.argv[1:]:  # never "ready" for a typo: throwing an attacker out must not only look done
+        sys.exit("Nothing done. Commands: users, logout NAME, reset-password NAME, reset-2fa NAME")
     else:
         print("users.db ready")

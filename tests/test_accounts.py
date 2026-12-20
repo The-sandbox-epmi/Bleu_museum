@@ -5,11 +5,14 @@ your real accounts are never touched. The feed tests read met.db (read-only).
 """
 import base64
 import contextlib
+import csv
 import io
 import http.client
 import json
+import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
@@ -17,6 +20,7 @@ import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
@@ -26,7 +30,7 @@ from users_db import Bad  # noqa: E402
 def met_db_ready():
     """met.db is built from the Met's CSV (a big Git LFS download): CI doesn't have it."""
     try:  # mode=ro: opening a missing file must not create an empty one
-        with sqlite3.connect(f"file:{server.build_db.DB}?mode=ro", uri=True) as con:
+        with contextlib.closing(sqlite3.connect(f"file:{server.build_db.DB}?mode=ro", uri=True)) as con, con:
             return bool(con.execute("SELECT 1 FROM sqlite_master WHERE name = 'art'").fetchone())
     except sqlite3.Error:
         return False
@@ -34,7 +38,7 @@ def met_db_ready():
 
 needs_met = unittest.skipUnless(met_db_ready(), "needs met.db (python3 server.py builds it from the Met's CSV)")
 
-PNG = b"\x89PNG\r\n\x1a\n" + b"\0" * 20  # starts like a PNG: that's all the upload check looks at
+PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\1\0\0\0\1\x08\x02\0\0\0crc!"  # a 1 x 1 header: all the upload check reads
 
 
 class Images(unittest.TestCase):
@@ -49,6 +53,48 @@ class Images(unittest.TestCase):
         finally:
             server.urllib.request.urlopen = real
 
+    def with_fake_met(self, answer):
+        """A small met.db of its own (works 1 and 2, only 1 has its picture saved), and a Met that says answer()."""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for target, name, value in ((server.build_db, "DB", Path(folder.name) / "met.db"),
+                                    (server.urllib.request, "urlopen", lambda *a, **k: answer())):
+            patch = mock.patch.object(target, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with contextlib.closing(server.connect()) as con, con:
+            con.executescript("""CREATE TABLE art (id INTEGER PRIMARY KEY);
+                CREATE TABLE images (id INTEGER PRIMARY KEY, small TEXT, large TEXT, extra TEXT);
+                INSERT INTO art VALUES (1), (2);
+                INSERT INTO images VALUES (1, 's.jpg', 'l.jpg', '[]')""")
+
+    def test_only_a_real_answer_is_remembered(self):
+        said = {"message": "too many requests"}
+        self.with_fake_met(lambda: io.BytesIO(json.dumps(said).encode()))
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(server.images([2]), {"2": None})
+        said = {"objectID": 2, "primaryImageSmall": "a.jpg", "primaryImage": "b.jpg", "additionalImages": ["c.jpg"]}
+        right = {"small": "a.jpg", "large": "b.jpg", "extra": ["c.jpg"]}
+        self.assertEqual(server.images([2, 1]), {"2": right, "1": {"small": "s.jpg", "large": "l.jpg", "extra": []}})
+        said = {}
+        self.assertEqual(server.image(2), right)  # saved: the Met isn't asked again
+
+    def test_a_picture_shows_when_its_links_cant_be_saved(self):
+        self.with_fake_met(lambda: io.BytesIO(b'{"objectID": 2, "primaryImageSmall": "a.jpg"}'))
+        with mock.patch.object(server, "connect", DiskFull.no_writes(server.connect)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(server.image(2)["small"], "a.jpg")
+
+    def test_saved_pictures_dont_wait_for_a_stuck_met(self):
+        self.with_fake_met(lambda: self.fail("asked the Met"))
+        free = threading.Event()
+        self.addCleanup(free.set)
+        for _ in range(10):  # every worker is waiting for the Met
+            server.pool.submit(free.wait, 10)
+        start = time.time()
+        self.assertEqual(server.images([1])["1"]["small"], "s.jpg")
+        self.assertLess(time.time() - start, 5)
+
 
 class Search(unittest.TestCase):
     @needs_met
@@ -59,6 +105,58 @@ class Search(unittest.TestCase):
         self.assertGreater(ten, 0)
         # an 11th word that matches nothing is dropped, so it can't empty the results
         self.assertEqual(server.search({"q": ["a b c d e f g h i j zzzzqqqq"], "hl": ["0"]})["total"], ten)
+
+
+class Build(unittest.TestCase):
+    """build_db on a tiny CSV: no download needed, so these run in CI too."""
+    COLUMNS = ["Object ID", "Title", "Object Name", "Artist Display Name", "Object Date", "Object Begin Date",
+               "Object End Date", "Department", "Culture", "Medium", "Classification", "Dimensions", "Credit Line",
+               "Gallery Number", "Tags", "Is Highlight", "Is Public Domain"]
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        for name, file in (("ROOT", ""), ("CSV", "MetObjects.csv"), ("DB", "met.db")):
+            patch = mock.patch.object(server.build_db, name, Path(folder.name) / file)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def build(self, *works):
+        with server.build_db.CSV.open("w", encoding="utf-8", newline="") as f:
+            out = csv.DictWriter(f, self.COLUMNS, restval="")
+            out.writeheader()
+            out.writerows({"Is Public Domain": "True", **work} for work in works)
+        with contextlib.redirect_stdout(io.StringIO()):
+            server.build_db.build()
+
+    def test_whole_words_come_first(self):
+        self.build({"Object ID": 1, "Title": "Catherine", "Is Highlight": "True"},
+                   {"Object ID": 2, "Title": "A long title in which there are two sleeping cats"},
+                   {"Object ID": 3, "Title": "Catalogue"}, {"Object ID": 4, "Title": "Dog"})
+        found = lambda q: [w["id"] for w in server.search({"q": [q], "sort": ["best"]})["items"]]
+        self.assertEqual(found("cat")[0], 2)
+        self.assertEqual(sorted(found("cat")), [1, 2, 3])  # the others are still found
+        self.assertEqual(found("cather"), [1])  # half typed
+
+    def test_plurals_find_the_singular(self):
+        self.build({"Object ID": 1, "Title": "Sword"}, {"Object ID": 2, "Title": "Swords"}, {"Object ID": 3, "Title": "Glas"},
+                   {"Object ID": 4, "Title": "A"})
+        found = lambda q: sorted(w["id"] for w in server.search({"q": [q]})["items"])
+        self.assertEqual(found("swords"), [1, 2])
+        self.assertEqual(found("as"), [])  # too short to be a plural
+
+    def test_a_rebuild_keeps_the_image_links(self):
+        self.build({"Object ID": 1}, {"Object ID": 2})
+        with contextlib.closing(server.connect()) as con, con:
+            con.executemany("INSERT INTO images VALUES (?, 's', 'l', '[]')", [(1,), (2,)])
+        self.build({"Object ID": 2}, {"Object ID": 3})  # work 1 left the collection
+        with contextlib.closing(server.connect()) as con:
+            self.assertEqual([tuple(r) for r in con.execute("SELECT * FROM images")], [(2, "s", "l", "[]")])
+
+    def test_a_broken_old_database_does_not_stop_a_rebuild(self):
+        server.build_db.DB.write_bytes(b"not a database, just some text" * 100)
+        self.build({"Object ID": 1, "Title": "Vase"})
+        self.assertEqual(server.search({"q": ["vase"]})["total"], 1)
 
 
 class Base(unittest.TestCase):
@@ -91,7 +189,7 @@ class Auth(Base):
 
     def test_db_never_holds_the_real_token(self):
         token = users_db.login("alice", "alicepassword")
-        with sqlite3.connect(users_db.DB_PATH) as con:
+        with contextlib.closing(sqlite3.connect(users_db.DB_PATH)) as con, con:
             stored = [r[0] for r in con.execute("SELECT token FROM sessions")]
         self.assertNotIn(token, stored)
 
@@ -134,6 +232,7 @@ class FakeRequest(server.Handler):
         self.path, self.command, self.headers = path, command, {"Content-Length": str(len(body))}
         self.rfile = io.BytesIO(body)
         self.client_address, self.request_version, self.requestline = ("10.0.0.5", 1), "HTTP/1.0", f"{command} {path}"
+        self.close_connection = True  # what parse_request sets for HTTP/1.0
         self.wfile = io.BytesIO()
 
     def status(self):
@@ -162,6 +261,85 @@ class HandlerLogs(Base):
         codes = sorted(r.status() for r in requests)
         self.assertEqual(codes, [401] * server.MAX_FAILS + [429] * (12 - server.MAX_FAILS))
         server.fails.clear()
+
+    def test_broken_text_is_a_bad_request_not_a_crash(self):
+        self.addCleanup(server.fails.clear)
+        for body in (b'{"username": "alice", "password": "\\ud800 long enough"}', b'{"username": "\\ud800"}',
+                     b'{"bio": ' + b"[" * 200_000 + b"]" * 200_000 + b"}"):
+            server.fails.clear()
+            r = FakeRequest("/api/login", "POST", body)
+            r.answer(r.post)
+            self.assertEqual(r.status(), 400)
+
+    def test_a_malformed_request_is_answered_and_logged(self):
+        httpd = server.Server(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            for request, status in ((b"GET http://[bad/ HTTP/1.1\r\n", 400),
+                                    (b"POST /api/login HTTP/1.1\r\nOrigin: http://[bad\r\n", 403),
+                                    (b"POST /api/login HTTP/1.1\r\nContent-Length: \xb2\r\n", 400)):
+                with socket.create_connection(httpd.server_address, timeout=5) as sock:
+                    sock.sendall(request + b"Host: x\r\n\r\n")
+                    self.assertTrue(sock.recv(65536).startswith(b"HTTP/1.1 %d " % status), request)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        access = users_db.AUDIT_LOG.with_name("access.log").read_text().splitlines()
+        self.assertEqual(len(access), 3)  # a probe leaves a trace
+        self.assertIn('"blocked_origin"', users_db.AUDIT_LOG.read_text())
+
+    def test_only_our_own_pages_may_post(self):
+        httpd = server.Server(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        def status(origin):
+            con = http.client.HTTPConnection("127.0.0.1", httpd.server_port, timeout=5)
+            con.request("POST", "/api/logout", b"{}", {"Host": "art:1", **({"Origin": origin} if origin else {})})
+            code = con.getresponse().status
+            con.close()
+            return code
+        try:
+            for https, allowed in ((False, {"http://art:1", "https://art:1", None}),  # https: behind nginx
+                                   (True, {"https://art:1", None})):                  # None: curl, not a browser
+                with mock.patch.object(server, "HTTPS", https):
+                    for origin in ("http://art:1", "https://art:1", None, "https://evil", "null", "https://art:1.evil", "ftp://art:1"):
+                        self.assertEqual(status(origin), 200 if origin in allowed else 403, (https, origin))
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_own_logins_dont_buy_more_guesses_at_others(self):
+        # password spraying: guess at 4 people, log in to your own account to reset the count, again
+        server.fails.clear()
+        def login(name, password):
+            fake = FakeRequest("/api/login", "POST", json.dumps({"username": name, "password": password}).encode())
+            fake.answer(fake.post)
+            return fake.status()
+        codes = []
+        for n in range(12):
+            codes.append(login(f"victim{n}", "Summer2026!"))
+            if n % 4 == 3:
+                login("alice", "alicepassword")
+        self.assertEqual(codes.count(401), server.MAX_FAILS)
+        self.assertEqual(codes.count(429), 12 - server.MAX_FAILS)
+        server.fails.clear()
+        self.assertEqual({login("alice", "alicepassword") for _ in range(8)}, {200})  # right ones never add up
+        self.assertEqual(server.fails, {})
+
+    def test_strangers_cant_lock_the_owner_out(self):
+        def login(ip, password):
+            r = FakeRequest("/api/login", "POST", json.dumps({"username": "alice", "password": password}).encode())
+            r.client_address = (ip, 1)
+            users_db.request.ip = ip  # what handle_one_request does
+            r.answer(r.post)
+            return r.status()
+        server.fails.clear()
+        self.addCleanup(server.fails.clear)
+        self.addCleanup(setattr, users_db.request, "ip", None)
+        self.assertEqual(login("10.0.0.1", "alicepassword"), 200)  # her own computer
+        self.assertEqual([login(f"6.6.6.{i}", "guess-number-x") for i in range(7)], [401] * 5 + [429] * 2)
+        self.assertEqual(login("10.0.0.1", "alicepassword"), 200)  # she still gets in
+        self.assertEqual(login("6.6.6.99", "alicepassword"), 429)  # a new address doesn't
+        self.assertEqual([login("10.0.0.1", "guess-number-x") for _ in range(6)], [401] * 5 + [429])  # hers has a limit too
 
     def test_a_stolen_session_cant_guess_the_password_without_limit(self):
         server.fails.clear()
@@ -228,12 +406,45 @@ class Head(Base):
             self.assertGreater(len(answers["GET"][2]), 0)
             log = users_db.AUDIT_LOG.read_text() if users_db.AUDIT_LOG.exists() else ""
             self.assertNotIn("bad_method", log)  # a HEAD isn't a probe
+            con = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+            con.request("PUT", "/")  # Python's own error page: it gets the security headers too
+            r = con.getresponse()
+            self.assertEqual((r.status, r.getheader("X-Content-Type-Options")), (501, "nosniff"))
+            self.assertIn("default-src 'self'", r.getheader("Content-Security-Policy"))
+            con.close()
         finally:
             httpd.shutdown()
             httpd.server_close()
 
 
 class AccessLog(Base):
+    def test_a_log_that_cant_be_written_doesnt_stop_the_site(self):
+        users_db.AUDIT_LOG.parent.rmdir()
+        users_db.AUDIT_LOG.parent.write_text("a file where the folder should be")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            users_db.init()  # a restart works too
+            users_db.audit("login_failed", "alice", "6.6.6.6")  # doesn't raise
+        self.assertIn('"login_failed"', err.getvalue())  # the event isn't lost: it's in the terminal
+
+    def test_a_dropped_connection_prints_no_traceback(self):
+        httpd = server.Server(("127.0.0.1", 0), server.Handler)
+        try:
+            for problem, silent in ((ConnectionResetError(), True), (ValueError("a real bug"), False)):
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    try:
+                        raise problem
+                    except Exception:
+                        httpd.handle_error(None, ("10.0.0.1", 1))
+                self.assertEqual(err.getvalue() == "", silent)
+        finally:
+            httpd.server_close()
+
+    def test_only_the_server_can_read_the_db_and_uploads(self):
+        mode = lambda path: path.stat().st_mode & 0o777
+        users_db.DB_PATH.chmod(0o644)  # like a db made before this
+        users_db.init()
+        self.assertEqual([mode(p) for p in (users_db.DB_PATH, users_db.UPLOADS, users_db.AUDIT_LOG.parent)], [0o600, 0o700, 0o700])
+
     def test_every_request_is_one_combined_line(self):
         httpd = server.Server(("127.0.0.1", 0), server.Handler)
         threading.Thread(target=httpd.serve_forever, daemon=True).start()
@@ -253,6 +464,85 @@ class AccessLog(Base):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class KeepAlive(Base):
+    def test_an_unread_body_is_never_taken_for_the_next_request(self):
+        httpd = server.Server(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            smuggled = b"GET /smuggled HTTP/1.1\r\nHost: x\r\n\r\n"
+            # refused before its body is read (foreign Origin): the body must not become a request
+            raw = (b"POST /api/login HTTP/1.1\r\nHost: x\r\nOrigin: http://evil.example\r\n"
+                   b"Content-Length: %d\r\n\r\n" % len(smuggled) + smuggled)
+            with socket.create_connection(httpd.server_address, timeout=5) as sock:
+                sock.sendall(raw)
+                answer = b""
+                while chunk := sock.recv(65536):  # the server closes: no second answer comes
+                    answer += chunk
+            self.assertEqual(answer.count(b"HTTP/1.1 "), 1)
+            self.assertIn(b"Connection: close", answer)
+            time.sleep(0.1)
+            self.assertNotIn("/smuggled", users_db.AUDIT_LOG.with_name("access.log").read_text())
+            # a plain GET keeps the connection for the next one
+            con = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+            for _ in range(2):
+                con.request("GET", "/")
+                r = con.getresponse()
+                r.read()
+                self.assertEqual((r.status, r.getheader("Connection")), (200, None))
+            con.close()
+            with socket.create_connection(httpd.server_address, timeout=5) as sock:
+                # "may I send the body?": a bare yes, or the client would hang up before the picture is sent
+                sock.sendall(b"POST /api/login HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\n\r\n")
+                self.assertEqual(sock.recv(65536), b"HTTP/1.1 100 Continue\r\n\r\n")
+                sock.sendall(b"{}")
+                self.assertIn(b"HTTP/1.1 401 ", sock.recv(65536))
+            with socket.create_connection(httpd.server_address, timeout=5) as sock:
+                # a garbled request after a good one: its log line mustn't carry the good one's User-Agent
+                sock.sendall(b"GET /nothing HTTP/1.1\r\nHost: x\r\nUser-Agent: first\r\n\r\n")
+                time.sleep(0.2)
+                sock.recv(65536)
+                sock.sendall(b"GARBAGE\r\n\r\n")
+                time.sleep(0.2)
+            last = users_db.AUDIT_LOG.with_name("access.log").read_text().splitlines()[-1]
+            self.assertIn('"GARBAGE" 400', last)
+            self.assertNotIn("first", last)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+class Ownership(Base):
+    def test_no_route_lets_an_outsider_touch_private_things(self):
+        cid = users_db.create_collection(self.alice, "SECRET", "SECRET", False)
+        pic = users_db.add_pic(self.alice, cid, PNG)
+        users_db.login("alice", "alicepassword")
+        def everything():
+            with contextlib.closing(users_db.connect()) as con:
+                return [[tuple(r) for r in con.execute(f"SELECT * FROM {table}")]
+                        for table in ("collections", "collection_items", "pics", "sessions")]
+        before = everything()
+        session = users_db.sessions(self.alice, None)[0]["id"]
+        filename = next(users_db.UPLOADS.iterdir()).name
+        # a new route on someone's things? add it here
+        posts = [(f"/api/collections/{cid}/{action}", {"name": "x", "order": [], "public": True})
+                 for action in ("delete", "edit", "order")]
+        posts += [(f"/api/pics/{pic}/delete", {}), (f"/api/pics/{pic}/caption", {"title": "x"}),
+                  (f"/api/sessions/{session}/end", {})]
+        for uid, refused in ((self.bob, 404), (None, 401)):
+            for path, form in posts:
+                r = FakeRequest(path, "POST", json.dumps(form).encode())
+                r.answer(lambda u, _: r.post(u, uid))
+                self.assertEqual(r.status(), refused, path)
+            for path in (f"/api/collections/{cid}", f"/uploads/{filename}"):
+                r = FakeRequest(path)
+                r.answer(lambda u, _: r.get(u, uid))
+                self.assertEqual(r.status(), 404, path)
+            r = FakeRequest("/api/profile/alice")
+            r.answer(lambda u, _: r.get(u, uid))
+            self.assertNotIn(b"SECRET", r.wfile.getvalue())
+        self.assertEqual(everything(), before)
 
 
 class Collections(Base):
@@ -287,7 +577,7 @@ class Collections(Base):
         users_db.add_art(self.alice, b, 7)
         mine = users_db.me(self.alice)
         self.assertEqual(sorted(mine["saved"]["7"]), [a, b])
-        self.assertEqual({"username", "display_name", "avatar", "mfa", "collections", "saved"}, set(mine))
+        self.assertEqual({"username", "display_name", "bio", "avatar", "mfa", "collections", "saved"}, set(mine))
 
     def order_of(self, cid):
         return [f'{i["type"]}:{i.get("art_id") or i["id"]}' for i in users_db.collection(cid, self.alice)["items"]]
@@ -320,18 +610,93 @@ class Collections(Base):
         cid = users_db.create_collection(self.alice, "A", "")
         for art in (30, 10, 20):
             users_db.add_art(self.alice, cid, art)
-        with sqlite3.connect(users_db.DB_PATH) as con:
+        with contextlib.closing(sqlite3.connect(users_db.DB_PATH)) as con, con:
             con.execute("ALTER TABLE collection_items DROP COLUMN position")
             con.execute("ALTER TABLE pics DROP COLUMN position")
         users_db.init()
         self.assertEqual(self.order_of(cid), ["art:30", "art:10", "art:20"])
 
     def test_old_db_gets_public_column(self):
-        with sqlite3.connect(users_db.DB_PATH) as con:
+        with contextlib.closing(sqlite3.connect(users_db.DB_PATH)) as con, con:
             con.execute("ALTER TABLE collections DROP COLUMN public")
         users_db.init()
         cid = users_db.create_collection(self.alice, "A", "")
         self.assertEqual(users_db.collection(cid, None)["public"], 1)
+
+
+class AdminCommands(unittest.TestCase):
+    def test_a_mistyped_command_says_nothing_was_done(self):
+        # a copy in a temp folder: the script uses the users.db next to it
+        with tempfile.TemporaryDirectory() as folder:
+            script = shutil.copy(users_db.__file__, folder)
+            for words in (["lougout", "alice"], ["logout"], ["users", "x"]):
+                run = subprocess.run([sys.executable, script, *words], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 1, words)
+                self.assertIn("Nothing done", run.stderr)
+
+
+class Settings(Base):
+    def test_saving_the_form_unchanged_keeps_the_profile(self):
+        users_db.update_profile(self.alice, "Alice", "I like cats")
+        me = users_db.me(self.alice)  # what Settings fills its form with, and sends back
+        users_db.update_profile(self.alice, me["display_name"], me["bio"])
+        self.assertEqual(users_db.profile("alice", None)["bio"], "I like cats")
+
+
+class Texts(unittest.TestCase):
+    def test_names_can_be_seen_and_read_as_written(self):
+        clean = lambda value: users_db.text(value, "Name", 1, 50)
+        for blank in ("", "  ", "\u200b\u200b", "\u200d", "\u3164", "\u2800", "\u202e", "\0", None, 5):
+            with self.assertRaises(Bad, msg=repr(blank)):
+                clean(blank)
+        self.assertEqual(clean("Tess\u202egnp.exe\0"), "Tessgnp.exe")
+        for fine in ("فادي", "👨\u200d👩\u200d👧", "می\u200cخواهم", "北斎", "é", "🏺", "a"):
+            self.assertEqual(clean(f" {fine} "), fine)
+        self.assertEqual(users_db.text("one\r\ntwo\tthree\n", "Bio", 0, 500), "one\ntwo three")
+        self.assertEqual(users_db.text("\u200b", "Bio", 0, 500), "\u200b")  # an empty bio is allowed anyway
+
+
+class DiskFull(Base):
+    @staticmethod
+    def no_writes(real):
+        def connect():
+            con = real()
+            con.execute("PRAGMA query_only = ON")  # every write fails, like on a full disk
+            return con
+        return connect
+
+    def test_half_an_upload_is_removed(self):
+        cid = users_db.create_collection(self.alice, "A", "")
+        def half(path, data):
+            with open(path, "wb") as f:
+                f.write(data[:5])
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(Path, "write_bytes", half), self.assertRaises(OSError):
+            users_db.add_pic(self.alice, cid, PNG)
+        self.assertEqual(list(users_db.UPLOADS.iterdir()), [])
+
+    def test_a_logged_in_page_still_loads(self):
+        token = users_db.login("alice", "alicepassword")
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("UPDATE sessions SET seen = '2020-01-01 00:00:00'")  # due for its "last active" note
+        with mock.patch.object(users_db, "connect", self.no_writes(users_db.connect)), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(users_db.user_of(token), self.alice)
+        self.assertIn("last use", err.getvalue())
+
+
+class Snapshot(Base):
+    def test_a_picture_added_while_the_collection_is_read(self):
+        cid = users_db.create_collection(self.alice, "A", "")
+        users_db.add_pic(self.alice, cid, PNG)
+        real = users_db.ordered
+        def late(con, *args):
+            with mock.patch.object(users_db, "ordered", real):
+                users_db.add_pic(self.alice, cid, PNG)  # lands between the two reads
+            return real(con, *args)
+        with mock.patch.object(users_db, "ordered", late):
+            self.assertEqual(len(users_db.collection(cid, self.alice)["items"]), 1)  # the moment it started
+        self.assertEqual(len(users_db.collection(cid, self.alice)["items"]), 2)
 
 
 class Feed(Base):
@@ -357,6 +722,20 @@ class Feed(Base):
         reasons = [w["reason"] for w in items]
         self.assertTrue(any(r and r.startswith("Because you like") for r in reasons))
         self.assertIn("Something different", reasons)
+
+    @needs_met
+    def test_a_search_in_the_feed_reaches_every_result(self):
+        cid = users_db.create_collection(self.alice, "A", "")
+        for w in server.search({"q": ["van gogh"], "hl": ["1"], "sort": ["best"]})["items"][:3]:
+            users_db.add_art(self.alice, cid, w["id"])
+        def everything(find):
+            ids, offset, total = set(), 0, 1
+            while offset < total:
+                page = find({"q": ["teapot"], "hl": ["0"], "sort": ["best"], "offset": [str(offset)]})
+                ids |= {w["id"] for w in page["items"]}
+                offset, total = offset + page["page"], page["total"]
+            return ids
+        self.assertEqual(everything(lambda p: server.feed(p, self.alice)), everything(server.search))
 
     @needs_met
     def test_hidden_works_leave_the_feed(self):
@@ -390,7 +769,7 @@ class Feed(Base):
         cid = users_db.create_collection(self.alice, "A", "")
         users_db.add_art(self.alice, cid, 1)
         users_db.add_art(self.alice, cid, 2)
-        with sqlite3.connect(users_db.DB_PATH) as con:  # pretend art 2 was saved 30 days ago
+        with contextlib.closing(sqlite3.connect(users_db.DB_PATH)) as con, con:  # pretend art 2 was saved 30 days ago
             con.execute("UPDATE collection_items SET created = datetime('now', '-30 days') WHERE art_id = 2")
         weights, skip = users_db.signals(self.alice)
         self.assertAlmostEqual(weights[2], weights[1] / 2, places=2)  # half-life: 30 days = half
@@ -421,7 +800,9 @@ class Feed(Base):
         png = b"\x89PNG\r\n\x1a\n" + head + chunk(b"eXIf", b"GPS") + chunk(b"tEXt", b"Author\0me") + end
         self.assertEqual(users_db.strip_png(png), b"\x89PNG\r\n\x1a\n" + head + end)
 
-        name = users_db.save_upload(b"\xff\xd8" + exif + pixels)  # the saved file is the clean one
+        self.assertNotIn(b"GPS", users_db.strip_jpeg(b"\xff\xd8\xff" + exif + pixels))  # padding doesn't hide it
+        size = seg(0xC0, b"\x08\0\1\0\1\x03" + b"\0" * 9)
+        name = users_db.save_upload(b"\xff\xd8" + exif + size + pixels)  # the saved file is the clean one
         self.assertNotIn(b"GPS", (users_db.UPLOADS / name).read_bytes())
         self.assertEqual(users_db.strip_jpeg(b"\xff\xd8\xff"), b"\xff\xd8\xff")  # too short: kept as is
 
@@ -437,6 +818,42 @@ class Feed(Base):
         users_db.save_upload(jpeg(2400, 1600))
         self.assertRefused(413, users_db.save_upload, png(50000, 50000))
         self.assertRefused(413, users_db.save_upload, jpeg(65000, 65000))
+        bomb = jpeg(65000, 65000)[2:]
+        self.assertRefused(413, users_db.save_upload, b"\xff\xd8\xff\xff" + bomb)  # behind padding
+        self.assertRefused(415, users_db.save_upload, b"\xff\xd8\xff\x01" + bomb)  # behind a block we can't read
+        self.assertRefused(415, users_db.save_upload, b"\x89PNG\r\n\x1a\n" + b"\0" * 20)  # no size at all
+
+    def test_activity_shows_only_your_own_events(self):
+        users_db.audit("login_failed", "ALICE", "6.6.6.6")  # typed in capitals: still a try at alice
+        users_db.audit("login_failed", "bob", "6.6.6.6")
+        users_db.audit("unknown_path", None, "6.6.6.6", path="/.env")
+        users_db.audit("login", "alice", "10.0.0.1", new_ip=True)
+        with open(users_db.AUDIT_LOG, "a") as f:
+            f.write("not json\n")
+        mine = users_db.activity(self.alice)
+        self.assertEqual([(e["event"], e["ip"]) for e in mine], [("login", "10.0.0.1"), ("login_failed", "6.6.6.6")])
+        self.assertEqual([e["new_ip"] for e in mine], [True, False])
+        self.assertRegex(mine[0]["time"], r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$")  # the form the page parses
+        for _ in range(30):
+            users_db.audit("login", "alice", "10.0.0.1")
+        self.assertEqual(len(users_db.activity(self.alice)), 20)
+
+    def test_activity_survives_a_log_rotation(self):
+        users_db.audit("login_failed", "alice", "6.6.6.6")
+        saved, users_db.AUDIT_MAX = users_db.AUDIT_MAX, 10  # the next line rotates: a scan flood did it
+        try:
+            users_db.audit("unknown_path", None, "6.6.6.6", path="/.env")
+        finally:
+            users_db.AUDIT_MAX = saved
+        users_db.audit("login", "alice", "10.0.0.1")
+        self.assertEqual([e["event"] for e in users_db.activity(self.alice)], ["login", "login_failed"])
+
+    def test_activity_of_an_old_account_with_your_name_isnt_yours(self):
+        users_db.audit("login", "carol", "1.2.3.4")  # the first carol, who then deletes her account
+        with contextlib.closing(users_db.connect()) as con, con:  # ...a second before the new carol signs up
+            con.execute("UPDATE users SET created = datetime('now', '+1 second') WHERE id = ?", (self.alice,))
+            con.execute("UPDATE users SET username = 'carol' WHERE id = ?", (self.alice,))
+        self.assertEqual(users_db.activity(self.alice), [])
 
     def test_easy_passwords_are_refused(self):
         self.assertRefused(400, users_db.signup, "carol", "Password123")
@@ -468,7 +885,7 @@ class Feed(Base):
     def test_private_pictures_are_for_the_owner(self):
         cid = users_db.create_collection(self.alice, "Secret", "", False)
         name = users_db.save_upload(PNG)
-        with sqlite3.connect(users_db.DB_PATH) as con:
+        with contextlib.closing(sqlite3.connect(users_db.DB_PATH)) as con, con:
             con.execute("INSERT INTO pics (collection_id, filename) VALUES (?, ?)", (cid, name))
         self.assertTrue(users_db.can_see_file(name, self.alice))
         self.assertFalse(users_db.can_see_file(name, self.bob))
@@ -480,7 +897,7 @@ class Feed(Base):
     def test_recent_views_newest_first(self):
         for art in (5, 6, 7):
             users_db.record_view(self.alice, art)
-        with sqlite3.connect(users_db.DB_PATH) as con:  # same second in the test: make the order clear
+        with contextlib.closing(sqlite3.connect(users_db.DB_PATH)) as con, con:  # same second in the test: make the order clear
             con.execute("UPDATE views SET seen = datetime('now', '-' || (10 - art_id) || ' minutes')")
         self.assertEqual(users_db.recent_views(self.alice), [7, 6, 5])
         self.assertEqual(users_db.recent_views(self.bob), [])
@@ -547,6 +964,41 @@ class Feed(Base):
         users_db.end_session(self.alice, mine[1]["id"])
         self.assertIsNone(users_db.user_of(phone))
         self.assertEqual(users_db.user_of(laptop), self.alice)
+
+    def test_a_session_used_from_a_new_address_is_logged(self):
+        users_db.request.ip = "10.0.0.7"
+        try:
+            token = users_db.login("alice", "alicepassword")
+            users_db.user_of(token)  # same address: nothing to say
+            self.assertNotIn("session_new_ip", users_db.AUDIT_LOG.read_text() if users_db.AUDIT_LOG.exists() else "")
+            users_db.request.ip = "6.6.6.6"  # the cookie, somewhere else
+            self.assertEqual(users_db.user_of(token), self.alice)
+            users_db.user_of(token)  # once per move, not on every request
+        finally:
+            users_db.request.ip = None
+        events = [json.loads(l) for l in users_db.AUDIT_LOG.read_text().splitlines()]
+        moved = [e for e in events if e["event"] == "session_new_ip"]
+        self.assertEqual([(e["user"], e["ip"], e["was"]) for e in moved], [("alice", "6.6.6.6", "10.0.0.7")])
+        self.assertEqual(users_db.sessions(self.alice, token)[0]["ip"], "6.6.6.6")  # the list shows where it is now
+
+    def test_one_move_is_logged_once_for_requests_sent_at_once(self):
+        users_db.request.ip = "10.0.0.7"
+        try:
+            token = users_db.login("alice", "alicepassword")
+        finally:
+            users_db.request.ip = None
+        for n in range(10):  # ten moves, each seen by 8 requests at the same time
+            gate = threading.Barrier(8)
+            def ask():
+                users_db.request.ip = f"10.0.1.{n}"  # each thread has its own request
+                gate.wait()
+                users_db.user_of(token)
+            threads = [threading.Thread(target=ask) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(users_db.AUDIT_LOG.read_text().count("session_new_ip"), 10)
 
     def test_picture_limit_holds_for_uploads_sent_at_once(self):
         saved, users_db.MAX_PICS = users_db.MAX_PICS, 3
@@ -644,6 +1096,30 @@ class Feed(Base):
         self.assertFalse(users_db.me(self.alice)["mfa"])
         self.assertIsNotNone(users_db.login("alice", "alicepassword"))  # off: the password alone again
 
+    def test_two_step_cant_be_moved_to_another_phone_without_a_code(self):
+        # the thief has the password and a session, not the phone: setting it up "again" must not replace the owner's
+        step = int(time.time()) // users_db.TOTP_STEP
+        owner = users_db.mfa_start(self.alice, "alicepassword")
+        users_db.mfa_confirm(self.alice, users_db.totp_code(owner, step))
+        try:
+            thief = users_db.mfa_start(self.alice, "alicepassword")
+            users_db.mfa_confirm(self.alice, users_db.totp_code(thief, step + 1))
+        except Bad as refused:
+            self.assertEqual(refused.code, 409)
+        with contextlib.closing(users_db.connect()) as con:
+            self.assertEqual(con.execute("SELECT totp_secret FROM users WHERE id = ?", (self.alice,)).fetchone()[0], owner)
+
+    def test_failed_two_step_changes_are_logged(self):
+        server.fails.clear()
+        for action, logged in (("start", "on"), ("disable", "off")):
+            fake = FakeRequest(f"/api/mfa/{action}", "POST", b'{"password": "a wrong guess"}')
+            fake.answer(lambda u, uid: fake.post(u, self.alice))
+            line = json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])
+            self.assertEqual((fake.status(), line["event"], line["user"], line["action"]),
+                             (403, "mfa_change_failed", "alice", logged))
+        self.assertIn("mfa_change_failed", [e["event"] for e in users_db.activity(self.alice)])  # the owner sees it too
+        server.fails.clear()
+
     def test_turning_on_two_step_needs_the_password(self):
         self.assertRefused(403, users_db.mfa_start, self.alice, "not-the-password")  # a stolen session alone can't
 
@@ -651,7 +1127,7 @@ class Feed(Base):
         secret = users_db.mfa_start(self.alice, "alicepassword")
         codes = users_db.mfa_confirm(self.alice, users_db.totp_code(secret, int(time.time()) // 30))
         self.assertEqual(len(set(codes)), users_db.RECOVERY_CODES)
-        with sqlite3.connect(users_db.DB_PATH) as con:  # only hashes are kept
+        with contextlib.closing(sqlite3.connect(users_db.DB_PATH)) as con, con:  # only hashes are kept
             stored = [r[0] for r in con.execute("SELECT code_hash FROM recovery_codes")]
         self.assertFalse(set(codes) & set(stored))
         users_db.request.used_recovery = False
@@ -663,8 +1139,70 @@ class Feed(Base):
         self.assertEqual(users_db.me(self.alice)["recovery_left"], users_db.RECOVERY_CODES - 1)
         users_db.mfa_disable(self.alice, "alicepassword", codes[1])  # lost phone: a code turns it off too
         self.assertIsNotNone(users_db.login("alice", "alicepassword"))
-        with sqlite3.connect(users_db.DB_PATH) as con:
+        with contextlib.closing(sqlite3.connect(users_db.DB_PATH)) as con, con:
             self.assertEqual(con.execute("SELECT count(*) FROM recovery_codes").fetchone()[0], 0)
+
+    def test_an_app_code_sent_many_times_at_once_works_once(self):
+        secret = users_db.mfa_start(self.alice, "alicepassword")
+        step = int(time.time()) // 30
+        users_db.mfa_confirm(self.alice, users_db.totp_code(secret, step - 1))
+        self.assertRefused(401, users_db.login, "alice", "alicepassword", "٠١٢٣٤٥")  # digits, but not 0-9
+        for n in range(6):
+            with contextlib.closing(users_db.connect()) as con, con:
+                con.execute("UPDATE users SET totp_last = 0")
+            gate, wins = threading.Barrier(8), []
+            def go():
+                gate.wait()
+                with contextlib.suppress(Bad):
+                    wins.append(users_db.login("alice", "alicepassword", users_db.totp_code(secret, step)))
+            threads = [threading.Thread(target=go) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(len(wins), 1)
+
+    def test_an_old_password_login_cant_outlive_the_password_change(self):
+        # the thief's login is still hashing when the owner's change goes through
+        real, changed = users_db.hash_pw, []
+        def slow_hash(password, salt):
+            result = real(password, salt)
+            if not changed:
+                changed.append(1)
+                users_db.change_password(self.alice, "alicepassword", "a brand new phrase")
+            return result
+        users_db.hash_pw = slow_hash
+        try:
+            self.assertRefused(401, users_db.login, "alice", "alicepassword")
+        finally:
+            users_db.hash_pw = real
+        self.assertEqual(len(users_db.sessions(self.alice, None)), 1)  # only the owner's new one
+
+    def test_new_recovery_codes_need_password_and_app_code(self):
+        self.assertRefused(409, users_db.mfa_new_codes, self.alice, "alicepassword", "000000")  # 2-step is off
+        secret = users_db.mfa_start(self.alice, "alicepassword")
+        step = int(time.time()) // 30
+        old = users_db.mfa_confirm(self.alice, users_db.totp_code(secret, step))
+        self.assertRefused(403, users_db.mfa_new_codes, self.alice, "wrong password", users_db.totp_code(secret, step + 1))
+        self.assertRefused(403, users_db.mfa_new_codes, self.alice, "alicepassword", old[0])  # not a recovery code
+        new = users_db.mfa_new_codes(self.alice, "alicepassword", users_db.totp_code(secret, step + 1))
+        self.assertEqual(len(new), users_db.RECOVERY_CODES)
+        self.assertFalse(set(old) & set(new))
+        self.assertRefused(401, users_db.login, "alice", "alicepassword", old[1])  # the old ones stop working
+        self.assertIsNotNone(users_db.login("alice", "alicepassword", new[0]))
+
+    def test_admin_logout_ends_every_session_only(self):
+        token = users_db.login("alice", "alicepassword")
+        users_db.admin_reset("alice", "sessions")
+        self.assertIsNone(users_db.user_of(token))
+        self.assertIsNotNone(users_db.login("alice", "alicepassword"))  # the password still works
+        self.assertEqual(json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])["event"], "admin_reset_sessions")
+
+    def test_list_users_has_no_secrets(self):
+        users_db.login("alice", "alicepassword")
+        rows = users_db.list_users()
+        self.assertEqual([(r["username"], r["mfa"], r["devices"]) for r in rows], [("alice", 0, 2), ("bob", 0, 1)])
+        self.assertNotIn("hash", json.dumps(rows))
 
     def test_admin_reset(self):
         secret = users_db.mfa_start(self.alice, "alicepassword")
@@ -712,7 +1250,10 @@ class Feed(Base):
         users_db.add_art(self.alice, cid, 42)
         users_db.hide(self.alice, 7)
         users_db.add_art(self.bob, users_db.create_collection(self.bob, "Bob's", ""), 99)
+        users_db.audit("login", "alice", "10.0.0.1")
+        users_db.audit("login", "bob", "10.0.0.2")
         data = users_db.export_data(self.alice)
+        self.assertEqual([e["ip"] for e in data["security_events"]], ["10.0.0.1"])  # hers, not bob's
         self.assertEqual(data["account"]["username"], "alice")
         self.assertEqual([(c["name"], [w["art_id"] for w in c["works"]]) for c in data["collections"]], [("Blues", [42])])
         self.assertEqual([h["art_id"] for h in data["not_interested"]], [7])

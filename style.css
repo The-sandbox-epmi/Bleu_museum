@@ -705,8 +705,17 @@ dd {
   border-bottom: .5px solid var(--hair);
 }
 
-.session-list .soft {
-  white-space: nowrap;  /* "This device" on one line, even on a phone */
+.session-list :is(span.soft, button) {
+  flex-shrink: 0;
+  white-space: nowrap;  /* "This device" and "Log out" on one line, even on a phone */
+}
+
+.activity-list b {
+  font-weight: 600;
+}
+
+.activity-list .warning {
+  color: var(--red);  /* a wrong password you didn't type should catch the eye */
 }
 
 .session-buttons {
@@ -1088,6 +1097,7 @@ button.danger {
 /* --- forms: a white card each --- */
 .stack {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);  /* fields may get narrower than the browser's default: small phones, 400% zoom */
   gap: 14px;
   margin-top: 32px;
   padding: 20px;
@@ -1109,6 +1119,7 @@ button.danger {
 .eye-box {
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .eye-box input {
@@ -1177,6 +1188,7 @@ button.danger {
 
 .field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   color: var(--text-soft);
   font-size: 13px;
@@ -1453,6 +1465,10 @@ button.open-work:hover img {
 /* viewer: the old picture steps back while the next one gets ready, then the new one fades in */
 #big-image.changing {
   opacity: .3;
+}
+/* no picture yet: hide the browser's broken-image icon */
+#big-image:not([src]) {
+  visibility: hidden;
 }
 
 /* ========== PROFILE ========== */
@@ -1735,12 +1751,13 @@ button.quiet.add {
   display: flex;
   gap: 16px;
   align-items: center;
+  width: max-content;  /* else "left: 50%" leaves it half the screen, a tall blob on a phone */
   max-width: min(560px, calc(100vw - 32px));
   padding: 10px 10px 10px 20px;
   color: #fff;
   font-size: 15px;
   background: #1d1d1fe6;
-  border-radius: 999px;
+  border-radius: 28px;
   box-shadow: 0 12px 32px -12px #00000080;
   transform: translateX(-50%);
   animation: toast-in .35s var(--ease);
@@ -1835,4 +1852,19 @@ button.quiet.add {
   color: var(--text-soft);
   text-align: center;
   animation: rise .5s var(--ease) .1s both;
+}
+
+/* ========== LONG WORDS ========== */
+/* names, bios and titles are people's own text: a word with no spaces breaks instead of making the page scroll sideways */
+#account-body :is(h2, p, .soft, .owner, figcaption),
+.toast span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+#account-button {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }

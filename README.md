@@ -14,28 +14,34 @@ To the members of The SandBox: if you're reading this and you're curious about t
 
 ## Run it
 
-You need Python 3 (standard library only, nothing to install).
+You need Python 3.9 or newer (standard library only, nothing to install). On a Mac, not Apple's own `python3`, which can't hash passwords: get one from python.org or `brew install python`.
 
 ```
-git clone https://github.com/metmuseum/openaccess.git   # the Met's CSV (big, Git LFS)
+git lfs install                                          # once: the Met's CSV is stored with Git LFS
+git clone https://github.com/metmuseum/openaccess.git   # the Met's CSV (big)
 python3 server.py                                        # first run builds met.db (~30 s)
 ```
 
-Then open http://localhost:8765. Run the tests with `python3 -m unittest discover tests` (GitHub runs them on every push too; without `met.db` there, the 12 tests that need it are skipped).
+Then open http://localhost:8765. Run the tests with `python3 -m unittest discover tests` (GitHub runs them on every push too; without `met.db` there, the tests that need it are skipped).
 
 **From another machine (the lab's attacker VM):** `HOST=0.0.0.0 python3 server.py`, then open `http://<this computer's IP>:8765`. By default only this computer can connect. `PORT=8080` picks another port. Turn on HTTPS (below) first: passwords cross the network.
 
-**A user locked out?** `python3 users_db.py reset-password NAME` or `python3 users_db.py reset-2fa NAME` (lost phone and recovery codes).
+**Admin commands** (run next to `users_db.py`; each one is written to the audit log, except `users`):
+- `python3 users_db.py users`: every account, with last login, two-step on or off, and devices.
+- `python3 users_db.py reset-password NAME`: a forgotten password (asks for the new one, twice).
+- `python3 users_db.py reset-2fa NAME`: a lost phone **and** lost recovery codes.
+- `python3 users_db.py logout NAME`: an account looks taken over. End all its sessions, then reset its password.
 
 **HTTPS (optional):** make a certificate next to `server.py`, then restart. The browser will warn once (it's self-signed); accept it for `localhost`.
 
 ```bash
-openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 365 -subj /CN=localhost
+openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 365 -subj /CN=localhost \
+  -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"   # browsers read the name here; with HOST=0.0.0.0 add ,IP:<this computer's IP>
 ```
 
 ## What it does
 
 - **Gallery:** search the Met's public-domain works (with artist suggestions as you type), filter by department and period, shuffle, slideshow (F for full screen), zoom (pinch on phones, swipe for the next work; zoomed in, the arrow keys move around). Searches and works have their own links (`?q=cat`, `#work/436535`), and Back closes the viewer.
-- **Accounts:** profiles, collections (public or private) with drag-to-reorder, your own uploaded pictures with captions (cleaned of hidden GPS data before upload). Optional **two-step login** with an authenticator app. Settings lists your **devices logged in** (log out any one), and has **Download my data** (a JSON copy) and **Log out everywhere**. Each login shows the one before, so a stranger's stands out.
+- **Accounts:** profiles, collections (public or private) with drag-to-reorder, your own uploaded pictures with captions (cleaned of hidden GPS data before upload). Optional **two-step login** with an authenticator app. Settings lists your **devices logged in** (log out any one) and your **recent activity** (logins, wrong passwords, changes), and has **Download my data** (a JSON copy) and **Log out everywhere**. Each login shows the one before, so a stranger's stands out.
 - **For you:** a feed that learns from what you save, open and mark "Not interested", and says why it shows each work.
 - **Security:** see [SECURITY.md](SECURITY.md) for the controls and the logs: `logs/auth.log` (security events, JSON lines) and `logs/access.log` (every request, Apache format), both ready for Wazuh.

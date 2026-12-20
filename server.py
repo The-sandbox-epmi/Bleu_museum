@@ -77,15 +77,16 @@ def num(p, k, default=0):
     return int(param(p, k)) if re.fullmatch(r"-?\d{1,9}", param(p, k)) else default
 
 
-def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, count=True):
+def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     """match = extra FTS query (the feed's taste), skip = art ids to leave out,
     boost = departments to push up (feed only), limit = works per page,
-    offset = instead of the page's, count = False skips counting the matches."""
+    offset = instead of the page's."""
     get = lambda k: param(p, k)
     where, args, join = [], [], ""
     # 10 different words is more than anyone types; 200 cost the server 3 s a search
     words = list(dict.fromkeys(re.findall(r"\w+", get("q").lower())))[:MAX_WORDS]
-    fts = [" ".join(f'"{w}"*' for w in words)] if words else []
+    singular = lambda w: f' OR "{w[:-1]}"' if len(w) > 3 and w.endswith("s") else ""  # "cats" finds "cat" too
+    fts = [" AND ".join(f'("{w}"*{singular(w)})' for w in words)] if words else []
     if match:
         fts.append(match)
     if fts:  # one MATCH per query: the typed words AND the feed's taste
@@ -116,13 +117,16 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, count=True
     elif (sort == "best" and words) or match:
         # title and artist count most
         order = "bm25(fts, 8, 8, 3, 1, 3, 1, 2) - highlight * 4, art.id"
-
+        if words and not match:
+            # whole words first: "cat" also finds Catherine and catalogues, but cats (or a cat) go before them
+            order = "art.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?), " + order
+            order_args = [" AND ".join(f'("{w}" OR "{w}s"{singular(w)})' for w in words)]
     else:  # shuffle: same seed = same order, so paging works
         order, order_args = "(art.id * ?) % 999983, art.id", [max(1, num(p, "seed", 1))]
 
     with_con = connect()
     try:
-        total = with_con.execute(f"SELECT count(*) FROM art {join} {cond}", args).fetchone()[0] if count else None
+        total = with_con.execute(f"SELECT count(*) FROM art {join} {cond}", args).fetchone()[0]
         query = f"SELECT art.* FROM art {join} {cond} ORDER BY {order} LIMIT ? OFFSET ?"
         score_args = []
         if match:
@@ -171,14 +175,19 @@ def image(oid):
                     req = urllib.request.Request(API.format(oid), headers={"User-Agent": "art-viewer/1.0"})
                     with urllib.request.urlopen(req, timeout=15) as r:
                         o = json.load(r)
+                    if o.get("objectID") != oid:  # "try later" sent as a 200: stored, it would mean "no picture" for good
+                        raise ValueError("not an answer about this work")
                 except urllib.error.HTTPError as e:
                     if e.code != 404:  # 404 = gone for good; anything else may work later
                         raise
             row = {"small": o.get("primaryImageSmall") or "", "large": o.get("primaryImage") or "",
                    "extra": json.dumps(o.get("additionalImages") or [])}
-            con.execute("INSERT OR REPLACE INTO images VALUES (?,?,?,?)",
-                        (oid, row["small"], row["large"], row["extra"]))
-            con.commit()
+            try:
+                con.execute("INSERT OR REPLACE INTO images VALUES (?,?,?,?)",
+                            (oid, row["small"], row["large"], row["extra"]))
+                con.commit()
+            except sqlite3.DatabaseError as e:  # disk full: show the picture anyway, ask the Met again next time
+                print("error: can't save the image links of", oid, e, file=sys.stderr)
         return {"small": row["small"], "large": row["large"], "extra": json.loads(row["extra"])}
     finally:
         con.close()#important
@@ -303,6 +312,13 @@ def taste(weighted):
     return chosen[:FEED_TERMS]
 
 
+def try_keys(name, ip):
+    """What a password try counts against: the address, and the username. From an address that user has
+    logged in from, the username's count is separate: strangers' tries can't lock the owner out."""
+    known = users_db.known_address(name, ip)
+    return ["ip:" + ip, "user:" + name.lower() + (" from " + ip if known else "")]
+
+
 def take_try(keys):
     """Count one password try for each key ("ip:…", "user:…"). False when a key already had
     MAX_FAILS this minute. Counted before the password is checked, in one locked step, so tries
@@ -317,10 +333,15 @@ def take_try(keys):
 
 
 def forget_tries(keys):
-    """The right password: its tries no longer count."""
+    """The right password: the tries at this account no longer count. For the address only this one is taken
+    back: its others may be guesses at other people, and logging in to your own account mustn't erase those."""
     with fails_lock:
         for k in keys:
-            fails.pop(k, None)
+            left = fails.get(k, [])[:-1] if k.startswith("ip:") else []
+            if left:
+                fails[k] = left
+            else:
+                fails.pop(k, None)
 
 
 def same_work(w):
@@ -355,14 +376,18 @@ def my_taste(uid):
 def feed(p, uid):
     """For you: works like the ones you save and open, 1 in 5 a surprise outside your taste."""
     terms, weighted, skip = my_taste(uid)
-    if not terms:  # logged out or nothing saved/opened yet: a shuffle, like the Shuffle button
-        return search(p)
+    if not terms:  # logged out or nothing saved/opened yet: a shuffle, or the best matches for the typed words
+        return search({**p, "sort": ["best"]})
 
     page = max(0, num(p, "offset")) // PAGE
     mine = search(p, " OR ".join(map(phrase, terms)), skip, favourite_departments(weighted),
                   TASTE_PER_PAGE, page * TASTE_PER_PAGE)
-    surprise = search({**p, "sort": ["mix"]}, None, skip, limit=EXPLORE_PER_PAGE,
-                      offset=page * EXPLORE_PER_PAGE, count=False)
+    pages = math.ceil(mine["total"] / TASTE_PER_PAGE)
+    # when the matches run out (few teapots match your taste), go on with everything else the search finds.
+    # "best" is a shuffle when no word is typed
+    limit, offset = ((EXPLORE_PER_PAGE, page * EXPLORE_PER_PAGE) if page < pages
+                     else (PAGE, pages * EXPLORE_PER_PAGE + (page - pages) * PAGE))
+    surprise = search({**p, "sort": ["best"]}, None, skip, limit=limit, offset=offset)
     last_page = len(mine["items"]) < TASTE_PER_PAGE
     # another print of a work you saved or hid (the Met has several Great Waves) is the same work to you
     # shortcut: dropped after the query, so a page can have a few less; a "work group" column would be exact
@@ -376,7 +401,7 @@ def feed(p, uid):
     seen = {w["id"] for w in mine["items"]}
     extra = [w for w in surprise["items"] if w["id"] not in seen]
     for w in extra:
-        w["reason"] = "Something different"
+        w["reason"] = None if param(p, "q").strip() else "Something different"  # you asked for these
 
     items = []
     for i, w in enumerate(mine["items"]):  # a surprise after every 4 matches
@@ -385,9 +410,9 @@ def feed(p, uid):
             items.append(extra.pop(0))
     if last_page:
         items += extra  # last page of matches: keep the surprises, then stop
-    # the page counts in steps of PAGE, so "total" is in the same unit (number of pages x PAGE)
-    pages = math.ceil(mine["total"] / TASTE_PER_PAGE)
-    return {"total": pages * PAGE, "page": PAGE, "items": items, "taste": terms}
+    # the page counts in steps of PAGE, so "total" is in the same unit: PAGE per page with matches, then the rest
+    rest = max(0, surprise["total"] - pages * EXPLORE_PER_PAGE)
+    return {"total": pages * PAGE + rest, "page": PAGE, "items": items, "taste": terms}
 
 
 def images(ids):
@@ -398,8 +423,14 @@ def images(ids):
         except Exception as e:  # one failed work must not lose the others
             print("error: image", oid, e, file=sys.stderr)
             return None
+    with closing(connect()) as con:
+        rows = con.execute(f"SELECT * FROM images WHERE id IN ({','.join('?' * len(ids))})", ids)
+        found = {r["id"]: {"small": r["small"], "large": r["large"], "extra": json.loads(r["extra"])} for r in rows}
+    # the pool is only for works to ask the Met about: when the Met hangs, saved ones still come at once.
     # pool.map runs one() on every id at the same time, and gives the answers back in order
-    return dict(zip(map(str, ids), pool.map(one, ids)))
+    new = [i for i in ids if i not in found]
+    found.update(zip(new, pool.map(one, new)))
+    return {str(i): found[i] for i in ids}
 
 
 MAX_CONNECTIONS = 32  # open at once per address (a browser uses ~6): one slowloris can't take every thread
@@ -434,22 +465,23 @@ class Server(ThreadingHTTPServer):
                 if not connections[client_address[0]]:
                     del connections[client_address[0]]  # the dict only holds addresses connected now
 
+    def handle_error(self, request, client_address):
+        # a browser dropping a connection (tab closed, phone asleep) is normal: no traceback for that
+        if not isinstance(sys.exc_info()[1], (ConnectionError, ssl.SSLError)):
+            super().handle_error(request, client_address)
+
 
 class Handler(BaseHTTPRequestHandler):
     # a connection that goes quiet for 30 s is closed: open-and-wait clients (slowloris) can't pile up threads
     timeout = 30
+    # keep-alive: a page's many small requests share a few connections (one TLS handshake each, not one per
+    # request). Safe because every answer says its Content-Length.
+    protocol_version = "HTTP/1.1"
 
     def send(self, code, body, kind="application/json", headers=()):
         self.send_response(code)
         self.send_header("Content-Type", kind if kind.startswith("image/") else kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("X-Content-Type-Options", "nosniff")  # browser must not guess another type
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("Referrer-Policy", "same-origin")
-        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")  # never needed
-        self.send_header("Cross-Origin-Opener-Policy", "same-origin")  # a page we open (the Met) can't reach back
-        if HTTPS:
-            self.send_header("Strict-Transport-Security", "max-age=31536000")  # this browser: HTTPS only from now on
         if kind == "application/json":
             self.send_header("Cache-Control", "no-store")  # answers can hold private data
         for name, value in headers:
@@ -457,6 +489,28 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def end_headers(self):
+        # a request that may have a body we didn't read (a refused POST, a GET with a body): close after it,
+        # or those bytes would be read as the next request on this connection (request smuggling)
+        headers = getattr(self, "headers", None)
+        if not self.close_connection and (self.command not in ("GET", "HEAD") or not headers
+                                          or "Content-Length" in headers or "Transfer-Encoding" in headers):
+            self.send_header("Connection", "close")  # also sets close_connection
+        # on every answer: ours, the 304s, and Python's own error pages (400, 414, 501…)
+        self.send_header("X-Content-Type-Options", "nosniff")  # browser must not guess another type
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")  # never needed
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")  # a page we open (the Met) can't reach back
+        if HTTPS:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")  # this browser: HTTPS only from now on
+        super().end_headers()
+
+    def handle_expect_100(self):
+        # curl asks before sending a big picture. A bare "go on": end_headers would add Connection: close to it
+        self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+        return True
 
     def version_string(self):
         return "bleu-museum"  # not "BaseHTTP Python/3.x": no free hint about which exploits to try
@@ -469,6 +523,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         users_db.request.ua = None  # this thread's last request is over: its User-Agent mustn't leak into the next
         users_db.request.used_recovery = False
+        self.headers = None  # same connection, next request: a garbled one mustn't be logged with the last one's
         users_db.request.ip = self.client_address[0]
         super().handle_one_request()
 
@@ -497,14 +552,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         # a page on another site must not post here (SameSite cookies stop most of it, this stops the rest)
         origin = self.headers.get("Origin")
-        if origin and urlparse(origin).netloc != self.headers.get("Host"):
-            users_db.audit("blocked_origin", None, self.client_address[0], origin=origin, path=self.path)
+        # with HTTPS on, our http:// address isn't us: someone on the network could fake that page. Without it both
+        # are fine: a reverse proxy (nginx) may do the HTTPS. Not urlparse: it crashes on a broken Origin, unlogged
+        ours = [f"{scheme}://{self.headers.get('Host')}" for scheme in (("https",) if HTTPS else ("https", "http"))]
+        if origin and origin not in ours:
+            users_db.audit("blocked_origin", None, self.client_address[0], origin=origin[:200], path=self.path[:200])
             return self.send(403, b'{"error":"bad origin"}')
         self.answer(self.post)
 
     def answer(self, route):
         """Run get() or post(), and turn what it returns (or raises) into the HTTP answer."""
-        u = urlparse(self.path)
+        try:
+            u = urlparse(self.path)
+        except ValueError:  # "http://[bad/": no browser sends that. Answered, so it's in access.log
+            return self.send(400, b'{"error":"bad address"}')
         self.cookie = None  # a route sets this to log someone in or out
         try:
             uid = None if u.path in FILES else users_db.user_of(self.token())  # app files are the same for everyone
@@ -568,6 +629,10 @@ class Handler(BaseHTTPRequestHandler):
             if not uid:
                 raise users_db.Bad(401, "Log in first")
             return arts(users_db.hidden_works(uid))
+        if u.path == "/api/activity":  # your account's recent logins, failed tries, changes
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            return users_db.activity(uid)
         if u.path == "/api/sessions":  # your devices logged in now
             if not uid:
                 raise users_db.Bad(401, "Log in first")
@@ -603,7 +668,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def post(self, u, uid):
         size = self.headers.get("Content-Length", "0")
-        size = int(size) if size.isdigit() else 0
+        if not re.fullmatch(r"[0-9]{1,15}", size):  # isdigit() says yes to "²", and int() then crashes
+            raise users_db.Bad(400, "bad Content-Length")
+        size = int(size)
         if size > users_db.MAX_UPLOAD:
             raise users_db.Bad(413, "Pictures must be under 5 MB" if u.path.endswith(("/pics", "/avatar"))
                                else "Request too big")
@@ -612,7 +679,8 @@ class Handler(BaseHTTPRequestHandler):
         def form():
             try:
                 f = json.loads(body or b"{}")
-            except ValueError:
+                json.dumps(f, ensure_ascii=False).encode()  # half a character ("\ud800") can't be stored or hashed
+            except (ValueError, RecursionError):  # RecursionError: [[[[… thousands deep
                 f = None
             if not isinstance(f, dict):
                 raise users_db.Bad(400, "bad JSON")
@@ -626,7 +694,7 @@ class Handler(BaseHTTPRequestHandler):
                 if len(tries) < MAX_SIGNUPS:
                     signups[ip] = tries + [time.time()]
             if len(tries) >= MAX_SIGNUPS:
-                users_db.audit("signup_throttled", str(f.get("username"))[:40], ip)
+                users_db.audit("signup_throttled", str(f.get("username") or "")[:40], ip)
                 raise users_db.Bad(429, "Too many new accounts from here: try again in an hour")
             token = users_db.signup(f.get("username"), f.get("password"))
             self.log_in(token)
@@ -635,8 +703,8 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True}
         if u.path == "/api/login":
             f = form()
-            name = str(f.get("username"))[:40]
-            keys = ["ip:" + ip, "user:" + name.lower()]
+            name = str(f.get("username") or "")[:40]  # missing: "", not the name "None"
+            keys = try_keys(name, ip)
             if not take_try(keys):
                 users_db.audit("login_throttled", name, ip)
                 raise users_db.Bad(429, "Too many tries: wait a minute")
@@ -687,12 +755,12 @@ class Handler(BaseHTTPRequestHandler):
             codes = users_db.mfa_confirm(uid, form().get("code"))
             users_db.audit("mfa_enabled", users_db.username_of(uid), ip)
             return {"recovery": codes}
-        if u.path in ("/api/password", "/api/account/delete", "/api/mfa/start", "/api/mfa/disable"):
+        if u.path in ("/api/password", "/api/account/delete", "/api/mfa/start", "/api/mfa/disable", "/api/mfa/codes"):
             # these check your password too: a stolen session mustn't be a way to guess it without limit
             name = users_db.username_of(uid)
             if u.path == "/api/password":
                 users_db.check_new_password(form().get("new"), name)  # a too-easy new one isn't a guess: no try used
-            tries = ["ip:" + ip, "user:" + name.lower()]
+            tries = try_keys(name, ip)
             if not take_try(tries):
                 users_db.audit("login_throttled", name, ip, path=u.path)
                 raise users_db.Bad(429, "Too many tries: wait a minute")
@@ -707,15 +775,34 @@ class Handler(BaseHTTPRequestHandler):
             users_db.audit("password_changed", name, ip)
             return {"ok": True}
         if u.path == "/api/mfa/start":
-            secret = users_db.mfa_start(uid, form().get("password"))
+            f = form()
+            try:
+                secret = users_db.mfa_start(uid, f.get("password"))
+            except users_db.Bad:
+                users_db.audit("mfa_change_failed", name, ip, action="on")
+                raise
             forget_tries(tries)
             return {"secret": secret, "uri": f"otpauth://totp/{quote('Bleu Museum:' + name)}?secret={secret}&issuer=Bleu%20Museum"}
         if u.path == "/api/mfa/disable":
             f = form()
-            users_db.mfa_disable(uid, f.get("password"), f.get("code"))
+            try:
+                users_db.mfa_disable(uid, f.get("password"), f.get("code"))
+            except users_db.Bad:  # a stolen session guessing the password, or trying to take the second step off
+                users_db.audit("mfa_change_failed", name, ip, action="off")
+                raise
             forget_tries(tries)
             users_db.audit("mfa_disabled", name, ip)
             return {"ok": True}
+        if u.path == "/api/mfa/codes":
+            f = form()
+            try:
+                codes = users_db.mfa_new_codes(uid, f.get("password"), f.get("code"))
+            except users_db.Bad:
+                users_db.audit("recovery_codes_failed", name, ip)  # the right session but not the right secrets
+                raise
+            forget_tries(tries)
+            users_db.audit("recovery_codes_renewed", name, ip)
+            return {"recovery": codes}
         if u.path == "/api/account/delete":
             try:
                 users_db.delete_account(uid, form().get("password"))

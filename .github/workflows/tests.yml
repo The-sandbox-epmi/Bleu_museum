@@ -11,9 +11,15 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.9", "3.x"]  # the oldest the README promises, and the newest
+    timeout-minutes: 10  # the tests take seconds: a hang shouldn't burn an hour
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false  # the job's token isn't left in .git/config for the test code to find
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: ${{ matrix.python }}
       - run: python -m unittest discover tests -v

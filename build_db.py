@@ -2,6 +2,7 @@
 import csv
 import os
 import sqlite3
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -34,6 +35,12 @@ def rows():
 
 
 def build():
+    if not CSV.exists():
+        sys.exit(f"{CSV.relative_to(ROOT)} is missing: get the Met's data first (README: git clone …openaccess.git)")
+    with CSV.open("rb") as f:
+        pointer = f.read(40).startswith(b"version https://git-lfs")  # cloned without Git LFS: a tiny stand-in file
+    if pointer:
+        sys.exit(f"{CSV.name} is only a Git LFS pointer. Run: git lfs install && cd openaccess && git lfs pull")
     tmp = DB.with_suffix(".tmp")
     tmp.unlink(missing_ok=True)
     con = sqlite3.connect(tmp)
@@ -53,6 +60,13 @@ def build():
         INSERT INTO fts(fts) VALUES ('rebuild');
     """)
     con.commit()
+    if DB.exists():  # a rebuild (newer CSV): keep the image links already looked up, asking again takes hours
+        try:
+            con.execute("ATTACH ? AS old", (str(DB),))
+            con.execute("INSERT INTO images SELECT * FROM old.images WHERE id IN (SELECT id FROM art)")
+            con.commit()
+        except sqlite3.DatabaseError as e:  # a broken old met.db is a reason to rebuild, not to stop
+            print("Could not keep the saved image links:", e)
     n = con.execute("SELECT count(*) FROM art").fetchone()[0]
     con.close()
     os.replace(tmp, DB)

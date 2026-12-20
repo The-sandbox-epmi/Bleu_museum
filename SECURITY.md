@@ -20,38 +20,41 @@ Bleu Museum is the "defended org" of my SOC home lab: a small web app with real 
 - New passwords can't be one of the ~30 that credential-stuffing lists try first (`password123`, `azertyuiop`…), or built from the username (`alice2024`, `Alice_123!`: what's left without the username must still be 8 characters).
 - A failed login does the same scrypt work when the username doesn't exist, so response time doesn't reveal which usernames are real.
 - One generic error, "Wrong username or password", for both cases.
-- Throttling: 5 failed logins per minute, counted per address **and** per username, so a botnet can't hammer one account. Refused attempts get `429`. A try is counted before its password is checked, in one locked step, so tries sent all at once can't slip past the limit while the first ones are still hashing (that race let 30 parallel guesses through before). **Change password** and **Delete account** check your password too, so they share the same limit: a stolen session can't be used to guess the real password (to reuse it elsewhere). Those throttles are logged as `login_throttled` with a `path`.
-- Signups: 10 tries per hour per address. That stops account farms, and guessing which usernames exist from "already taken".
+- Throttling: 5 failed logins per minute, counted per address **and** per username, so a botnet can't hammer one account. An address you've logged in from before has its own count for your username, so strangers guessing at your account can't lock you out of it (from a new address, you may have to wait until they stop). A right password clears the count for that username, but not the address's other tries: logging in to your own account doesn't buy more guesses at other people's. Refused attempts get `429`. A try is counted before its password is checked, in one locked step, so tries sent all at once can't slip past the limit while the first ones are still hashing (that race let 30 parallel guesses through before). **Change password** and **Delete account** check your password too, so they share the same limit: a stolen session can't be used to guess the real password (to reuse it elsewhere). Those throttles are logged as `login_throttled` with a `path`.
+- Signups: 10 tries per hour per address. That stops account farms. (Usernames aren't secret: see Known limits.)
 
 **Two-step login (optional, Settings)**
 - After the password, a 6-digit code from an authenticator app (TOTP, RFC 6238, built from `hmac` and `base64`: no extra library). A stolen password alone isn't enough.
-- Turning it on needs the password (a stolen session alone could otherwise turn it on with the thief's phone and lock the owner out), then a right code, so a typo in the key can't lock you out either. Turning it off needs the password **and** a code.
-- Each code works once (the last used 30-second step is stored), so a code seen over your shoulder is useless after you used it. Codes from 30 s either side are accepted (phone clocks drift).
+- Turning it on needs the password (a stolen session alone could otherwise turn it on with the thief's phone and lock the owner out), then a right code, so a typo in the key can't lock you out either. Turning it off needs the password **and** a code, and while it's on it can't be set up again: otherwise a thief with the password could swap in their own phone.
+- Each code works once, even when it's sent many times at the same moment (the last used 30-second step is stored, checked and updated in one step), so a code seen over your shoulder is useless after you used it. Codes from 30 s either side are accepted (phone clocks drift).
 - Wrong codes count against the same 5-per-minute login limit: guessing 1 in a million at 5 a minute is hopeless.
-- Turning it on gives 8 **recovery codes** (60 random bits each), shown once. Each works once instead of the app's code (to log in, or to turn two-step login off after losing the phone). Only their SHA-256 is stored.
+- Turning it on gives 8 **recovery codes** (60 random bits each), shown once. Each works once instead of the app's code (to log in, or to turn two-step login off after losing the phone). **Get new recovery codes** (Settings) replaces them all; it needs the password and the app's code, not a recovery code, so someone who found one code can't swap them for their own. Only their SHA-256 is stored.
 
 **Sessions**
 - 32-byte random tokens (`secrets.token_urlsafe`). The database stores only their SHA-256, so a leaked `users.db` contains no usable session.
 - Cookie flags: `HttpOnly` (page scripts can't read it) and `SameSite=Strict` (other sites can't send it). Sessions expire after 30 days.
-- Changing your password logs out every other device.
+- Changing your password logs out every other device. A login with the old password that was still being checked at that moment is refused too.
 - **Log out everywhere** (Settings) ends every session of the account, for when a cookie may have been stolen.
 - After you log in, the page shows your **last login** (browser, IP, time): if it wasn't you, someone has your password.
-- Settings lists your devices logged in (browser, IP address, since when) with **Log out** for each: a device you don't know means someone has your password. Sessions keep the IP and User-Agent they logged in with only for that; they go when the session ends.
+- Settings lists your devices logged in (browser, IP address, since when) with **Log out** for each: a device you don't know means someone has your password. Each shows its latest address and when it was last active (updated at most every 5 minutes). Sessions keep the IP and User-Agent only for that; they go when the session ends.
+- Settings also shows your **recent activity**: your last 20 security events from `auth.log` (logins, wrong passwords, two-step changes…), with browser, IP and time. Wrong passwords you didn't type mean someone is guessing. Only events with your username (as typed, any case) since your account was made are shown: never other people's, nor those of a deleted account that had your name, and only from the last 1 MB of `auth.log` and of `auth.log.1` so the page stays cheap (a big enough flood can still push older events out of reach).
 - At most 20 sessions (devices logged in) per account: a new login logs out the oldest, so scripted logins can't grow the table.
 
 **Requests**
-- **CSRF:** `SameSite=Strict`, plus a POST with a foreign `Origin` header is refused (`403`) and logged. JSON and image bodies also force a CORS preflight, which this server never approves.
+- **CSRF:** `SameSite=Strict`, plus a POST with a foreign `Origin` header is refused (`403`) and logged (with HTTPS on, the site's own `http://` address counts as foreign too). JSON and image bodies also force a CORS preflight, which this server never approves.
 - **Authorization:** every change checks ownership in SQL (`WHERE id = ? AND user_id = ?`). Someone else's collection answers `404`, the same as a missing one, so its existence isn't revealed. A private collection also answers `404` to everyone but its owner.
 - **SQL injection:** every query uses `?` parameters. The only SQL built as text is fixed column names, and `?` placeholders counted from a list length.
-- **Input limits:** username `[A-Za-z0-9_]{3,20}`, password 8–200 characters, length limits on every text field, and a 5 MB cap on request bodies.
-- **Expensive searches:** a search uses at most 10 different words (200 took the server 3 s each; 10 take 0.2 s).
+- **Input limits:** username `[A-Za-z0-9_]{3,20}`, password 8–200 characters, length limits on every text field, no names people can't see (only zero-width characters), no characters that flip the direction of the text after them (they disguise names), and a 5 MB cap on request bodies.
+- **Expensive searches:** a search uses at most 10 different words (200 took the server 3 s each; 10 take 0.3 s).
 - **Image lookups** only go to the Met's API for ids that are works in `met.db`, so nobody can use the server to flood the Met with made-up ids (and get it blocked) or fill the image cache.
 - **No version leak:** the `Server` header says `bleu-museum`, not `BaseHTTP Python/3.x`.
 - **Slow clients:** a connection that sends nothing for 30 seconds is closed, and one address can hold at most 32 connections at once (more are closed straight away), so open-and-wait clients (slowloris) can't tie up the server's threads.
+- **Request smuggling:** connections are reused (HTTP/1.1 keep-alive), except after a request that may carry a body: the server closes those, so bytes it refused to read can never be taken for the next request.
 
 **Uploads**
 - The file type comes from the file's first bytes (JPEG or PNG magic numbers), never from its name or the browser's `Content-Type`.
-- At most 25 million pixels per picture, read from the file's header. A few KB can claim 50000 × 50000 px (a *pixel bomb*), and every browser that shows it would try to decode gigabytes. The page shrinks real uploads to 2400 px a side anyway.
+- At most 25 million pixels per picture, read from the file's header. A few KB can claim 50000 × 50000 px (a *pixel bomb*), and every browser that shows it would try to decode gigabytes. The page shrinks real uploads to 2400 px a side anyway. If the size can't be read, the picture is refused.
+- `uploads/` (private pictures), `users.db` (two-step keys) and `logs/` (IP addresses, and what people type as a username, sometimes their password by mistake) can only be opened by the account that runs the server (`700` / `600`, set again at every start).
 - Files are saved under a random 128-bit name. Users never choose a path.
 - They're served only if the URL matches `^/uploads/[0-9a-f]{32}\.(jpg|png)$`, which rules out `../` tricks.
 - A picture in a private collection is served only to its owner (`404` to everyone else), so a leaked link shows nothing. Browsers keep a copy but must ask again each time (`no-cache` + `ETag`: an unchanged picture is a tiny `304`), so a picture made private disappears even for someone who saw it while it was public.
@@ -72,7 +75,7 @@ Bleu Museum is the "defended org" of my SOC home lab: a small web app with real 
 
 ## Audit log (for the SOC side)
 
-Security events go to `logs/auth.log`, one JSON object per line, ready for Wazuh or any SIEM. Values are JSON-encoded, so a username with a newline in it can't forge a log line (log injection). At 10 MB the file becomes `auth.log.1` (one old file kept), so a flood can't fill the disk:
+Security events go to `logs/auth.log`, one JSON object per line, ready for Wazuh or any SIEM. Values are JSON-encoded, so a username with a newline in it can't forge a log line (log injection). At 10 MB the file becomes `auth.log.1` (one old file kept), so a flood can't fill the disk. If a log can't be written (disk full), the site keeps running and the line goes to the terminal instead:
 
 ```json
 {"time": "2026-12-22T21:09:55+00:00", "event": "login_failed", "user": "ghost", "ip": "127.0.0.1", "ua": "curl/8.7.1"}
@@ -99,7 +102,7 @@ Wazuh agent (`ossec.conf`), with the real path:
 | `logout_everywhere` | the user ended all their sessions: they may think the account was taken over |
 | `login_failed` | wrong password or unknown user |
 | `login_throttled` | the rate limit kicked in: likely brute force |
-| `signup_throttled` | one address tried more than 10 signups in an hour: an account farm or username guessing |
+| `signup_throttled` | one address tried more than 10 signups in an hour: an account farm, or guessing names from "already taken" |
 | `password_changed`, `password_change_failed` | account takeover attempts show up here |
 | `account_deleted`, `account_delete_failed` | |
 | `blocked_origin` | a cross-site POST was refused: likely CSRF |
@@ -109,25 +112,30 @@ Wazuh agent (`ossec.conf`), with the real path:
 | `server_error` | the server hit a bug (`502` for the user; `error` = the Python exception's name, details only in the terminal). A burst from one IP = someone fuzzing for a crash |
 | `session_ended` | the user logged out one device from Settings (`session` = its id): they likely saw one they don't know |
 | `mfa_enabled`, `mfa_disabled` | two-step login turned on or off. Off right after a `login` from a `new_ip` = an attacker removing it |
+| `mfa_change_failed` | a refused try to turn two-step login on or off (`action`): a wrong password or code, or setting it up when it's already on (a thief with the password swapping in their own phone). Several in a row = a stolen session guessing the password, or trying to take the protection off |
 | `recovery_code_used` | someone logged in with a recovery code: the phone is lost, or the codes were stolen. Worth a call to the user |
+| `session_new_ip` | a session cookie used from another address than last time (`was`). A phone switching networks, or a **stolen cookie**: worth a look when `was` and `ip` are far apart, or right before a `password_changed` / `mfa_disabled` |
+| `recovery_codes_renewed`, `recovery_codes_failed` | new recovery codes made (the old ones stop working), or a try with the wrong password or app code |
 | `mfa_failed` | the password was right but the code wasn't: **someone has the password** |
-| `admin_reset_2fa`, `admin_reset_password` | done from the server's console (`ip`: console) for a locked-out user. Unexpected ones = someone has the server |
+| `admin_reset_2fa`, `admin_reset_password`, `admin_reset_sessions` | done from the server's console (`ip`: console): a locked-out user, or (`sessions`) throwing an attacker out of a taken-over account. Unexpected ones = someone has the server |
 | `too_many_connections` | one address tried to hold more than 32 connections: a slowloris or a flood (logged at most once per 10 s per address) |
 | `data_exported` | the user downloaded their data. Normal once in a while; right after a login from a new IP, it looks like a stolen session grabbing everything |
 | `upload_rejected` | a file that isn't a JPEG or PNG (or is too big). `head` = its first 8 bytes in hex: `3c3f706870` is `<?php`, `3c68746d6c` is `<html` |
 
-**Detection ideas for phase 2:** many `login_failed` events for one user from many IPs (credential stuffing), any `login_throttled`, a `login` right after a burst of failures (a successful brute force), any `blocked_origin`, a burst of `not_owner_or_missing` from one user (IDOR probing), any `upload_rejected` whose `head` looks like a script, `login_failed` from a `ua` that isn't a browser, and many `unknown_path` from one IP in a minute (a directory scan: try `gobuster` or `nikto` against it).
+**Detection ideas for phase 2:** many `login_failed` events for one user from many IPs (credential stuffing), any `login_throttled`, a `login` right after a burst of failures (a successful brute force), any `blocked_origin`, a burst of `not_owner_or_missing` from one user (IDOR probing), any `upload_rejected` whose `head` looks like a script, `login_failed` from a `ua` that isn't a browser, many `404`s on `/api/profile/` or `/api/collections/` in `access.log` (listing usernames before a password spraying, or looking for collections), one IP with `login_failed` for many different users (the spraying itself), and many `unknown_path` from one IP in a minute (a directory scan: try `gobuster` or `nikto` against it).
 
 ## Privacy of the feed
 
-The "For you" feed learns from what you save, what you open (the last 500 works, not counting the slideshow flipping by itself) and what you mark "Not interested". That data is visible only to you (your profile shows your taste and your last 12 opened works to you alone). It's deleted with your account (cascade), and **Reset my feed** in Settings erases opens and hides at any time (or bring back single works from the "Not interested" list). **Download my data** in Settings gives you a JSON copy of everything stored about you (account, profile, sessions, collections, opens, hides), without the password hash or session tokens.
+The "For you" feed learns from what you save, what you open (the last 500 works, not counting the slideshow flipping by itself) and what you mark "Not interested". That data is visible only to you (your profile shows your taste and your last 12 opened works to you alone). It's deleted with your account (cascade), and **Reset my feed** in Settings erases opens and hides at any time (or bring back single works from the "Not interested" list). **Download my data** in Settings gives you a JSON copy of everything stored about you (account, profile, sessions, collections, opens, hides, and your events in the audit log), without the password hash or session tokens. Deleting the account doesn't edit the audit log: a security log has to stay as it was written.
 
 ## Known limits
 
+- Only this computer can connect, unless you start it with `HOST=0.0.0.0` (for the lab's attacker VM). Then anyone on the network can, so turn on HTTPS first.
 - Plain HTTP unless `cert.pem` and `key.pem` are there (README). With them: TLS 1.2+, `Secure` cookies and HSTS. A self-signed certificate is fine for the lab; online, use a real one (Let's Encrypt) or a reverse proxy.
 - At most 32 connections at once per address: a slowloris from many addresses (a botnet) can still use up threads, and many people behind one router share the 32. Online, a reverse proxy (nginx) in front handles that better.
 - The log keeps 10 MB plus one old file, so a flood (a scan is ~180 bytes a line) can push older events out on disk. Ship it as it's written (the Wazuh agent does) so nothing is lost there.
 - The login and signup throttles live in memory, so restarting the server resets them.
+- **Usernames can be listed.** Profiles are public, so `/api/profile/NAME` says who exists (`200` or `404`), as fast as a script can ask. The login page gives nothing away, but the password and two-step login have to hold on their own. It leaves no line in `auth.log`; in `access.log` it's many `404`s on `/api/profile/` from one IP. Guessing collection numbers (`/api/collections/1`, `2`, `3`…) looks the same there: it finds public ones, and private ones answer like missing ones.
 - There's no email verification.
 - Lose the phone **and** the recovery codes, and only whoever runs the server can help: `python3 users_db.py reset-2fa USER` (or `reset-password USER`). Both end every session of that user and are audited. There's no self-service reset (no email).
 - The app keys (`totp_secret`) are stored as they are, since the server must read them to check codes. A stolen `users.db` gives them, but not the passwords (those are hashed).
@@ -140,8 +148,8 @@ python3 -m unittest discover tests
 The tests cover:
 - **Passwords and logins:** hashing, easy passwords, the login throttle (also for tries sent all at once), the same limit on change password / delete account / two-step, last login.
 - **Two-step login:** the RFC 6238 test vectors, codes working once, recovery codes, turning it on and off, the admin reset.
-- **Sessions:** hashed storage, the 20-per-account limit, the devices list, logging out one or all.
-- **Privacy and ownership:** `404` for others' collections and pictures, IDOR logging, Download my data (no secrets in it).
+- **Sessions:** hashed storage, the 20-per-account limit, the devices list, recent activity (only your own events), logging out one or all.
+- **Privacy and ownership:** another user, then nobody at all, tries the routes that read or change someone's private things; `404` for others' collections and pictures, IDOR logging, Download my data (no secrets in it).
 - **Abuse:** the per-account limits (also under parallel requests), orphan files, upload metadata stripping, pixel bombs, image lookups, search word cap, the per-address connection cap.
 - **The audit log:** JSON lines, rotation, injection, the access log's format (and escaping), the User-Agent, `unknown_path`, `server_error`, and `HEAD` not counted as a probe.
 - **The feed** (these need `met.db`, so CI skips them).

@@ -13,6 +13,7 @@
 // ========== 1. SETTINGS AND STATE ==========
 
 const SLIDE_TIME = 8000;       // milliseconds per slide
+const SLOW_SLIDE = 30000;      // ms: a picture that isn't here by then is skipped
 const TYPING_PAUSE = 300;      // wait this long after typing before searching
 const LOAD_AHEAD = 1200;       // pixels before the bottom where we load more (early = no waiting)
 const MAX_OTHER_VIEWS = 11;
@@ -35,7 +36,7 @@ let direction = 1;             // 1 = forward, -1 = backward
 let slideTimer = null;         // null = slideshow is off
 let viewing = null;            // a collection's works while the viewer walks through it, else null (= the grid)
 let saveCount = 0;             // grows when a save starts and ends: an answer from /api/me asked before is then too old
-let backTo = null;             // the page to reopen when the viewer closes (a function), or null
+let pageHash = '';             // the address of the account page that's open ('' = none, or it's out of date)
 
 // The list the viewer walks through: a collection, or the grid's works.
 function shown() {
@@ -72,6 +73,11 @@ async function getJSON(url, signal) {
 function makerOf(work) {
   return work.artist || work.culture || work.department;
 }
+
+// "Aaron Martinet, Anonymous, French, 19th century" -> two makers. The Met puts a comma between makers,
+// but also inside a name: "W. Duke, Sons & Co.", "Mary, Queen of Scots", "Giuseppe Porta, called Il Salviati",
+// "India (Gujarat, Patan)".
+const NEXT_MAKER = /, (?![^(]*\)|Sons\b|Jr|Inc|King of|Queen of|\p{Ll}|(?:(?!Anonymous)\p{L}+, )*(?:late |early |mid-)?\d+(?:st|nd|rd|th) )/u;
 
 function isOn(button) {
   return button.ariaPressed === 'true';
@@ -139,22 +145,159 @@ const miniWatcher = new IntersectionObserver(entries => {
   for (const { isIntersecting, target } of entries) {
     if (!isIntersecting) continue;
     miniWatcher.unobserve(target);
-    getImages(target.work).then(images => { target.querySelector('img').src = images.small; }).catch(() => {});
+    showMiniPicture(target);
   }
 }, { root: $('account'), rootMargin: '700px 0px' });
 
-// Masonry: each card spans as many 8px grid rows as it is tall (+ the gap under it).
-// Runs when a card is first drawn, when its image loads, and when the window resizes.
-const CARD_GAP = 48;           // px under each work
-const cardSizer = new ResizeObserver(entries => {
-  for (const entry of entries) {
-    const height = entry.borderBoxSize[0].blockSize;
-    // round UP: rounding down cuts the card short and the next one overlaps it
-    entry.target.style.gridRowEnd = 'span ' + Math.ceil((height + CARD_GAP) / 8);
+async function showMiniPicture(card, tries = 1) {
+  const images = await getImages(card.work).catch(() => null);
+  if (images && !images.small) return;
+  const ready = images && await loadPicture(images.small);  // the plate keeps its room until the picture can take it over
+  if (!ready) {  // Met busy or no network: try again, waiting longer each time
+    setTimeout(() => card.isConnected && showMiniPicture(card, tries + 1), tries * RETRY_AFTER);
+    return;
   }
-});
+  rememberShape(card.work, ready);
+  const picture = card.querySelector('img');
+  picture.style.aspectRatio = '';
+  picture.src = images.small;
+}
 
-function addCard(work) {
+// Masonry: each card spans as many 8px grid rows as it is tall (+ the gap under it).
+// The gallery is one wall, a collection's page is another.
+const CARD_GAP = 48;           // px under each work
+const COLUMN_MIN = 250;        // px
+const MAX_COLUMNS = 6;         // a very wide screen shows bigger works, not more of them
+const LABEL_HEIGHT = 100;      // px, about: only to guess a card's height before it's drawn
+
+function makeWall(grid) {
+  let columns = [];            // how many rows each column is long
+
+  // runs when a card is first drawn, when its picture loads, and when the window resizes
+  const sizer = new ResizeObserver(entries => {
+    for (const entry of entries) setHeight(entry.target, entry.borderBoxSize[0].blockSize);
+    pack();
+  });
+
+  function setHeight(card, height) {
+    card.rows = Math.ceil((height + CARD_GAP) / 8);  // round UP: else the next card overlaps it
+  }
+
+  // Each card gets its column once, the shortest one then. Left to the browser, one picture
+  // loading sent the cards after it to other columns: the wall kept reshuffling under your eyes.
+  function place(cards) {
+    for (const card of cards) {
+      card.column = columns.indexOf(Math.min(...columns));
+      columns[card.column] += card.rows;
+    }
+  }
+
+  // Stack every column from the top. (The browser can do it too, "grid-auto-flow: dense",
+  // but took 18 ms each time with 1,500 cards: a dropped frame per picture.)
+  function pack() {
+    columns.fill(0);
+    for (const card of grid.children) {
+      const spot = `${columns[card.column] + 1} / ${card.column + 1} / span ${card.rows}`;
+      if (card.spot !== spot) card.style.gridArea = card.spot = spot;
+      columns[card.column] += card.rows;
+    }
+  }
+
+  // How many columns fit now. Gives their width.
+  function countColumns() {
+    const style = getComputedStyle(grid);
+    const gap = parseFloat(style.columnGap);
+    const room = grid.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) + gap;
+    const count = Math.min(MAX_COLUMNS, Math.max(1, Math.floor(room / (COLUMN_MIN + gap))));
+    if (count !== columns.length) {  // everyone gets a new place
+      grid.style.gridTemplateColumns = `repeat(${count}, minmax(0, 1fr))`;
+      columns = Array(count);
+      placeAgain();
+    }
+    return room / count - gap;
+  }
+  new ResizeObserver(() => grid.clientWidth && countColumns()).observe(grid);
+
+  function placeAgain() {
+    columns.fill(0);
+    place(grid.children);
+    pack();
+  }
+
+  return {
+    // put new cards at the end
+    add(cards) {
+      const width = countColumns();
+      for (const card of cards) {
+        const height = width * (shapes.get(card.work.id) || 1.25) + LABEL_HEIGHT;
+        card.style.containIntrinsicHeight = `auto ${height}px`;  // while the browser skips it (style.css)
+        setHeight(card, height);
+      }
+      place(cards);
+      grid.append(...cards);
+      pack();
+      cards.forEach(card => sizer.observe(card));
+    },
+    remove(card) {
+      sizer.unobserve(card);
+      card.remove();
+      pack();
+    },
+    clear() {
+      sizer.disconnect();
+      grid.replaceChildren();
+      columns.fill(0);
+    },
+    // the cards are in another order now: they glide to their new places
+    reorder() {
+      const cards = [...grid.children];
+      cards.forEach(card => { card.style.animation = 'none'; });  // moving a card would replay its entrance
+      const before = cards.map(card => [card.offsetLeft, card.offsetTop]);
+      placeAgain();
+      if (calm.matches) return;
+      cards.forEach((card, i) => {
+        const x = before[i][0] - card.offsetLeft;
+        const y = before[i][1] - card.offsetTop;
+        if (x || y) card.animate([{ transform: `translate(${x}px, ${y}px)` }, { transform: 'none' }], { ...FLIGHT, duration: 350 });
+      });
+    },
+    isOneColumn: () => columns.length === 1,
+  };
+}
+
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+const FLIGHT = { duration: 480, easing: 'cubic-bezier(.32, .72, 0, 1)' };  // --ease in style.css
+const gallery = makeWall($('grid'));
+
+// The shape (height / width) of every picture seen, kept in this browser: next time
+// its card has the right height from the start, and nothing moves when it loads.
+const MAX_SHAPES = 5000;
+const shapes = new Map(readShapes());
+let shapesTimer = null;
+
+function readShapes() {
+  try {
+    return JSON.parse(localStorage.getItem('shapes')) || [];
+  } catch {
+    return [];  // storage blocked, or not ours: start again
+  }
+}
+
+function rememberShape(work, image) {
+  const shape = Math.round(image.naturalHeight / image.naturalWidth * 1000) / 1000;
+  if (!shape || shapes.get(work.id) === shape) return;
+  shapes.set(work.id, shape);
+  clearTimeout(shapesTimer);
+  shapesTimer = setTimeout(() => {
+    try {
+      localStorage.setItem('shapes', JSON.stringify([...shapes].slice(-MAX_SHAPES)));
+    } catch {
+      // storage full or blocked: only this visit remembers
+    }
+  }, 1000);
+}
+
+function makeCard(work) {
   const card = make('button', 'work');
   const frame = make('span', 'frame');
   const label = make('span', 'label');
@@ -166,13 +309,18 @@ function addCard(work) {
   );
   if (work.reason) label.append(make('span', 'reason', work.reason));  // feed: why it's here
   card.append(frame, label);
+  if (shapes.has(work.id)) frame.style.aspectRatio = 1 / shapes.get(work.id);
 
   card.work = work;
-  card.onclick = () => openWork(works.indexOf(work));
+  card.onclick = () => openWork(works.indexOf(work), card.querySelector('img'));
 
-  $('grid').append(card);
-  cardWatcher.observe(card);
-  cardSizer.observe(card);
+  return card;
+}
+
+function addCards(works) {
+  const cards = works.map(makeCard);
+  gallery.add(cards);
+  cards.forEach(card => cardWatcher.observe(card));
 }
 
 async function showCardImage(card) {
@@ -198,6 +346,8 @@ async function showCardImage(card) {
         reject(new Error('picture did not load'));
       };
     });
+    rememberShape(card.work, image);
+    frame.style.aspectRatio = '';  // the picture itself gives the height now
     image.classList.add('loaded');
   } catch {
     // Met busy or no network: keep the breathing plate and try again later (twice), then say so
@@ -213,8 +363,7 @@ async function showCardImage(card) {
 // No picture: hide the work.
 function removeCard(card) {
   card.work.gone = true;
-  cardSizer.unobserve(card);
-  card.remove();
+  gallery.remove(card);
   loadIfNearBottom();
 }
 
@@ -259,7 +408,7 @@ async function loadMore() {
     const here = new Set(works.map(work => work.id));
     const fresh = page.items.filter(work => !here.has(work.id));
     works.push(...fresh);
-    fresh.forEach(addCard);
+    addCards(fresh);
 
     $('count').textContent = page.taste
       ? 'For you · because you like ' + page.taste.slice(0, 5).join(', ')
@@ -267,7 +416,7 @@ async function loadMore() {
         ? (me ? 'For you learns from what you open and save. For now, a shuffle.'
               : 'Log in, and For you learns what you like. For now, a shuffle.')
         : total.toLocaleString() + (total === 1 ? ' work' : ' works');
-    $('message').textContent = endMessage();
+    showEnd(page.meant);
   } catch {
     if (!isOld()) {
       if (offset === 0) clearGrid();
@@ -289,19 +438,39 @@ async function loadMore() {
   }
 }
 
-function endMessage() {
-  if (total === 0) {
-    // name only the filters that are on: those are what to loosen
-    const on = [$('department').value && 'the department', $('era').value && 'the era',
-                isOn($('highlights')) && '“Highlights only”'].filter(Boolean);
-    return 'Nothing found. Try another word' + (on.length ? ', or turn off ' + on.join(', ') : '') + '.';
+// Under the last work: that's all, and a button to see more (instead of telling you which filter to go and change).
+// meant = your search with its spelling put right, when it found (nearly) nothing
+function showEnd(meant) {
+  const box = $('message');
+  if (offset < total) return box.replaceChildren();
+  const highlights = isOn($('highlights')) && $('sort').value !== 'foryou';  // the feed isn't only highlights
+  const filters = $('department').value || $('era').value;
+  if (total > 0) {
+    // 1,559 highlights out of 260,000 works: "everything" would mislead
+    box.replaceChildren(make('p', '', highlights ? 'That’s every highlight.' : 'That’s everything.'));
+  } else {
+    box.replaceChildren(make('h2', '', 'Nothing found'));
+    if (!meant) box.append(make('p', '', highlights || filters ? 'Not with these filters.' : 'Try another word: a thing, an artist, a place.'));
   }
-  if (offset >= total) {
-    return isOn($('highlights')) && $('sort').value !== 'foryou'  // 1,559 highlights out of 260,000 works: "everything" would mislead
-      ? 'That’s every highlight. Turn off “Highlights only” for the whole collection.'
-      : 'That’s everything.';
+  if (meant) {
+    box.append(widenButton(`Did you mean “${meant}”?`, () => { $('search').value = meant; }));
+    if (total === 0) return;  // the right spelling first; other filters are the next step, if it needs one
   }
-  return '';
+  if (highlights) box.append(widenButton('Search the whole collection', () => { $('highlights').ariaPressed = 'false'; }));
+  else if (total === 0 && filters) {
+    box.append(widenButton('Search every department and era', () => { $('department').value = $('era').value = ''; }));
+  } else if (total === 0) {
+    box.append(widenButton('Clear the search', () => { $('search').value = ''; }));
+  }
+}
+
+function widenButton(text, change) {
+  const button = make('button', 'main', text);
+  button.onclick = () => {
+    change();
+    newSearch();
+  };
+  return button;
 }
 
 function loadIfNearBottom() {
@@ -337,7 +506,20 @@ function rememberSearch() {
   if (!isOn($('highlights'))) params.set('hl', '0');
   const query = params.toString();
   history.replaceState(history.state, '', (query ? '?' + query : location.pathname) + location.hash);
+  searchShown = location.search;
 }
+
+// ...and back: the bar shows the search that's in the address
+function readSearch() {
+  const params = new URLSearchParams(location.search);
+  $('search').value = params.get('q') || '';
+  choose($('department'), params.get('dept') || '');
+  choose($('era'), params.get('era') || '');
+  choose($('sort'), params.get('sort') || 'best');
+  $('highlights').ariaPressed = params.get('hl') === '0' ? 'false' : 'true';
+  searchShown = location.search;
+}
+let searchShown = location.search;  // the search the wall shows, as in the address
 
 // pick an option only if the menu has it (a select given an unknown value shows nothing)
 function choose(select, value) {
@@ -346,8 +528,7 @@ function choose(select, value) {
 
 function clearGrid() {
   cardWatcher.disconnect();
-  cardSizer.disconnect();
-  $('grid').replaceChildren();
+  gallery.clear();
   $('grid').classList.remove('stale');
   const gridTop = $('grid').getBoundingClientRect().top + window.scrollY;
   if (window.scrollY > gridTop) window.scrollTo({ top: 0 });  // scrolled down: back to the top
@@ -356,7 +537,8 @@ function clearGrid() {
 
 // ========== 5. VIEWER ==========
 
-async function openWork(position) {
+// thumbnail = the picture you clicked: it grows into the big one
+async function openWork(position, thumbnail) {
   const work = shown()[position];
   if (!work) return;
 
@@ -366,11 +548,15 @@ async function openWork(position) {
   const flipping = $('viewer').open;  // next / previous / slideshow, not a fresh open
   if (!flipping) {
     leavePage();  // a profile still loading must not open over the work
+    savesBefore = saveCount;
+    titleBefore = document.title;
     $('big-image').removeAttribute('src');  // fresh open: don't flash the last work you saw
+    $('viewer').className = canFly(thumbnail) ? 'flying' : 'appearing';
     $('viewer').showModal();
-    if (location.hash !== hash) history.pushState(null, '', hash);
+    // inside: closing the viewer can go Back, to the page under it
+    if (location.hash !== hash) history.pushState({ inside: true }, '', hash);
   } else {
-    history.replaceState(null, '', hash);  // next / previous: one history entry for the whole visit
+    history.replaceState(history.state, '', hash);  // next / previous: one history entry for the whole visit
   }
 
   // the feed learns from what you open (not from the slideshow flipping by itself)
@@ -379,8 +565,13 @@ async function openWork(position) {
   $('hide').textContent = 'Not interested';
   // an uploaded picture: no Met page, nothing to save
   $('viewer-layout').classList.toggle('picture', Boolean(work.isPicture));
+  if (!$('new-collection').hidden) closeName();  // a name you didn't finish, for the work before
   paintSave();
 
+  if (slideTimer) nextSlideIn(SLOW_SLIDE);
+  // at either end the arrow goes grey (not disabled: the keyboard would lose its place)
+  $('previous').ariaDisabled = !shown().slice(0, position).some(work => !work.gone);
+  $('next').ariaDisabled = !shown().slice(position + 1).some(work => !work.gone) && (viewing !== null || offset >= total);
   showText(work);
   $('other-views').replaceChildren();
   $('big-image').classList.add('changing');  // the old picture fades back until the new one is ready
@@ -392,10 +583,14 @@ async function openWork(position) {
   // The user moved on while we were waiting.
   const movedOn = () => current !== position || shown()[position] !== work || !$('viewer').open;
 
-  let images = null;
-  while (!images) {
+  let images, ready;
+  while (!ready) {
     try {
       images = await getImages(work);
+      if (!images.small) break;
+      // decode the picture first, then swap: no blank frame between two works
+      ready = await loadPicture(images.small) || await loadPicture(images.large);
+      if (!ready) throw new Error('picture did not load');
     } catch {
       // server or Met away: that's not "no picture". Skipping would run through every work and lose them all
       if (movedOn()) return;
@@ -413,16 +608,22 @@ async function openWork(position) {
     goTo(direction);           // nothing to show: skip it
     return;
   }
-  // decode the picture first, then swap: no blank frame between two works
-  const ready = new Image();
-  ready.src = images.small;
-  await ready.decode().catch(() => {});
-  if (movedOn()) return;
 
+  const old = flipping && $('big-image').hasAttribute('src') ? $('big-image').cloneNode() : null;
   resetZoom();                 // in zoom.js
   showBigImage(work, images);
   $('big-image').classList.remove('changing');
+  if (slideTimer) nextSlideIn(SLIDE_TIME);
+  showCaption();
+  if (old) passBy(old);
+  else if (!flipping) grow(thumbnail, ready);
   showOtherViews(images);
+  // its card on the wall may be too far down to have its picture: fill it, so the picture can fly back there
+  const card = viewing ? null : cardOf(work);
+  if (card?.querySelector('.frame:empty')) {
+    cardWatcher.unobserve(card);
+    showCardImage(card);
+  }
   // the next two in the direction you're going are probably next: get them ready now
   prefetch(shown()[position + direction]);
   prefetch(shown()[position + 2 * direction]);
@@ -431,14 +632,26 @@ async function openWork(position) {
 function showText(work) {
   setTitle(short(work.title));
   $('work-title').textContent = work.title;
-  $('work-maker').textContent = [makerOf(work), work.date].filter(Boolean).join(', ');
+  $('work-title').classList.toggle('long', work.title.length > 60);  // smaller: Save stays in reach
+  $('work-original').textContent = work.original || '';  // its title in its own language
+  // "French, Paris" or several makers: a link each
+  const makers = work.isPicture ? [makerOf(work)] : makerOf(work).split(NEXT_MAKER).filter(Boolean).map(name => searchLink(name));
+  $('work-maker').replaceChildren();
+  for (const [i, part] of [...makers, work.date].filter(Boolean).entries()) {
+    // in the link itself: a line never starts with a comma, and after a name on two lines it stays at its last word
+    if (i) ($('work-maker').querySelector('span:last-child > button') || $('work-maker').lastChild).append(make('span', 'comma', ','));
+    const box = make('span');
+    // "1540–45" never breaks at its dash, nor "ca. 1680" after "ca."
+    box.append(part === work.date ? part.replace(/–/g, '–\u2060').replace(/ca\. /g, 'ca.\u00a0') : part);
+    $('work-maker').append(...(i ? [' ', box] : [box]));
+  }
   $('work-reason').textContent = work.reason || '';  // feed: why it's here
   $('met-link').href = 'https://www.metmuseum.org/art/collection/search/' + work.id;
 
   const facts = {
     'Medium': work.medium,
     'Culture': work.culture,
-    'Size': work.dimensions,
+    'Size': work.dimensions === 'Dimensions unavailable' ? '' : tidySize(work.dimensions),
     'Department': work.department,
     'On view in gallery': work.gallery,
     'Subjects': work.tags,
@@ -446,8 +659,54 @@ function showText(work) {
   };
   $('work-facts').replaceChildren();
   for (const [name, value] of Object.entries(facts)) {
-    if (value) $('work-facts').append(make('dt', '', name), make('dd', '', value));
+    if (!value) continue;
+    const fact = make('dd', '', name === 'Subjects' ? '' : value);
+    if (name === 'Subjects') {
+      fact.className = 'chips';
+      fact.append(...value.split(', ').map(subject => searchLink(subject, 'chip')));
+    }
+    $('work-facts').append(make('dt', '', name), fact);
   }
+  document.querySelector('aside').scrollTop = 0;  // the next work starts at its title
+}
+
+// "H. 14 1/4 in. (36 cm); W. 8 in. (20 cm)": one measure per line, and a number never breaks from its fraction
+// or unit, nor "(47 x 109.2 x 54.6 cm)" in the middle
+const tidySize = (size = '') => size.replace(/\);\s*/g, ')\n')
+  .replace(/(\d) +(?=\d+\/\d|(?:in|ft|cm|mm|m|lb|oz|dwt|g|kg)\b)/g, '$1\u00a0')
+  .replace(/\([\d.x× \u00a0]{1,30}(?:cm|mm|m|kg|g)\)/g, metric => metric.replaceAll(' ', '\u00a0'));
+
+// an artist or a subject: click it to see more of the same
+function searchLink(text, className = 'quiet') {
+  const link = make('button', className, text);
+  link.title = 'See more: ' + text;
+  link.onclick = () => searchFor(text);
+  return link;
+}
+
+// leave what's open and search the whole collection, not only highlights
+function searchFor(text) {
+  stayHere = $('viewer').open;  // a new search, not a step Back
+  if (location.hash && !stayHere) history.pushState(null, '', location.pathname + location.search);  // Back = your profile
+  $('viewer').close();
+  $('account').close();
+  $('search').value = text;
+  $('sort').value = 'best';
+  $('department').value = $('era').value = '';
+  $('highlights').ariaPressed = 'false';
+  setTitle();
+  scrollTo({ top: 0 });
+  newSearch();
+}
+
+// Load a picture and unpack it before it's shown: a 20-megapixel photo would freeze the page (and
+// your zoom) while it unpacks. Gives the picture, or nothing when it can't be shown.
+async function loadPicture(link) {
+  if (!link) return null;
+  const picture = new Image();
+  picture.src = link;
+  await picture.decode().catch(() => {});  // Safari may refuse for a very big one that did load
+  return picture.naturalWidth > 0 ? picture : null;
 }
 
 // Show the small image right away, then swap in the full-size one.
@@ -457,18 +716,12 @@ function showBigImage(work, images) {
   $('full-image').href = images.large || images.small;  // the Met's works here are public domain: yours to keep
   if (!images.large) return;
 
-  const stillHere = () => shown()[current] === work && bigImage.src === images.small;
-  const fullSize = new Image();
-  fullSize.onload = () => {
-    if (!stillHere()) return;
-    bigImage.src = images.large;
-    $('detail-status').textContent = '';
-  };
-  fullSize.onerror = () => {
-    if (stillHere()) $('detail-status').textContent = '';
-  };
+  const stillHere = () => shown()[current] === work && bigImage.getAttribute('src') === images.small;
   $('detail-status').textContent = 'Loading full detail…';
-  fullSize.src = images.large;
+  loadPicture(images.large).then(loaded => {
+    if (loaded && stillHere()) bigImage.src = images.large;
+    if (shown()[current] === work) $('detail-status').textContent = '';
+  });
 }
 
 function showOtherViews(images) {
@@ -483,17 +736,119 @@ function showOtherViews(images) {
 
     const button = make('button');
     button.append(thumbnail);
-    button.onclick = () => {
-      $('big-image').src = link;
-      $('detail-status').textContent = '';
-      resetZoom();
-    };
+    button.setAttribute('aria-current', String(i === 0));  // the one that's showing
+    button.onclick = () => showView(button, link);
     $('other-views').append(button);
   }
 }
 
+// --- motion: the picture you click grows into the viewer, and goes back to its place when you close ---
+
+// when an animation is over, or should be: in a tab you can't see it may never say so
+function ended(animation) {
+  const time = animation.effect.getTiming().duration + 200;
+  return Promise.race([animation.finished.catch(() => {}), new Promise(resolve => setTimeout(resolve, time))]);
+}
+
+let leaving = false;           // the viewer is on its way out
+let savesBefore = 0;           // saveCount when the viewer opened
+let titleBefore = '';          // the tab's name then
+
+function canFly(thumbnail) {
+  return Boolean(thumbnail?.naturalWidth && thumbnail.isConnected && !calm.matches && !document.fullscreenElement);
+}
+
+// where to put the big picture so that it covers the thumbnail exactly
+function placeOver(thumbnail, image) {
+  const small = thumbnail.getBoundingClientRect();
+  const box = $('stage').getBoundingClientRect();
+  const big = $('big-image');
+  const shape = Math.min(big.clientWidth / image.naturalWidth, big.clientHeight / image.naturalHeight);
+  const x = small.left + small.width / 2 - box.left - box.width / 2;
+  const y = small.top + small.height / 2 - box.top - box.height / 2;
+  return `translate(${x}px, ${y}px) scale(${small.width / (image.naturalWidth * shape)})`;
+}
+
+function grow(thumbnail, image) {
+  const viewer = $('viewer');
+  if (!viewer.classList.contains('flying')) return;
+  if (!canFly(thumbnail) || !image.naturalWidth) return viewer.classList.remove('flying');
+  thumbnail.style.visibility = 'hidden';  // one picture, not two
+  const flight = $('big-image').animate([{ transform: placeOver(thumbnail, image) }, { transform: 'none' }], FLIGHT);
+  ended(flight).then(() => {
+    thumbnail.style.visibility = '';
+    if (!leaving) viewer.classList.remove('flying');
+  });
+}
+
+// next / previous: the old picture slides out one way, the new one comes in from the other.
+// melt: only fade one into the other (a slideshow, another view of the same work).
+function passBy(old, melt = Boolean(slideTimer)) {
+  if (calm.matches) return;
+  const shift = melt ? 0 : direction * 60;
+  const options = slideTimer ? { duration: 1200, easing: 'ease-in-out' } : { ...FLIGHT, duration: 380 };
+  old.removeAttribute('id');
+  old.className = 'passing';
+  old.alt = '';
+  const from = old.style.transform || 'none';  // where a swipe or a zoom left it
+  $('big-image').before(old);
+  const leavingPicture = old.animate([{ transform: from, opacity: 1 }, { transform: `translateX(${-shift}px) ${from === 'none' ? '' : from}`, opacity: 0 }], options);
+  ended(leavingPicture).then(() => old.remove());
+  $('big-image').animate([{ transform: `translateX(${shift}px)`, opacity: 0 }, { transform: 'none', opacity: 1 }], options);
+}
+
+// the card of the open work on the page under the viewer
+function cardOf(work) {
+  const cards = $('account').open ? $('account-body').querySelectorAll('.mini') : $('grid').children;
+  return [...cards].find(card => card.work === work);
+}
+
+async function closeViewer() {
+  if (leaving || !$('viewer').open) return;
+  const viewer = $('viewer');
+  const big = $('big-image');
+  const card = cardOf(shown()[current]);
+  card?.scrollIntoView({ block: 'nearest' });  // still covered: you don't see the page move
+  const thumbnail = card?.querySelector('img');  // none yet, far down the wall
+  stopSlideshow();
+  // another view of the work, or no picture yet: it wouldn't land in place, so only fade
+  const sameShape = thumbnail && big.naturalWidth &&
+    Math.abs(thumbnail.naturalWidth / thumbnail.naturalHeight / (big.naturalWidth / big.naturalHeight) - 1) < 0.03;
+  if (!calm.matches && !document.fullscreenElement) {
+    leaving = true;
+    viewer.classList.add('leaving');
+    if (sameShape && canFly(thumbnail)) {
+      viewer.classList.add('flying');
+      thumbnail.style.visibility = 'hidden';
+      await ended(big.animate([{ transform: big.style.transform || 'none' }, { transform: placeOver(thumbnail, big) }],
+                        { ...FLIGHT, duration: 380, fill: 'forwards' }));
+      thumbnail.style.visibility = '';
+    } else {
+      await ended(big.animate([{}, { opacity: 0 }], { duration: 200, fill: 'forwards' }));
+    }
+  }
+  viewer.close();
+  viewer.className = '';
+  big.getAnimations().forEach(animation => animation.cancel());
+  leaving = false;
+}
+
+async function showView(button, link) {
+  for (const other of $('other-views').children) other.setAttribute('aria-current', String(other === button));
+  $('detail-status').textContent = 'Loading this view…';
+  const loaded = await loadPicture(link);
+  if (!button.isConnected || button.getAttribute('aria-current') !== 'true') return;  // you picked another one meanwhile
+  $('detail-status').textContent = loaded ? '' : 'This view did not load. Click it to try again.';
+  if (!loaded) return;
+  const old = $('big-image').cloneNode();
+  resetZoom();
+  $('big-image').src = link;
+  passBy(old, true);
+}
+
 // Go to the next (1) or previous (-1) work that has an image.
 async function goTo(step) {
+  if (leaving) return;
   direction = step;
   let position = current + step;
   while (shown()[position]?.gone) position += step;
@@ -512,22 +867,46 @@ async function goTo(step) {
 
 function startSlideshow() {
   stopSlideshow();
-  slideTimer = setInterval(() => {
-    if (!isZoomed()) goTo(1);  // wait while the user looks closely
-  }, SLIDE_TIME);
+  if (isZoomed()) resetZoom();  // zoomed in, it would wait and never start
+  nextSlideIn(SLIDE_TIME);
   $('play').ariaPressed = 'true';
   $('viewer-layout').classList.add('slideshow');
+  showCaption();
   keepScreenOn();
 }
 
+// openWork() starts the count again: long while the picture is on its way, then the normal time once you see it.
+// Each work gets its full turn, also on a slow connection or after pressing Next.
+function nextSlideIn(time) {
+  clearTimeout(slideTimer);
+  slideTimer = setTimeout(() => {
+    const busy = isZoomed() || document.hidden;  // looking closely, or in another tab: it waits for you
+    nextSlideIn(busy ? SLIDE_TIME : SLOW_SLIDE);
+    if (!busy) goTo(1);
+  }, time);
+}
+
 function stopSlideshow() {
-  clearInterval(slideTimer);
+  clearTimeout(slideTimer);
   slideTimer = null;
   $('play').ariaPressed = 'false';
-  $('viewer-layout').classList.remove('slideshow');
+  $('viewer-layout').classList.remove('slideshow', 'idle');
   wakeLock?.release().catch(() => {});
   wakeLock = null;
 }
+
+// slideshow: the caption and buttons leave the art alone after a while; each new work, or a move, brings them back
+const CAPTION_TIME = 3500;
+let captionTimer = null;
+function showCaption() {
+  if (!slideTimer) return;
+  clearTimeout(captionTimer);
+  $('viewer-layout').classList.remove('idle');
+  captionTimer = setTimeout(() => {
+    if (slideTimer) $('viewer-layout').classList.add('idle');
+  }, CAPTION_TIME);
+}
+for (const event of ['pointermove', 'pointerdown', 'keydown']) $('viewer').addEventListener(event, showCaption);
 
 // during a slideshow the screen stays on (where the browser allows it; nothing happens elsewhere)
 let wakeLock = null;
@@ -599,7 +978,11 @@ $('start-slideshow').onclick = async () => {
 // Viewer
 $('previous').onclick = () => goTo(-1);
 $('next').onclick = () => goTo(1);
-$('close').onclick = () => $('viewer').close();
+$('close').onclick = closeViewer;
+$('viewer').oncancel = event => {  // Esc
+  event.preventDefault();
+  closeViewer();
+};
 
 $('play').onclick = () => {
   if (slideTimer) stopSlideshow();
@@ -608,16 +991,21 @@ $('play').onclick = () => {
 
 $('viewer').onclose = () => {
   if (document.fullscreenElement) document.exitFullscreen().catch(() => {});  // closed with X while full screen
-  setTitle();
-  if (location.hash.startsWith('#work/')) history.replaceState(null, '', location.pathname + location.search);
+  if (!stayHere) document.title = $('account').open ? titleBefore : 'Bleu Museum';  // the page under it
+  // a save changed what the page under the viewer shows: route() asks for it again
+  if (saveCount !== savesBefore) pageHash = '';
+  if (location.hash.startsWith('#work/')) {
+    // Back, not one more entry: else every work you opened leaves a Back press that does nothing
+    if (history.state?.inside && !stayHere) history.back();
+    else history.replaceState(null, '', location.pathname + location.search);
+  }
+  stayHere = false;
   stopSlideshow();
   // back on the gallery at the work you ended on, not the one you opened (keyboard users keep their place)
   const last = viewing ? null : works[current];
-  if (last) [...$('grid').children].find(card => card.work === last)?.focus();
+  if (last) [...$('grid').children].find(card => card.work === last)?.focus({ preventScroll: true });
   current = -1;
   viewing = null;
-  if (backTo) backTo();  // came from a collection or a profile: go back to it
-  backTo = null;
 };
 
 $('viewer').onkeydown = event => {
@@ -631,10 +1019,30 @@ $('viewer').onkeydown = event => {
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     else $('viewer-layout').requestFullscreen?.().catch(() => {});  // not the <dialog>: Chrome refuses dialogs
   }
+  if (event.key.toLowerCase() === 'l') $('lights').click();
   // S = save (not on your own pictures: nothing to save)
   if (event.key.toLowerCase() === 's' && !$('save-box').hidden &&
       !$('viewer-layout').classList.contains('picture')) $('save').click();
 };
+
+// lights off: a dark room around the art. Your choice stays for the next visit.
+function setLights(off) {
+  $('lights').ariaPressed = String(off);
+  $('viewer-layout').classList.toggle('lights-off', off);
+}
+$('lights').onclick = () => {
+  setLights(!isOn($('lights')));
+  try {
+    localStorage.setItem('lights', isOn($('lights')) ? 'off' : 'on');
+  } catch {
+    // storage blocked: only this visit remembers
+  }
+};
+try {
+  setLights(localStorage.getItem('lights') === 'off');
+} catch {
+  // storage blocked: lights on
+}
 
 // phones: swipe the picture left for the next work, right for the one before
 // (not while zoomed: then a drag moves the picture; not with a second finger: that's a pinch)
@@ -642,20 +1050,50 @@ let swipe = null;
 $('stage').addEventListener('pointerdown', event => {
   swipe = event.pointerType !== 'mouse' && event.isPrimary && !isZoomed() ? { x: event.clientX, y: event.clientY } : null;
 });
+// the picture follows the finger
+$('stage').addEventListener('pointermove', event => {
+  if (!swipe || !event.isPrimary || isZoomed()) return;
+  const dx = event.clientX - swipe.x;
+  if (Math.abs(dx) > Math.abs(event.clientY - swipe.y)) $('big-image').style.transform = `translateX(${dx}px)`;
+});
+// and glides back when it isn't going anywhere
+function springBack() {
+  const from = $('big-image').style.transform;
+  resetZoom();
+  if (from && !calm.matches) $('big-image').animate([{ transform: from }, { transform: 'none' }], { ...FLIGHT, duration: 300 });
+}
 $('stage').addEventListener('pointerup', event => {
   if (!swipe || !event.isPrimary) return;
   const dx = event.clientX - swipe.x;
   const dy = event.clientY - swipe.y;
   swipe = null;
   if (Math.abs(dx) > 50 && Math.abs(dx) > 2 * Math.abs(dy)) goTo(dx < 0 ? 1 : -1);  // clearly sideways
+  if (!$('big-image').classList.contains('changing')) springBack();  // too short, or no work that way
 });
-$('stage').addEventListener('pointercancel', () => { swipe = null; });
+$('stage').addEventListener('pointercancel', () => {
+  if (swipe) springBack();
+  swipe = null;
+});
 
 // "Skip to the art": focus the first work (not the address: "#grid" would go through route())
 $('skip').onclick = event => {
   event.preventDefault();
   (document.querySelector('#grid .work') || $('grid')).focus();
 };
+
+// arrow keys move around the wall: left and right in order, up and down in the same column
+$('grid').addEventListener('keydown', event => {
+  const card = event.target.closest('.work');
+  if (!card || event.metaKey || event.ctrlKey || event.altKey) return;
+  const side = { ArrowLeft: 'previousElementSibling', ArrowRight: 'nextElementSibling', ArrowUp: 'previousElementSibling', ArrowDown: 'nextElementSibling' }[event.key];
+  if (!side) return;
+  event.preventDefault();  // not a page scroll
+  let next = card[side];
+  if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+    while (next && next.column !== card.column) next = next[side];
+  }
+  next?.focus();
+});
 
 // "/" anywhere on the gallery: jump to the search box
 document.addEventListener('keydown', event => {
@@ -667,6 +1105,15 @@ document.addEventListener('keydown', event => {
 
 // Page
 window.addEventListener('scroll', loadIfNearBottom, { passive: true });
+
+// small screens: the bar makes room for the art as you scroll down, and comes back as you scroll up
+let lastScroll = 0;
+window.addEventListener('scroll', () => {
+  const moved = scrollY - lastScroll;
+  if (Math.abs(moved) < 8 && scrollY > 0) return;  // a finger resting on the screen trembles
+  document.querySelector('header').classList.toggle('away', moved > 0 && scrollY > 200);
+  lastScroll = scrollY;
+}, { passive: true });
 window.addEventListener('resize', loadIfNearBottom);
 
 
@@ -688,11 +1135,7 @@ shareWork.className = 'quiet';
 $('full-image').before(shareWork);
 
 $('grid').classList.add('masonry');
-const linked = new URLSearchParams(location.search);  // a shared search, or this one before a reload
-$('search').value = linked.get('q') || '';
-choose($('era'), linked.get('era'));
-choose($('sort'), linked.get('sort'));
-if (linked.get('hl') === '0') $('highlights').ariaPressed = 'false';
+readSearch();  // a shared search, or this one before a reload
 // the page opened while the server was restarting: ask again until it answers, like the gallery does
 async function untilItWorks(ask) {
   for (;;) {
@@ -705,7 +1148,7 @@ async function untilItWorks(ask) {
   }
 }
 const departmentsReady = untilItWorks(fillDepartments);
-if (linked.has('dept')) departmentsReady.then(() => { choose($('department'), linked.get('dept')); loadMore(); });
+if (new URLSearchParams(location.search).has('dept')) departmentsReady.then(() => { readSearch(); loadMore(); });
 else loadMore();
 untilItWorks(refreshMe).then(() => $('account').open || route());  // open already: you're logging in, stay there
 
@@ -716,6 +1159,8 @@ const MAX_PICTURE = 5 * 1024 * 1024;   // same limit as the server
 const MAX_SIDE = 2400;                 // px, the long side of an uploaded picture: plenty for the viewer
 
 let me = null;                 // your profile when logged in, else null
+
+const LOGGED_OUT = 'You were logged out';
 
 // POST to the server. body = an object (sent as JSON) or a picture file (sent as it is).
 async function post(url, body = {}) {
@@ -728,7 +1173,8 @@ async function post(url, body = {}) {
   const answer = await response.json().catch(() => ({}));
   if (response.status === 401 && me) {  // the session ended elsewhere ("Log out everywhere", expired)
     refreshMe().catch(() => {});        // the header shows "Log in" again
-    answer.error = 'You were logged out: log in again';
+    answer.error = LOGGED_OUT;
+    toast(LOGGED_OUT);
   }
   // the whole answer rides along: a login can say "now the app's code" (answer.mfa)
   if (!response.ok) throw Object.assign(new Error(answer.error || 'Error ' + response.status), { answer });
@@ -774,6 +1220,7 @@ async function refreshMe() {
   button.replaceChildren();
   if (me?.avatar) button.append(miniAvatar(me.avatar));
   button.append(me ? me.display_name : 'Log in');
+  button.classList.remove('asking');
   fillSaveBox();
 }
 
@@ -782,6 +1229,7 @@ async function refreshMe() {
 // so you can share it, and the browser's Back button goes to the page before.
 
 function go(hash, title) {
+  pageHash = hash;
   if (location.hash !== hash) history.pushState(null, '', hash);
   setTitle(title);  // the tab and the Back button's history menu name the page
 }
@@ -793,7 +1241,8 @@ function setTitle(name) {
 function route() {
   const work = location.hash.match(/^#work\/(\d+)$/);
   if (work) return openLinkedWork(Number(work[1]));
-  if ($('viewer').open) $('viewer').close();  // Back from a work
+  if ($('viewer').open) closeViewer();  // Back from a work
+  if ($('account').open && pageHash && pageHash === location.hash) return;  // the page under it, as you left it
   const match = location.hash.match(/^#(user|collection)\/(\w+)$/);
   if (match?.[1] === 'user') showProfile(match[2]);
   else if (match?.[1] === 'collection') showCollection(Number(match[2]));
@@ -804,14 +1253,25 @@ function route() {
   }
 }
 
-window.addEventListener('popstate', route);
+window.addEventListener('popstate', () => {
+  if (location.search !== searchShown) {  // Back to the search before
+    readSearch();
+    newSearch();
+  }
+  route();
+});
+// closing the viewer goes Back, and you're at the work you ended on: the browser must not scroll to where you left
+history.scrollRestoration = 'manual';
 
 // Back on this tab or window: another one may have logged out, changed account or saved works meanwhile.
 // An open page of the account before goes away, or its Settings would be saved onto the new account.
 window.addEventListener('focus', async () => {
   const before = me?.username;
   await refreshMe().catch(() => {});
-  if (me?.username !== before && $('account').open) route();
+  if (me?.username !== before && $('account').open) {
+    pageHash = '';  // it was the account before's
+    route();
+  }
 });
 
 async function openLinkedWork(id) {
@@ -859,18 +1319,37 @@ function leavePage() {
 
 function openAccount(...parts) {
   leavePage();
+  pageHash = pageShown = '';  // showPage() writes the new one
   $('account-body').replaceChildren(...parts);
   if (!$('account').open) $('account').showModal();
+  else if (document.activeElement === document.body && !$('account-body').classList.contains('again')) {
+    // the button you pressed went with its page: go on from the new page's title (a screen reader says it)
+    const title = $('account-body').querySelector('h2');
+    title?.setAttribute('tabindex', '-1');
+    title?.focus({ preventScroll: true });
+  }
+}
+
+// A page with its own address. The same one again (after a change): no entrance animation.
+let pageShown = '';            // like pageHash, but stays when the page is out of date
+function showPage(hash, title, ...parts) {
+  const again = pageShown === hash && $('account').open;
+  $('account-body').classList.toggle('again', again);
+  openAccount(...parts);
+  if (!again) $('account').scrollTop = 0;  // a new page starts at its top
+  pageShown = hash;
+  go(hash, title);
 }
 
 // A page is on its way: if it takes more than a blink, open with "Loading…" so the click
 // is answered at once. Fast answers never show it.
 // Gives null when you went elsewhere meanwhile: a late page must not cover the one you're on.
 let loadingTimer = null;
-async function fetchPage(url) {
+async function fetchPage(url, hash) {
   leavePage();
   let mine = pageNumber;
-  loadingTimer = setTimeout(() => {
+  const again = pageShown === hash && $('account').open;  // it's on screen already: it stays until the new one is here
+  if (!again) loadingTimer = setTimeout(() => {
     openAccount(make('p', 'loading', 'Loading…'));
     mine = pageNumber;  // that was us, not you
   }, 150);
@@ -885,6 +1364,21 @@ async function fetchPage(url) {
   }
 }
 
+// the page didn't come: say why, with a way to go on
+function notLoaded(retry) {
+  const again = make('button', 'main', 'Try again');
+  again.onclick = retry;
+  return [make('h2', '', 'This page did not load'), make('p', 'soft', SERVER_DOWN), again];
+}
+
+// a link to something that isn't there (any more)
+function notHere(title, why) {
+  setTitle('Not found');  // not the last page's name
+  const back = make('button', 'main', 'Back to the gallery');
+  back.onclick = () => $('account').close();
+  openAccount(make('h2', '', title), make('p', 'soft', why), back);
+}
+
 // A label with an input inside:  field('Name')  ->  { label, input }
 function field(text, type = 'text', value = '') {
   const label = make('label', 'field', text);
@@ -893,6 +1387,7 @@ function field(text, type = 'text', value = '') {
   if (type !== 'file') input.value = value;
   label.append(input);
   if (type === 'password') {
+    input.required = true;  // an empty try would only count as a wrong password
     // see what you typed (a typo in a password is invisible otherwise)
     const eye = make('button', 'show-password', 'Show');
     eye.type = 'button';  // not the form's submit
@@ -935,6 +1430,13 @@ function makeForm(title, fields, buttonText, action) {
       await action();
     } catch (problem) {
       error.textContent = problem.message;
+      // most likely a wrong password: ready to type it again (the login may have moved you on to the code)
+      const again = fields.find(f => f.input.autocomplete === 'current-password')?.input;
+      const now = document.activeElement;
+      if (again && (now === again || !form.contains(now))) {
+        again.focus();
+        again.select();
+      }
     } finally {
       button.disabled = false;
     }
@@ -953,6 +1455,7 @@ function showLogin(then = () => showProfile(me.username)) {
   name.input.autocapitalize = 'none';  // phones would make "tester" into "Tester"
   name.input.spellcheck = false;
   name.input.maxLength = 20;           // the server's limits
+  name.input.required = true;
   password.input.maxLength = 200;
   password.input.autocomplete = 'current-password';
   const code = codeField();
@@ -964,10 +1467,12 @@ function showLogin(then = () => showProfile(me.username)) {
                                     ...(code.label.hidden ? {} : { code: code.input.value }) }));
     } catch (problem) {
       if (problem.answer?.mfa) {
+        const firstAsk = code.label.hidden;
         code.label.hidden = false;
         lostPhone.hidden = false;
         code.input.value = '';
         code.input.focus();
+        if (firstAsk) return;  // the next step, not a mistake: the box says what to type
       }
       throw problem;  // its message says what to do: "Enter the 6-digit code…" or "Wrong code…"
     }
@@ -983,6 +1488,7 @@ function showLogin(then = () => showProfile(me.username)) {
   const signup = make('button', 'quiet', 'New here? Sign up with these');
   signup.type = 'button';
   signup.onclick = async () => {
+    if (!form.reportValidity()) return;
     const error = form.querySelector('.error');
     try {
       await enter('/api/signup');
@@ -1012,15 +1518,14 @@ function showLogin(then = () => showProfile(me.username)) {
 async function showProfile(username) {
   let profile;
   try {
-    profile = await fetchPage('/api/profile/' + encodeURIComponent(username));
+    profile = await fetchPage('/api/profile/' + encodeURIComponent(username), '#user/' + username);
   } catch (problem) {
     // only a 404 means it's gone; anything else (server stopped, a crash) is worth another try
     if (problem.message !== '404') {
       setTitle('Not loaded');
-      return openAccount(make('p', '', SERVER_DOWN));
+      return openAccount(...notLoaded(() => showProfile(username)));
     }
-    setTitle('Not found');  // not the last page's name
-    return openAccount(make('p', '', 'No such user.'));
+    return notHere('Nobody here', `There is no “${username}” in this museum.`);
   }
   if (!profile) return;
 
@@ -1039,8 +1544,7 @@ async function showProfile(username) {
   if (profile.mine && profile.taste?.length) parts.push(tasteCard(profile.taste));
   parts.push(make('h3', '', profile.mine ? 'Your collections' : 'Collections'), collectionList(profile));
   if (profile.mine) parts.push(newCollectionButton());
-  openAccount(...parts);
-  go('#user/' + profile.username, profile.display_name);
+  showPage('#user/' + profile.username, profile.display_name, ...parts);
 }
 
 // SQLite writes UTC as "2026-12-18 17:35:18" (no zone): say so, or the browser reads it as local time
@@ -1103,8 +1607,6 @@ function recentCard(works) {
     button.append(image);
     button.onclick = () => {
       viewing = works;
-      backTo = () => showProfile(me.username);
-      $('account').close();
       openWork(works.indexOf(work));
     };
     row.append(button);
@@ -1120,13 +1622,7 @@ function tasteCard(terms) {
   const chips = make('div', 'chips');
   for (const term of terms) {
     const chip = make('button', 'chip', term);
-    chip.onclick = () => {
-      $('account').close();
-      $('search').value = term;
-      $('sort').value = 'best';
-      $('highlights').ariaPressed = 'false';  // the whole collection, not only highlights
-      newSearch();
-    };
+    chip.onclick = () => searchFor(term);
     chips.append(chip);
   }
   card.append(chips);
@@ -1182,7 +1678,7 @@ function showSettings() {
   const back = make('button', 'quiet', '← Your profile');
   back.onclick = () => showProfile(me.username);
   // you first, then keeping the account safe, then the feed, then your data (and leaving)
-  openAccount(back, make('h2', '', 'Settings'),
+  showPage('#settings', 'Settings', back, make('h2', '', 'Settings'),
               editProfileForm(me),
               passwordForm(),
               make('h3', '', 'Two-step login'), mfaSection(),
@@ -1190,7 +1686,6 @@ function showSettings() {
               make('h3', '', 'Recent activity'), activityList(),
               make('h3', '', 'Feed'), hiddenList(), resetFeedButton(),
               make('h3', '', 'Your data'), exportButton(), deleteAccountForm());
-  go('#settings', 'Settings');
 }
 
 // A checkbox field: "Public" (others can see it on your profile)
@@ -1206,6 +1701,7 @@ function newCollectionForm() {
   const name = field('Name');
   const description = field('Description (optional)');
   name.input.maxLength = 60;           // the server's limits
+  name.input.required = true;
   description.input.maxLength = 300;
   const isPublic = publicField(true);
   return makeForm('New collection', [name, description, isPublic], 'Create', async () => {
@@ -1235,7 +1731,9 @@ function editProfileForm(profile) {
     if (preview.src.startsWith('blob:')) URL.revokeObjectURL(preview.src);
     preview.src = URL.createObjectURL(file);
   };
-  avatar.label.prepend(preview);
+  avatar.label.classList.add('pick');
+  avatar.input.before(preview);
+  avatar.label.append(make('span', '', profile.avatar ? 'Change picture' : 'Choose a picture'));  // instead of the browser's own button
 
   const form = makeForm('Edit profile', [name, bio, avatar], 'Save profile', async () => {
     await post('/api/profile', { display_name: name.input.value, bio: bio.input.value });
@@ -1269,6 +1767,7 @@ function passwordForm() {
   const fresh = field('New password (8+ characters)', 'password');
   old.input.autocomplete = 'current-password';
   fresh.input.autocomplete = 'new-password';
+  fresh.input.minLength = 8;
   return makeForm('Change password', [old, fresh], 'Change password', async () => {
     await post('/api/password', { old: old.input.value, new: fresh.input.value });
     old.input.value = fresh.input.value = '';
@@ -1286,7 +1785,7 @@ function deleteAccountForm() {
     showLogin();
     toast('Your account and everything in it are deleted');
   });
-  form.querySelector('button').classList.add('danger');
+  form.querySelector(':scope > button').classList.add('danger');
   return form;
 }
 
@@ -1374,7 +1873,7 @@ function mfaSection() {
       await post('/api/mfa/disable', { password: password.input.value, code: code.input.value });
       await redraw('Two-step login is off');
     });
-    form.querySelector('button').classList.add('danger');
+    form.querySelector(':scope > button').classList.add('danger');
     // same password and code, other button: 8 new recovery codes (the old ones stop working)
     const renew = make('button', 'quiet', 'Get new recovery codes instead');
     renew.type = 'button';
@@ -1549,18 +2048,17 @@ function logoutButton() {
 async function showCollection(id) {
   let collection;
   try {
-    collection = await fetchPage('/api/collections/' + id);
+    collection = await fetchPage('/api/collections/' + id, '#collection/' + id);
   } catch (problem) {
     // only a 404 means it's gone; anything else (server stopped, a crash) is worth another try
     if (problem.message !== '404') {
       setTitle('Not loaded');
-      return openAccount(make('p', '', SERVER_DOWN));
+      return openAccount(...notLoaded(() => showCollection(id)));
     }
-    setTitle('Not found');  // not the last page's name
-    return openAccount(make('p', '', 'This collection is gone.'));
+    return notHere('This collection isn’t here', 'It was deleted, or it’s private.');
   }
   if (!collection) return;
-  go('#collection/' + id, collection.name);
+  const place = pageShown === '#collection/' + id && $('account').open ? $('account').scrollTop : 0;  // the same page again
   // after a change; not if you left during it (a long upload): that would pull you back here
   const reload = async () => {
     if ($('account').open && location.hash === '#collection/' + id) await showCollection(id);
@@ -1579,11 +2077,9 @@ async function showCollection(id) {
         images: Promise.resolve({ small: '/uploads/' + item.filename, large: '', extra: [] }),
       });
   const metWorks = everything.filter(work => !work.isPicture);
-  const openAt = work => {
+  const openAt = (work, thumbnail) => {
     viewing = everything;
-    backTo = () => showCollection(id);
-    $('account').close();
-    openWork(everything.indexOf(work));
+    openWork(everything.indexOf(work), thumbnail);
   };
 
   // --- header, on the petrol band ---
@@ -1608,23 +2104,27 @@ async function showCollection(id) {
   if (collection.public) actions.append(shareButton(location.origin + '/#collection/' + id, 'Copy the address bar'));
 
   // --- the wall ---
-  const grid = make('div', 'mini-grid');
+  const grid = make('div', 'mini-grid masonry');
   miniWatcher.disconnect();  // the last wall's cards are gone
-  for (const work of everything) grid.append(miniCard(work));
+  const cards = everything.map(miniCard);
   if (everything.length === 0) {
+    grid.classList.remove('masonry');
     grid.append(make('p', 'soft', collection.mine
-      ? 'Empty for now. Open any work and press Save, or drop your own pictures below.'
+      ? 'Empty for now. Open any work and press Save, or add your own pictures below.'
       : 'Nothing here yet.'));
   }
   const canMove = collection.mine && everything.length > 1;
-  if (canMove) enableDragging(grid, saveOrder);
 
-  openAccount(owner, make('h2', '', collection.name), make('p', 'bio', collection.description || ''),
+  showPage('#collection/' + id, collection.name, owner, make('h2', '', collection.name), make('p', 'bio', collection.description || ''),
               make('p', 'collection-meta', meta.join(' · ')), actions,
               ...(canMove ? [make('p', 'hint', (matchMedia('(hover: none)').matches  // touch screens can't drag
                 ? 'Use ← → on a work to change the order.' : 'Drag works to change their order.') +
                 ' The first one is the cover.')] : []),
               grid, ...(collection.mine ? [dropZone(id, reload), editCollection(collection, reload)] : []));
+  const wall = everything.length ? makeWall(grid) : null;  // now that the page is open: it needs its width
+  wall?.add(cards);
+  if (canMove) enableDragging(grid, wall, saveOrder);
+  $('account').scrollTop = place;
 
   // the order you see on the wall becomes the order on the server (and in the viewer)
   async function saveOrder() {
@@ -1646,14 +2146,14 @@ async function showCollection(id) {
     card.work = work;
     const image = make('img');
     image.alt = work.isPicture ? (work.picture.title || `Uploaded picture ${work.position}`) : work.title;  // a number: several have no caption
-    image.loading = 'lazy';
+    if (shapes.has(work.id)) image.style.aspectRatio = 1 / shapes.get(work.id);
     image.draggable = false;  // drag the whole card, not just the picture
     miniWatcher.observe(card);  // its picture, when it's near the screen
 
     const opener = make('button', 'open-work');
     opener.setAttribute('aria-label', 'Open ' + image.alt);
     opener.append(image);
-    opener.onclick = () => openAt(work);
+    opener.onclick = () => openAt(work, image);
     card.append(opener);
 
     if (!work.isPicture) card.append(make('figcaption', '', work.title));
@@ -1673,6 +2173,7 @@ async function showCollection(id) {
             if (!other?.classList.contains('mini')) return;
             if (step < 0) other.before(card);
             else other.after(card);
+            wall.reorder();
             move.focus();
             saveOrder();
           };
@@ -1681,7 +2182,14 @@ async function showCollection(id) {
       }
       const remove = make('button', 'quiet danger', 'Remove');
       remove.setAttribute('aria-label', 'Remove ' + image.alt);
-      remove.onclick = () => removeItem(work);
+      remove.onclick = async () => {
+        const place = everything.indexOf(work);
+        const byKeyboard = remove.matches(':focus-visible');
+        await removeItem(work);
+        if (!byKeyboard || remove.isConnected) return;
+        const others = $('account-body').querySelectorAll('.mini-tools .danger');
+        (others[place] || others[place - 1])?.focus();  // the one that took its place: not back to the top
+      };
       tools.append(remove);
       card.append(tools);
     }
@@ -1716,7 +2224,7 @@ function keyOf(work) {
 }
 
 // Drag cards to reorder them. onDone runs once you let go.
-function enableDragging(grid, onDone) {
+function enableDragging(grid, wall, onDone) {
   let dragged = null;
   for (const card of grid.querySelectorAll('.mini')) {
     card.draggable = true;
@@ -1734,11 +2242,12 @@ function enableDragging(grid, onDone) {
     card.ondragover = event => {
       if (!dragged || dragged === card) return;
       event.preventDefault();
-      // top half of a card: go before it; bottom half: after it
+      // left half of a card: go before it; right half: after it (a phone's one column: top and bottom)
       const box = card.getBoundingClientRect();
-      const after = event.clientY > box.top + box.height / 2;
+      const after = wall.isOneColumn() ? event.clientY > box.top + box.height / 2 : event.clientX > box.left + box.width / 2;
       if (after ? card.nextElementSibling !== dragged : card.previousElementSibling !== dragged) {
         card[after ? 'after' : 'before'](dragged);
+        wall.reorder();
       }
     };
     card.ondrop = event => event.preventDefault();
@@ -1769,19 +2278,18 @@ function captionField(work) {
   return input;
 }
 
-// Owner: drop pictures here (or click to choose). Several at once, one after the other.
+// Owner: drop pictures anywhere on the page (or click here to choose). Several at once, one after the other.
 function dropZone(id, reload) {
   const zone = make('label', 'dropzone');
   const input = make('input');
   input.type = 'file';
   input.accept = 'image/*';
   input.multiple = true;
-  const text = make('span', '', 'Drop your pictures here, or click to choose');
+  const text = make('span', '', matchMedia('(hover: none)').matches ? 'Add your pictures' : 'Drop your pictures anywhere on this page, or click to choose');
   const hint = make('span', 'soft', 'Photos and pictures. Big ones are made smaller, and their hidden data (like the GPS place) removed.');
   zone.append(input, text, hint);
 
-  const upload = async files => {
-    const list = [...files];
+  const upload = async list => {
     if (!list.length) return;
     const failed = [];
     for (const [i, file] of list.entries()) {
@@ -1796,19 +2304,38 @@ function dropZone(id, reload) {
     const added = list.length - failed.length;
     toast([added ? plural(added, 'picture') + ' added' : '', ...failed].filter(Boolean).join(' · '));
   };
-  input.onchange = () => upload(input.files);
-  zone.ondragover = event => {
-    event.preventDefault();
-    zone.classList.add('over');
+  let queue = Promise.resolve();  // more files while the first ones go up: after them
+  zone.add = files => {
+    const list = [...files];  // now: the browser empties a drop's list right after
+    queue = queue.then(() => upload(list));
   };
-  zone.ondragleave = () => zone.classList.remove('over');
-  zone.ondrop = event => {
-    event.preventDefault();
-    zone.classList.remove('over');
-    upload(event.dataTransfer.files);
-  };
+  input.onchange = () => zone.add(input.files);
   return zone;
 }
+
+// A file dragged onto the page: to your collection if one is open. Never the browser's own way,
+// which is to leave the site and show the file.
+const dropTarget = () => ($('viewer').open ? null : document.querySelector('#account[open] .dropzone'));
+const isFileDrag = event => event.dataTransfer?.types.includes('Files') && !event.target.closest?.('input[type=file]');
+let dropTimer = null;
+function showDropping(on) {
+  $('account-body').classList.toggle('dropping', on);
+  clearTimeout(dropTimer);
+  // dragover comes several times a second: when it stops, the file is gone (left the window, Esc)
+  if (on) dropTimer = setTimeout(() => showDropping(false), 600);
+}
+addEventListener('dragover', event => {
+  if (!isFileDrag(event)) return;
+  event.preventDefault();
+  event.dataTransfer.dropEffect = dropTarget() ? 'copy' : 'none';
+  showDropping(Boolean(dropTarget()));
+});
+addEventListener('drop', event => {
+  if (!isFileDrag(event)) return;
+  event.preventDefault();
+  showDropping(false);
+  dropTarget()?.add(event.dataTransfer.files);
+});
 
 // Owner: rename, describe, public/private, delete. Folded away until you ask for it.
 function editCollection(collection, reload) {
@@ -1818,6 +2345,7 @@ function editCollection(collection, reload) {
   const description = field('Description', 'text', collection.description || '');
   const isPublic = publicField(Boolean(collection.public));
   name.input.maxLength = 60;
+  name.input.required = true;
   description.input.maxLength = 300;
   const form = makeForm('', [name, description, isPublic], 'Save changes', async () => {  // the summary is its title
     await post(`/api/collections/${collection.id}/edit`, {
@@ -1847,7 +2375,8 @@ function editCollection(collection, reload) {
 
 function fillSaveBox() {
   const chosen = $('save-to').value;
-  $('save-box').hidden = !me;
+  if (!me) askName(false);  // else it stays: you may be typing a name when this refreshes
+  $('save-box').hidden = !me || !$('new-collection').hidden;
   $('login-to-save').hidden = Boolean(me);
   const options = (me ? me.collections : []).map(collection => {
     const option = make('option', '', collection.name);
@@ -1860,6 +2389,7 @@ function fillSaveBox() {
   // the collection you used last time (this visit or the last one) comes first
   const remembered = chosen && chosen !== 'new' ? chosen : localStorage.getItem('lastCollection');
   if (remembered && options.some(o => o.value === remembered)) $('save-to').value = remembered;
+  else if (options.length) $('save-to').value = options[0].value;  // not on "+ New collection…"
   paintSave();
 }
 
@@ -1880,27 +2410,45 @@ function paintSave() {
   $('saved-in').textContent = names.length ? 'In: ' + names.join(', ') : '';
 }
 
-// "+ New collection…": name it, make it, save the work in it
-$('save-to').onchange = async () => {
-  if ($('save-to').value !== 'new') {
-    localStorage.setItem('lastCollection', $('save-to').value);
-    return paintSave();
-  }
-  const name = prompt('Name of the new collection');
-  if (!name) {
-    fillSaveBox();
-    return;
-  }
+// "+ New collection…": the menu makes place for a name box; then make it and save the work in it
+$('save-to').onchange = () => {
+  if ($('save-to').value === 'new') return askName(true);
+  localStorage.setItem('lastCollection', $('save-to').value);
+  paintSave();
+};
+
+function askName(on) {
+  $('new-collection').hidden = !on;
+  $('save-box').hidden = on || !me;
+  if (on) $('new-name').focus();
+}
+
+function closeName() {
+  askName(false);
+  fillSaveBox();  // the menu goes back to a real collection
+}
+
+$('new-collection').onsubmit = async event => {
+  event.preventDefault();
   try {
-    const { id } = await post('/api/collections', { name });
+    const { id } = await post('/api/collections', { name: $('new-name').value });
+    $('new-name').value = '';
     localStorage.setItem('lastCollection', String(id));
-    await refreshMe();
+    askName(false);
+    await refreshMe();  // the menu has the new one now
     $('save-to').value = String(id);
+    $('save').focus();
     $('save').click();
   } catch (problem) {
     toast(problem.message);
-    fillSaveBox();
   }
+};
+// Esc: back to the menu, not out of the viewer
+$('new-name').onkeydown = event => {
+  if (event.key !== 'Escape' || event.isComposing) return;
+  event.preventDefault();
+  closeName();
+  $('save-to').focus();
 };
 
 const saving = new Set();  // "work/collection" with a request on its way
@@ -1939,6 +2487,7 @@ $('save').onclick = async () => {
 // the open dialog, because everything outside them can't be seen or clicked.
 let toastTimer = null;
 function toast(message, action) {
+  if (message === LOGGED_OUT) action = { label: 'Log in', run: logInAgain };
   document.querySelector('.toast')?.remove();
   const box = make('div', 'toast');
   box.setAttribute('role', 'status');
@@ -1951,17 +2500,27 @@ function toast(message, action) {
     };
     box.append(button);
   }
-  const host = document.fullscreenElement || [...document.querySelectorAll('dialog[open]')].pop() || document.body;
+  const host = document.fullscreenElement || document.querySelector('#viewer[open], #account[open]') || document.body;  // the viewer is on top
   host.append(box);
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => box.remove(), action ? 10000 : 5000);  // more time to reach Undo
+  toastTimer = setTimeout(() => {
+    if (calm.matches) return box.remove();
+    box.animate({ opacity: 0 }, 250).finished.then(() => box.remove(), () => box.remove());
+  }, action ? 10000 : 5000);  // more time to reach Undo
 }
 
+// log in, then back to the work or the page you were on
+function logInAgain() {
+  if ($('viewer').open) $('login-to-save').click();
+  else showLogin(location.hash ? route : undefined);
+}
+
+let stayHere = false;          // the viewer closes to go somewhere else, not Back
 // logged out in the viewer: log in, then come straight back to this work, ready to save it
 $('login-to-save').onclick = () => {
   const list = viewing;
   const position = current;
-  backTo = null;  // closing the viewer must not reopen a collection over the login page
+  stayHere = true;  // stay at this address: going Back would close the login page
   $('viewer').close();
   showLogin(() => {
     $('account').close();
@@ -1995,6 +2554,7 @@ $('account-close').onclick = () => $('account').close();
 // closing the account page: the address goes back to the plain gallery
 $('account').addEventListener('close', () => {
   leavePage();
+  pageHash = '';
   if ($('viewer').open) return;  // opening a work from a collection: the viewer has the address and the tab now
   if (location.hash) history.pushState(null, '', location.pathname + location.search);
   setTitle();

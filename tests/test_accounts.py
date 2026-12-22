@@ -98,13 +98,27 @@ class Images(unittest.TestCase):
 
 class Search(unittest.TestCase):
     @needs_met
+    def test_a_title_in_two_languages_is_split(self):
+        for title, want, original in [
+            ("韓安之印|Seal", "Seal", "韓安之印"),
+            ("唐土訓蒙図彙|Illustrated China 唐土訓蒙図彙", "Illustrated China", "唐土訓蒙図彙"),
+            ("禁 |Ritual Altar Table (Jin)", "Ritual Altar Table (Jin)", "禁"),
+            ("Nativity | Adoration", "Nativity | Adoration", None),
+            ("韓安|之印", "之印", "韓安"),
+            ("Sword guard (&lt;i&gt;Tsuba&lt;/i&gt;)", "Sword guard (Tsuba)", None),
+            ("Textile &lt;Tiraz&gt;", "Textile <Tiraz>", None),  # a name, not a code
+            ("Seal", "Seal", None),
+        ]:
+            work = server.as_work({"title": title})
+            self.assertEqual((work["title"], work.get("original")), (want, original))
+
     def test_long_queries_are_cut_to_ten_different_words(self):
         same = server.search({"q": ["e"], "hl": ["0"]})["total"]
         self.assertEqual(server.search({"q": [" ".join(["e"] * 200)], "hl": ["0"]})["total"], same)
-        ten = server.search({"q": ["a b c d e f g h i j"], "hl": ["0"]})["total"]
+        ten = server.search({"q": ["b c e f g h i j k m"], "hl": ["0"]})["total"]
         self.assertGreater(ten, 0)
         # an 11th word that matches nothing is dropped, so it can't empty the results
-        self.assertEqual(server.search({"q": ["a b c d e f g h i j zzzzqqqq"], "hl": ["0"]})["total"], ten)
+        self.assertEqual(server.search({"q": ["b c e f g h i j k m zzzzqqqq"], "hl": ["0"]})["total"], ten)
 
 
 class Build(unittest.TestCase):
@@ -1291,6 +1305,20 @@ class Feed(Base):
         b = {"artist": "Hokusai", "title": "Under the Wave off Kanagawa (Kanagawa oki nami ura), also known as..."}
         self.assertEqual(server.same_work(a), server.same_work(b))
         self.assertIsNone(server.same_work({"artist": "", "title": "Bowl"}))
+
+    @needs_met
+    def test_did_you_mean(self):
+        for typed, meant in (("rembrant", "rembrandt"), ("Hokusay wave", "hokusai wave"), ("renior", "renoir"),
+                             ("Cézane", "cezanne"), ("portait", "portrait"),
+                             ("vangogh", "van gogh"), ("greatwave", "great wave"), ("ancient greek vase", "greek vase"), ("rembrandt", ""), ("zzzzqq", ""), ("", ""), ('"NEAR( or', "")):
+            self.assertEqual(server.did_you_mean(typed), meant, typed)
+
+    @needs_met
+    def test_little_words_do_not_count(self):
+        total = lambda q: server.search({"q": [q]}, limit=1)["total"]
+        self.assertEqual(total("the cat"), total("cat"))
+        self.assertEqual(total("van gogh's"), total("van gogh"))
+        self.assertGreater(total("the"), 0)  # alone, it's what you typed
 
     @needs_met
     def test_suggest_artists(self):

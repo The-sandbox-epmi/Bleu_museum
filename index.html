@@ -35,35 +35,37 @@
            aria-label="Search the collection" title="Search (press /)" list="suggestions" autocomplete="off">
     <datalist id="suggestions"></datalist>
 
-    <!-- app.js adds the other departments -->
-    <select id="department" aria-label="Department">
-      <option value="">All departments</option>
-    </select>
+    <div id="filters">
+      <!-- app.js adds the other departments -->
+      <select id="department" aria-label="Department">
+        <option value="">All departments</option>
+      </select>
 
-    <!-- value = "from,to" in years -->
-    <select id="era" aria-label="Time period">
-      <option value="">Any time</option>
-      <option value=",0">BCE</option>
-      <option value="0,1000">1–1000</option>
-      <option value="1000,1400">1000–1400</option>
-      <option value="1400,1600">1400–1600</option>
-      <option value="1600,1800">1600–1800</option>
-      <option value="1800,1900">1800–1900</option>
-      <option value="1900,">1900 onward</option>
-    </select>
+      <!-- value = "from,to" in years -->
+      <select id="era" aria-label="Time period">
+        <option value="">Any time</option>
+        <option value=",0">BCE</option>
+        <option value="0,1000">1–1000</option>
+        <option value="1000,1400">1000–1400</option>
+        <option value="1400,1600">1400–1600</option>
+        <option value="1600,1800">1600–1800</option>
+        <option value="1800,1900">1800–1900</option>
+        <option value="1900,">1900 onward</option>
+      </select>
 
-    <select id="sort" aria-label="Order">
-      <option value="best">Best match</option>
-      <option value="foryou">For you</option>
-      <option value="mix">Shuffled</option>
-      <option value="old">Oldest first</option>
-      <option value="new">Newest first</option>
-    </select>
+      <select id="sort" aria-label="Order">
+        <option value="best">Best match</option>
+        <option value="foryou">For you</option>
+        <option value="mix">Shuffled</option>
+        <option value="old">Oldest first</option>
+        <option value="new">Newest first</option>
+      </select>
 
-    <button id="highlights" aria-pressed="true"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6-4.5-4.2 6.1-.7z"/></svg>Highlights only</button>
-    <button id="shuffle"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M16 4h4v4M4 20L20 4M20 16v4h-4M15 15l5 5M4 4l5 5"/></svg>Shuffle</button>
-    <button id="start-slideshow"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg>Slideshow</button>
-    <button id="account-button">Log in</button>
+      <button id="highlights" aria-pressed="true"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3l2.6 5.6 6.1.7-4.5 4.2 1.2 6L12 16.5 6.6 19.5l1.2-6-4.5-4.2 6.1-.7z"/></svg>Highlights only</button>
+      <button id="shuffle" title="Shuffle the works"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M16 4h4v4M4 20L20 4M20 16v4h-4M15 15l5 5M4 4l5 5"/></svg><span>Shuffle</span></button>
+      <button id="start-slideshow" title="Start a slideshow"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg><span>Slideshow</span></button>
+    </div>
+    <button id="account-button" class="asking">Log in</button>
   </header>
 
   <!-- 2. GRID: app.js fills it with art -->
@@ -81,6 +83,7 @@
         <div id="now-showing" role="status"></div>
 
         <div id="zoom-buttons">
+          <button id="lights" aria-pressed="false" aria-label="Lights off" title="Lights off: a dark room around the art (L)"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg></button>
           <button id="zoom-out" aria-label="Zoom out" title="Zoom out (−)"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 12h14"/></svg></button>
           <button id="zoom-level" title="Back to 100% (0)">100%</button>
           <button id="zoom-in" aria-label="Zoom in" title="Zoom in (+). Zoomed in, the arrow keys move around"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg></button>
@@ -91,13 +94,14 @@
         <div class="buttons">
           <div class="pair">
             <button id="previous" aria-label="Previous work" title="Previous (←)"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M15 5l-7 7 7 7"/></svg></button>
-            <button id="next" aria-label="Next work" title="Next (→)"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
+            <button id="next" autofocus aria-label="Next work" title="Next (→)"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M9 5l7 7-7 7"/></svg></button>
           </div>
           <button id="play" aria-pressed="false" title="Slideshow (F: full screen)"><svg class="when-off" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 5l12 7-12 7z"/></svg><svg class="when-on" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M8 5v14M16 5v14"/></svg>Slideshow</button>
           <button id="close" aria-label="Close" title="Close (Esc)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
 
         <h2 id="work-title"></h2>
+        <p id="work-original"></p>
         <p id="work-maker"></p>
         <p id="work-reason"></p>
         <!-- app.js shows this when you are logged in -->
@@ -105,6 +109,11 @@
           <select id="save-to" aria-label="Collection"></select>
           <button id="save" title="Save (S)">Save</button>
         </div>
+        <!-- instead of the menu above, when you pick "+ New collection…" -->
+        <form id="new-collection" hidden>
+          <input id="new-name" placeholder="Name of the collection" aria-label="Name of the new collection" maxlength="60" required autocomplete="off">
+          <button>Create</button>
+        </form>
         <button id="login-to-save" class="quiet" hidden>Log in to save works to your collections</button>
         <p id="saved-in"></p>
         <button id="hide" class="quiet" hidden>Not interested</button>

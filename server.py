@@ -1,7 +1,9 @@
 """Local Met art viewer.  Run:  python3 server.py  then open http://localhost:8765"""
+import difflib
 import errno
 import functools
 import hashlib
+import html
 import json
 import math
 import os
@@ -11,6 +13,7 @@ import ssl
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.request
 from collections import Counter
@@ -30,6 +33,9 @@ PORT = int(os.environ.get("PORT", 8765))
 HOST = os.environ.get("HOST", "127.0.0.1")
 PAGE = 40
 MAX_IDS = 60  # most works one /api/images request may ask for
+FEW = 2  # a search with this many works or less may be a typo ("portait" is on 2)
+# words that say nothing about the art: "the cat" is a search for cat (alone, "a" still searches for a)
+LITTLE_WORDS = set("the a an of and in on to with by for from at s le la les l un une du des de d et".split())
 MAX_WORDS = 10  # most words one search looks for
 FEED_TERMS = 8  # how many of your favourite artists/tags/cultures the feed looks for
 FEED_FIELDS = (("artist", 3), ("culture", 2), ("tags", 2), ("classification", 1))  # an artist says most
@@ -77,6 +83,12 @@ def num(p, k, default=0):
     return int(param(p, k)) if re.fullmatch(r"-?\d{1,9}", param(p, k)) else default
 
 
+def words_of(text):
+    """The words to look for: each once, without the little ones (unless there's nothing else)."""
+    typed = list(dict.fromkeys(re.findall(r"\w+", text)))
+    return ([w for w in typed if w not in LITTLE_WORDS] or typed)[:MAX_WORDS]
+
+
 def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     """match = extra FTS query (the feed's taste), skip = art ids to leave out,
     boost = departments to push up (feed only), limit = works per page,
@@ -84,7 +96,7 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     get = lambda k: param(p, k)
     where, args, join = [], [], ""
     # 10 different words is more than anyone types; 200 cost the server 3 s a search
-    words = list(dict.fromkeys(re.findall(r"\w+", get("q").lower())))[:MAX_WORDS]
+    words = words_of(get("q").lower())
     singular = lambda w: f' OR "{w[:-1]}"' if len(w) > 3 and w.endswith("s") else ""  # "cats" finds "cat" too
     fts = [" AND ".join(f'("{w}"*{singular(w)})' for w in words)] if words else []
     if match:
@@ -146,7 +158,7 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
         found = with_con.execute(query, [*score_args, *args, *order_args, limit, max(0, num(p, "offset") if offset is None else offset)]).fetchall()
     finally:
         with_con.close()
-    items = [dict(r) for r in found]
+    items = [as_work(r) for r in found]
     for item in items:
         item.pop("score", None)
     return {"total": total, "page": PAGE, "items": items}
@@ -193,13 +205,28 @@ def image(oid):
         con.close()#important
 
 
+def as_work(row):
+    """A row of art for the page. The Met writes 7,857 titles as "original|English": the English one
+    becomes the title, the other goes to "original". ("Nativity | Adoration", with spaces, is a pair.)"""
+    work = dict(row)
+    for key in ("title", "date", "medium", "dimensions"):  # 800 have codes for italics: "(&lt;i&gt;Tsuba&lt;/i&gt;)"
+        work[key] = re.sub(r"</?(i|em)>", "", html.unescape(work.get(key) or ""), flags=re.I)
+    parts = [p.strip() for p in re.split(r"\|(?!\s)", work["title"]) if p.strip()]
+    if len(parts) > 1:
+        title = next((p for p in parts if re.match(r"[ -\u024f]", p)), parts[-1])  # starts in the Latin alphabet
+        original = " · ".join(p for p in parts if p != title)
+        work["title"] = title.removesuffix(original).strip() or title  # some repeat the original at the end
+        work["original"] = original
+    return work
+
+
 def arts(ids):
     """Met works by id, in the order given. Ids no longer in met.db are skipped."""
     if not ids:
         return []
     with closing(connect()) as con:
         rows = con.execute(f"SELECT * FROM art WHERE id IN ({','.join('?' * len(ids))})", ids)
-        found = {r["id"]: dict(r) for r in rows}
+        found = {r["id"]: as_work(r) for r in rows}
     return [found[i] for i in ids if i in found]
 
 
@@ -249,6 +276,52 @@ def suggest(text):
             seen.add(name.lower())
             names.append(name)
     return names[:8]
+
+
+@functools.lru_cache(maxsize=1)
+def known_words():
+    """Every word on 5 works or more -> on how many. A rarer one may be a typo itself."""
+    with closing(connect()) as con:
+        con.execute("CREATE VIRTUAL TABLE temp.words USING fts5vocab('main', 'fts', 'row')")
+        return dict(con.execute("SELECT term, doc FROM temp.words WHERE doc >= 5 AND length(term) > 3").fetchall())
+
+
+def unglued(word):
+    """Two words typed as one: "vangogh" -> "van gogh". "" when no cut gives words found side by side."""
+    cuts = [f"{word[:i]} {word[i:]}" for i in range(2, min(len(word), 30) - 1)]
+    with closing(connect()) as con:
+        works = {cut: con.execute("SELECT count(*) FROM fts WHERE fts MATCH ?", (phrase(cut),)).fetchone()[0] for cut in cuts}
+    best = max(works, key=works.get, default="")
+    return best if works.get(best, 0) > FEW else ""
+
+
+@functools.lru_cache(maxsize=512)
+def did_you_mean(text):
+    """A search that found (nearly) nothing, with its misspelled words put right ("rembrant" -> "rembrandt").
+    "" when there is nothing better to offer."""
+    # without accents, like the search index
+    plain = "".join(c for c in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(c))
+    words = words_of(plain)
+    known, fixed = known_words(), []
+    for word in words:
+        if search({"q": [word]}, limit=1)["total"] > FEW:
+            fixed.append(word)
+            continue
+        if two := unglued(word):
+            fixed.append(two)
+            continue
+        near = difflib.get_close_matches(word, [w for w in known if abs(len(w) - len(word)) <= 1], 5, 0.8)
+        if not near or not word.isalpha():
+            return ""
+        # the closest; two as close: the one on more works ("renior" is Renoir, not senior)
+        fixed.append(max(near, key=lambda w: (difflib.SequenceMatcher(None, w, word).ratio(), known[w])))
+    count = lambda some: search({"q": [" ".join(some)]}, limit=1)["total"]
+    if fixed != words and count(fixed):
+        return " ".join(fixed)
+    # every word is right, but no work has them all ("ancient greek vase"): the best search with one word less
+    fewer = [fixed[:i] + fixed[i + 1:] for i in range(len(fixed))] if len(fixed) > 2 and not count(fixed) else []
+    best = max(fewer, key=count, default=[])
+    return " ".join(best) if best and count(best) else ""
 
 
 def art_id_of(f):
@@ -608,7 +681,10 @@ class Handler(BaseHTTPRequestHandler):
             return SENT
         if u.path == "/api/search":
             p = parse_qs(u.query)
-            return feed(p, uid) if p.get("sort") == ["foryou"] else search(p)
+            found = feed(p, uid) if p.get("sort") == ["foryou"] else search(p)
+            if found["total"] <= FEW and param(p, "q"):
+                found["meant"] = did_you_mean(param(p, "q")[:200])
+            return found
         if u.path == "/api/images":
             text = parse_qs(u.query).get("ids", [""])[0]
             ids = [int(x) for x in text.split(",") if re.fullmatch(r"\d{1,9}", x)]

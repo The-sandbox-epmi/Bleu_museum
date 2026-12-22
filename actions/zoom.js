@@ -18,6 +18,22 @@ let zoom = 1;                  // 1 = the whole image fits
 let moveX = 0;                 // how far the image is moved, in pixels
 let moveY = 0;
 
+// a click or a key jumps to a new zoom: glide there. A finger, a trackpad or a drag is already smooth.
+function glide(duration = 300) {
+  picture.style.transition = `transform ${duration}ms cubic-bezier(.32, .72, 0, 1), opacity .25s`;
+}
+
+// From here the picture moves with your hand. Caught in the middle of a glide, it stays where you caught it.
+function follow() {
+  if (!picture.style.transition) return;
+  const now = new DOMMatrix(getComputedStyle(picture).transform);
+  picture.style.transition = '';
+  zoom = Math.max(1, now.a);
+  moveX = now.e;
+  moveY = now.f;
+  drawZoom();
+}
+
 
 // ========== ZOOM ==========
 
@@ -85,19 +101,31 @@ stage.addEventListener('wheel', event => {
   const isPinch = event.ctrlKey;                     // trackpad pinch looks like this
   const speed = isPinch ? 0.01 : 0.002;
   const pixels = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+  if (!isPinch && Math.abs(pixels) >= 48) glide(150);  // a mouse wheel comes in big steps
+  else follow();
   setZoom(zoom * Math.exp(-pixels * speed), ...pointOf(event));
 }, { passive: false });
 
 // Safari has its own pinch events.
 let zoomBeforePinch = 1;
+let pinchAt = null;            // the middle of the fingers, last time: moving both moves the picture
 stage.addEventListener('gesturestart', event => {
   event.preventDefault();
+  follow();
   zoomBeforePinch = zoom;
+  pinchAt = pointOf(event);
 });
 stage.addEventListener('gesturechange', event => {
   event.preventDefault();
-  setZoom(zoomBeforePinch * event.scale, ...pointOf(event));
+  pinchTo(zoomBeforePinch * event.scale, pointOf(event));
 });
+
+function pinchTo(newZoom, middle) {
+  moveX += middle[0] - pinchAt[0];
+  moveY += middle[1] - pinchAt[1];
+  pinchAt = middle;
+  setZoom(newZoom, ...middle);
+}
 
 
 // Two fingers on other phones (Android): pinch. Safari has its gesture events above, so not there.
@@ -109,12 +137,19 @@ function fingerGap() {
   return Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
 }
 
+function fingerMiddle() {
+  const [a, b] = [...fingers.values()];
+  return pointOf({ clientX: (a.clientX + b.clientX) / 2, clientY: (a.clientY + b.clientY) / 2 });
+}
+
 if (!('GestureEvent' in window)) {
   stage.addEventListener('pointerdown', event => {
     if (event.pointerType !== 'touch') return;
     fingers.set(event.pointerId, event);
     if (fingers.size === 2) {
+      follow();
       pinch = { gap: fingerGap(), zoom };
+      pinchAt = fingerMiddle();
       drag = null;             // the first finger was moving the picture: now both zoom it
     }
   });
@@ -122,9 +157,7 @@ if (!('GestureEvent' in window)) {
     if (!fingers.has(event.pointerId)) return;
     fingers.set(event.pointerId, event);
     if (!pinch || fingers.size !== 2) return;
-    const [a, b] = [...fingers.values()];
-    const middle = pointOf({ clientX: (a.clientX + b.clientX) / 2, clientY: (a.clientY + b.clientY) / 2 });
-    setZoom(pinch.zoom * fingerGap() / pinch.gap, ...middle);
+    pinchTo(pinch.zoom * fingerGap() / pinch.gap, fingerMiddle());
   });
   const lift = event => {
     fingers.delete(event.pointerId);
@@ -144,19 +177,36 @@ let drag = null;               // where the mouse was, or null
 
 stage.addEventListener('pointerdown', event => {
   if (!isZoomed() || event.button !== 0 || isOnZoomButtons(event)) return;
-  drag = { x: event.clientX, y: event.clientY };
+  drag = { x: event.clientX, y: event.clientY, time: event.timeStamp, speedX: 0, speedY: 0 };
+  follow();
   stage.setPointerCapture(event.pointerId);
 });
 
 stage.addEventListener('pointermove', event => {
   if (!drag || pinch) return;
-  moveX += event.clientX - drag.x;
-  moveY += event.clientY - drag.y;
-  drag = { x: event.clientX, y: event.clientY };
+  const byX = event.clientX - drag.x;
+  const byY = event.clientY - drag.y;
+  const time = Math.max(1, event.timeStamp - drag.time);
+  moveX += byX;
+  moveY += byY;
+  drag = {
+    x: event.clientX, y: event.clientY, time: event.timeStamp,
+    speedX: (drag.speedX + byX / time) / 2,  // pixels per ms, evened out over the last few moves
+    speedY: (drag.speedY + byY / time) / 2,
+  };
   drawZoom();
 });
 
-stage.addEventListener('lostpointercapture', () => {
+const COAST = 600;             // ms: let go while moving, and the picture glides to a stop
+
+stage.addEventListener('lostpointercapture', event => {
+  const flick = drag && !calm.matches && event.timeStamp - drag.time < 60 && Math.hypot(drag.speedX, drag.speedY) > 0.3;
+  if (flick) {
+    glide(COAST);
+    moveX += drag.speedX * COAST / 2.25;  // 2.25 = how fast glide()'s curve starts: no change of speed as you let go
+    moveY += drag.speedY * COAST / 2.25;
+    drawZoom();
+  }
   drag = null;
 });
 
@@ -165,25 +215,31 @@ stage.addEventListener('lostpointercapture', () => {
 
 stage.addEventListener('dblclick', event => {
   if (isOnZoomButtons(event)) return;
+  glide();
   if (isZoomed()) resetZoom();
   else setZoom(DOUBLE_CLICK_ZOOM, ...pointOf(event));
 });
 
-$('zoom-in').onclick = () => setZoom(zoom * BUTTON_STEP);
-$('zoom-out').onclick = () => setZoom(zoom / BUTTON_STEP);
-$('zoom-level').onclick = resetZoom;
+function step(newZoom) {
+  glide();
+  setZoom(newZoom, 0, 0);
+}
+$('zoom-in').onclick = () => step(zoom * BUTTON_STEP);
+$('zoom-out').onclick = () => step(zoom / BUTTON_STEP);
+$('zoom-level').onclick = () => step(1);
 
 // zoomed in, the arrow keys move around the picture (what a drag does), so the keyboard can see it all
 const ARROWS = { ArrowLeft: [1, 0], ArrowRight: [-1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] };
 
 $('viewer').addEventListener('keydown', event => {
   if (event.metaKey || event.ctrlKey || event.target.matches('input, select, textarea')) return;  // shortcuts, typing
-  if (event.key === '+' || event.key === '=') setZoom(zoom * BUTTON_STEP);
-  if (event.key === '-') setZoom(zoom / BUTTON_STEP);
-  if (event.key === '0') resetZoom();
+  if (event.key === '+' || event.key === '=') step(zoom * BUTTON_STEP);
+  if (event.key === '-') step(zoom / BUTTON_STEP);
+  if (event.key === '0') step(1);
   if (isZoomed() && ARROWS[event.key]) {
     event.preventDefault();  // not a page scroll
     const [x, y] = ARROWS[event.key];
+    glide();
     moveX += x * stage.clientWidth * 0.15;
     moveY += y * stage.clientHeight * 0.15;
     drawZoom();

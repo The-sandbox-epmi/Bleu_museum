@@ -7,8 +7,8 @@
   --stage: #f5f5f7;      /* behind the big image */
   --text: #1d1d1f;
   --text-soft: #636366;  /* grey text, 5:1 on the grey fills */
-  --blue: #0e4c6e;       /* petrol blue: name band, titles, switched-on bar buttons */
-  --accent: #0071e3;     /* focus ring, switched-on viewer buttons (white text 4.7:1) */
+  --blue: #0e4c6e;       /* petrol blue: name band, titles, switched-on buttons */
+  --accent: #0071e3;     /* focus ring, and what you're dragging */
   --accent-text: #0066cc; /* blue links (5:1 on grey) */
   --fill: #7878801f;     /* control background, Apple-style grey fill */
   --fill-hover: #78788033;
@@ -16,7 +16,19 @@
   --glass: #ffffffb8;    /* floating controls */
   --ease: cubic-bezier(.32, .72, 0, 1);
   --side: clamp(16px, 4vw, 56px); /* left and right page margin */
-  --serif: "Cormorant Garamond", Georgia, serif;
+  --serif: "Cormorant Garamond", "Cormorant stand-in", Georgia, serif;
+}
+
+/* shown until the real font arrives (or when offline): Georgia, made as narrow as Cormorant,
+   so titles don't change their line breaks and push the wall around */
+@font-face {
+  font-family: "Cormorant stand-in";
+  src: local("Georgia");
+  font-weight: 600;
+  size-adjust: 89.0%;
+  ascent-override: 104%;
+  descent-override: 32%;
+  line-gap-override: 0%;
 }
 
 /* ========== BASICS ========== */
@@ -104,7 +116,7 @@ button svg {
 
 /* a button that is switched on */
 button[aria-pressed=true] {
-  background: var(--accent);
+  background: var(--blue);
   color: #fff;
   font-weight: 600;
 }
@@ -214,8 +226,13 @@ header button:active {
   transform: scale(.97);
 }
 
+#filters {
+  display: flex;
+  gap: 6px;
+}
+
 #search {
-  flex: 1 1 260px;
+  flex: 1 1 200px;
   min-width: 0;
   padding-left: 38px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='2' stroke-linecap='round'%3E%3Ccircle cx='11' cy='11' r='6.5'/%3E%3Cpath d='M16 16l4.5 4.5'/%3E%3C/svg%3E");
@@ -225,8 +242,12 @@ header button:active {
 }
 
 header select {
-  max-width: 230px;
+  max-width: 200px;
+}
+
+select {
   appearance: none;
+  text-overflow: ellipsis;
   padding-right: 38px;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M7 10l5 5 5-5'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
@@ -237,6 +258,36 @@ header select {
 header option {
   background: #fff;
   color: var(--text);
+}
+
+/* less room: Shuffle and Slideshow keep only their icon (the words stay for screen readers) */
+@media (min-width: 801px) and (max-width: 1360px) {
+  :is(#shuffle, #start-slideshow) span {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+}
+
+/* even less: two rows. Search and your account, then the filters: one line that slides sideways */
+@media (max-width: 1220px) {
+  #search {
+    flex-basis: calc(100% - 200px);
+  }
+
+  #filters {
+    order: 1;
+    flex: 1 0 calc(100% + 2 * var(--side));
+    margin: -4px calc(-1 * var(--side));
+    padding: 4px var(--side);  /* room for focus rings and shadows, which scrolling would cut */
+    overflow-x: auto;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+  }
+
+  #filters > * {
+    flex: none;
+    position: relative;  /* keeps the hidden words inside their button */
+  }
 }
 
 /* ========== 2. GRID ========== */
@@ -251,10 +302,13 @@ header option {
   white-space: nowrap;
 }
 
-#grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
+#grid,
+.mini-grid.masonry {
+  display: grid;  /* app.js sets how many columns */
   gap: clamp(36px, 4vw, 56px) clamp(20px, 3vw, 40px);
+}
+
+#grid {
   padding: clamp(28px, 4vw, 48px) var(--side) 64px;
   transition: opacity .25s var(--ease);  /* see #grid.stale */
 }
@@ -267,9 +321,35 @@ header option {
   color: var(--text-soft);
 }
 
-/* masonry: app.js adds .masonry and gives each card "grid-row-end: span N",
-   N = how many 8px rows the card (plus the gap under it) is tall. Without it, the plain grid above. */
-#grid.masonry {
+#message h2 {
+  margin: 0;
+  color: var(--blue);
+  font: 600 32px/1.1 var(--serif);
+}
+
+#message p {
+  margin: 8px 0 0;
+}
+
+#account-body > .main {
+  margin-top: 12px;
+}
+
+.main {
+  margin-top: 20px;
+  padding-inline: 22px;
+  background: var(--blue);
+  color: #fff;
+  font-weight: 600;
+}
+
+.main:hover {
+  background: #0b3d58;
+}
+
+/* masonry: app.js adds .masonry and gives each card its place, "grid-area: row / column / span N",
+   N = how many 8px rows the card (plus the gap under it) is tall. */
+:is(#grid, .mini-grid).masonry {
   grid-auto-rows: 8px;
   row-gap: 0;
 }
@@ -413,7 +493,8 @@ dialog {
   color: var(--text);
 }
 
-dialog[open] {
+#account[open],
+#viewer.appearing {
   animation: open .45s var(--ease);
 }
 
@@ -421,6 +502,74 @@ dialog[open] {
   from {
     opacity: 0;
     transform: scale(.98);
+  }
+}
+
+/* the picture you clicked flies to its place (app.js); everything else fades in around it, and out again */
+#viewer {
+  overflow: hidden;
+}
+
+#viewer::backdrop {
+  background: none;
+}
+
+#viewer.flying {
+  animation: veil .4s var(--ease);
+}
+
+#viewer.flying #stage {
+  z-index: 1;  /* over the side panel on the way */
+  overflow: visible;
+}
+
+#viewer.flying #stage::before,
+#viewer.flying #stage::after,
+#viewer.flying #zoom-buttons {
+  animation: appear .4s var(--ease);
+}
+
+#viewer.flying aside {
+  animation: appear .4s var(--ease), from-side .5s var(--ease);
+}
+
+#viewer.leaving {
+  animation: unveil .3s var(--ease) both;
+}
+
+#viewer.leaving :is(#zoom-buttons, #detail-status, aside),
+#viewer.leaving #stage::before,
+#viewer.leaving #stage::after {
+  animation: disappear .2s var(--ease) both;
+}
+
+@keyframes veil {
+  from {
+    background-color: #f5f5f700;
+  }
+}
+
+@keyframes unveil {
+  to {
+    background-color: #f5f5f700;
+  }
+}
+
+@keyframes disappear {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes from-side {
+  from {
+    transform: translateX(24px);
   }
 }
 
@@ -443,7 +592,44 @@ dialog[open] {
   overflow: hidden;
   cursor: zoom-in;
   touch-action: none;
+  isolation: isolate;
+  --mat: clamp(0px, 2.5vw, 32px);  /* air around the art, like a mat in a frame */
+}
+
+/* a soft light behind the art */
+#stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -2;
   background: radial-gradient(70% 60% at 50% 45%, #ffffff, var(--stage));
+}
+
+/* lights off: the same room, dark. It dims in rather than switching. */
+#stage::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -2;
+  background: #121416;
+  opacity: 0;
+  transition: opacity .6s var(--ease);
+}
+
+.lights-off #stage::after {
+  opacity: 1;
+}
+
+.lights-off :is(#zoom-buttons, #detail-status) {
+  --glass: #2c3034d9;
+  --hair: #ffffff26;
+  --fill: #ffffff1f;
+  color: #fff;
+}
+
+#zoom-buttons #lights[aria-pressed=true] {
+  background: #fff;
+  color: #1d1d1f;
 }
 
 #stage.zoomed {
@@ -455,13 +641,23 @@ dialog[open] {
 }
 
 /* the image fills the stage and zoom.js moves it */
-#big-image {
+#big-image,
+.passing {
   display: block;
-  width: 100%;
-  height: 100%;
+  width: calc(100% - 2 * var(--mat));
+  height: calc(100% - 2 * var(--mat));
+  margin: var(--mat);
   object-fit: contain;
+  -webkit-user-select: none;  /* Safari only knows this name */
   user-select: none;
   transition: opacity .25s var(--ease);  /* see #big-image.changing */
+}
+
+/* the last picture on its way out, under the new one */
+.passing {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
 }
 
 /* floating glass control: the only blur in the viewer */
@@ -494,7 +690,7 @@ dialog[open] {
   font-variant-numeric: tabular-nums;
 }
 
-button:disabled {
+button:is(:disabled, [aria-disabled=true]) {
   opacity: .35;
   cursor: default;
 }
@@ -538,8 +734,10 @@ aside {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 20px 24px 32px;
+  --edge: 24px;
+  padding: 20px var(--edge) 32px;
   overflow: auto;
+  scroll-padding-top: 72px;  /* Tab to a link up there: not under the toolbar */
   overscroll-behavior: contain;
   background: var(--wall-dark);
   box-shadow: inset .5px 0 var(--hair);
@@ -551,7 +749,13 @@ aside {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin-bottom: 20px;
+  /* stays while you scroll the details: close and next are always there */
+  position: sticky;
+  top: -28px;  /* 20 of it is the padding of aside */
+  z-index: 1;
+  margin: -20px calc(-1 * var(--edge)) 8px;
+  padding: 20px var(--edge) 12px;
+  background: var(--wall-dark);
 }
 
 .buttons button {
@@ -613,6 +817,11 @@ aside h2 {
   text-wrap: balance;
 }
 
+#work-title.long {
+  font-size: 24px;
+  line-height: 1.15;
+}
+
 aside p {
   margin: 0 0 12px;
   color: var(--text-soft);
@@ -631,6 +840,7 @@ dt {
 }
 
 dd {
+  white-space: pre-line;  /* a size often has a line per part (mount, frame…) */
   margin: 2px 0 12px;
   font-size: 15px;
   overflow-wrap: anywhere;
@@ -652,6 +862,11 @@ dd {
   transition: transform .3s var(--ease);
 }
 
+#other-views button[aria-current=true] {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+
 #other-views button:hover {
   transform: translateY(-2px);
 }
@@ -669,7 +884,8 @@ dd {
   align-items: center;
   gap: 6px;
   align-self: flex-start;
-  margin-top: 8px;
+  min-height: 44px;  /* easy to tap */
+  margin-block: -6px;
   font-size: 15px;
   font-weight: 500;
   text-decoration: none;
@@ -705,6 +921,30 @@ dd {
   border-bottom: .5px solid var(--hair);
 }
 
+/* settings: lists sit in white cards like the forms, and everything lines up with the section titles */
+.session-list {
+  padding: 4px 16px;
+  background: #fff;
+  border-radius: 14px;
+}
+
+.session-list li {
+  min-height: 48px;
+}
+
+.session-list li:last-child {
+  border-bottom: 0;
+}
+
+#account-body:not(:has(.mini-grid)) > :is(.session-buttons, .hidden-works, h3 ~ .quiet:not(.add)),
+.mfa > p {
+  padding-inline: 16px;
+}
+
+.mfa > :is(.mfa-key, a) {
+  margin-inline: 16px;
+}
+
 .session-list :is(span.soft, button) {
   flex-shrink: 0;
   white-space: nowrap;  /* "This device" and "Log out" on one line, even on a phone */
@@ -732,7 +972,7 @@ dd {
   font-weight: 500;
 }
 
-#met-link svg {
+:is(#met-link, #full-image) svg {
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
@@ -759,23 +999,48 @@ dd {
 }
 
 .slideshow .buttons {
-  margin-bottom: 8px;
+  position: static;
+  margin: 0;
+  padding: 0;
+  background: none;
+}
+
+.slideshow #work-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  font-size: 24px;
+  line-height: 1.15;
+}
+
+.slideshow :is(aside, #zoom-buttons) {
+  transition: opacity .6s var(--ease);
+}
+
+.slideshow.idle {
+  cursor: none;
+}
+
+/* not while the keyboard is on one of its buttons */
+.slideshow.idle :is(aside, #zoom-buttons):not(:has(:focus-visible)) {
+  opacity: 0;
 }
 
 .slideshow aside p {
   margin: 0;
 }
 
-.slideshow #work-facts,
-.slideshow #other-views,
-.slideshow #met-link {
+/* only the buttons, the title and the maker */
+.slideshow aside > :not(.buttons, #work-title, #work-maker) {
   display: none;
 }
 
 /* ========== SMALL SCREENS ========== */
 @media (max-width: 800px) {
-  header {
-    position: static;
+  /* first in the sliding row: it decides what you see, so its state stays visible */
+  #highlights {
+    order: -1;
   }
 
   /* touch screens keep 44px targets */
@@ -783,15 +1048,51 @@ dd {
     min-height: 44px;
   }
 
-  select {
-    flex: 1 1 140px;
-    max-width: none;
-  }
-
   .frame {
     height: 260px;
   }
 
+  .slideshow #zoom-buttons {
+    display: none;  /* the caption needs the room; pinch still zooms */
+  }
+}
+
+/* small, or a phone on its side: the bar makes room for the art (app.js adds .away as you scroll down) */
+@media (max-width: 800px), (max-height: 500px) {
+  header {
+    transition: transform .35s var(--ease);
+  }
+
+  header.away:not(:focus-within) {
+    transform: translateY(-100%);
+  }
+}
+
+@media (pointer: coarse) {
+  /* a finger needs 44px, on a tablet too */
+  header :is(input, select, button) {
+    min-height: 44px;
+  }
+
+  /* an iPhone zooms the whole page in when you tap a field with smaller text, and stays zoomed */
+  header :is(input, select) {
+    font-size: 16px;
+  }
+}
+
+#search:placeholder-shown {
+  text-overflow: ellipsis;
+}
+
+/* very small, or zoomed in a lot: the viewer's buttons still fit on one line */
+@media (max-width: 350px) {
+  aside {
+    --edge: 16px;
+  }
+}
+
+/* phone or tablet held upright: the picture above its text; a phone on its side keeps them side by side */
+@media (max-width: 1024px) and (orientation: portrait), (max-width: 500px) {
   #viewer-layout {
     grid-template-columns: minmax(0, 1fr);
     grid-template-rows: 55% 45%;
@@ -802,22 +1103,22 @@ dd {
   }
 }
 
-/* phones: the three buttons share one row */
-@media (max-width: 480px) {
-  header button {
-    flex: 1 1 auto;
-    justify-content: center;
-    padding-inline: 12px;
+@media (min-width: 501px) and (max-width: 800px) and (orientation: landscape) {
+  #viewer-layout:not(.slideshow) {
+    grid-template-columns: minmax(0, 1fr) 336px;  /* the buttons on one line */
   }
+}
 
-  header button:not(#highlights) svg {
-    display: none;
+/* zoomed in to 400%: hardly any height, so the buttons scroll away with the text */
+@media (max-height: 300px) {
+  aside .buttons {
+    position: static;
   }
 }
 
 /* ========== PEOPLE WHO TURN ANIMATIONS OFF ========== */
 @media (prefers-reduced-motion: reduce) {
-  * {
+  *, ::before, ::after {
     transition: none !important;
     animation: none !important;
   }
@@ -826,7 +1127,17 @@ dd {
 /* ========== WINDOWS HIGH CONTRAST ========== */
 /* it drops background colours, and our controls have no border: without this they'd be bare text */
 @media (forced-colors: active) {
-  input, select, button, textarea { border: 1px solid; }
+  input, select, button:not(.quiet) { border: 1px solid; }
+  textarea { border: 1px solid !important; }
+  #account-body * { border-image: none !important; }  /* the petrol band is the one colour it doesn't drop */
+  button.quiet { text-decoration: underline; }
+
+  /* what's on or chosen: only its colour said so */
+  button:is([aria-pressed=true], [aria-current=true]) {
+    forced-color-adjust: none;
+    background: SelectedItem !important;
+    color: SelectedItemText !important;
+  }
 }
 
 /* ========== 4. ACCOUNT ========== */
@@ -835,11 +1146,24 @@ dd {
   --red: #d70015;  /* 5.6:1 on white */
   overflow-y: auto;
   background: var(--wall-dark);
+  /* closing: it fades out instead of vanishing (browsers without allow-discrete just close it) */
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity .22s var(--ease), overlay .22s allow-discrete, display .22s allow-discrete;
+}
+
+#account[open] {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+#account::backdrop {
+  background: none;
 }
 
 /* profile page: a petrol band like the gallery name, the avatar sits on its edge */
 #account:has(.profile-head) {
-  background: linear-gradient(var(--blue) 144px, var(--wall-dark) 0) local;
+  background: linear-gradient(var(--blue) 144px, var(--wall-dark) 0) local var(--wall-dark);  /* the colour too: high contrast drops the gradient, and the wall showed through */
 }
 
 #account-body:has(> .profile-head) {
@@ -901,6 +1225,12 @@ dd {
 #account-body > :nth-child(4) { animation-delay: .12s; }
 #account-body > :nth-child(n+5) { animation-delay: .16s; }
 
+/* the same page again, after a change: no entrance */
+#account-body.again > *,
+#account-body.again .mini {
+  animation: none;
+}
+
 @keyframes rise {
   from {
     opacity: 0;
@@ -912,6 +1242,24 @@ dd {
   max-width: 720px;
   margin: 0 auto;
   padding: 48px var(--side) 64px;
+}
+
+/* "← Your profile" isn't squeezed under the museum's name */
+@media (max-width: 800px) {
+  #account-body:has(> .quiet:first-child) {
+    padding-top: 64px;
+  }
+}
+
+/* only a message (not here, did not load): in the middle, like the wall's "Nothing found" */
+#account-body:has(> h2:first-child) {
+  padding-top: 160px;
+  text-align: center;
+}
+
+/* it only takes the focus so that Tab goes on from there: nothing to press */
+#account-body h2:focus {
+  outline: none;
 }
 
 #account-body > p:empty {
@@ -1015,9 +1363,9 @@ button.danger {
   box-shadow: 0 0 0 5px var(--wall-dark), 0 12px 32px -14px #1d1d1f80;
 }
 
-/* no picture yet: a grey silhouette */
+/* no picture yet: a grey silhouette (as content, not background: the browser outlines an empty picture) */
 .avatar:not([src]) {
-  background: var(--wall-light) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23aeaeb2'%3E%3Ccircle cx='12' cy='9' r='4'/%3E%3Cpath d='M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7z'/%3E%3C/svg%3E") 50% 70% / 70% no-repeat;
+  content: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-5.1 -7.2 34.3 34.3' fill='%23aeaeb2'%3E%3Ccircle cx='12' cy='9' r='4'/%3E%3Cpath d='M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7z'/%3E%3C/svg%3E");
 }
 
 .profile-head p {
@@ -1173,6 +1521,7 @@ button.danger {
   background: var(--fill);
   font: 600 17px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
   letter-spacing: .04em;
+  -webkit-user-select: all;
   user-select: all;  /* one click selects the whole key, to copy it */
 }
 
@@ -1212,23 +1561,37 @@ button.danger {
   resize: vertical;
 }
 
-.field input[type=file] {
-  padding: 8px;
-  color: var(--text-soft);
-  font-size: 15px;
+/* your picture: the face and a button; the real file input stays, invisible, for keyboards and screen readers */
+.pick {
+  justify-items: start;
 }
 
-.field ::file-selector-button {
-  margin-right: 12px;
-  padding: 6px 14px;
-  border: 0;
+.pick input {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  padding: 0;
+  opacity: 0;
+}
+
+.pick span {
+  padding: 8px 18px;
   border-radius: 999px;
-  background: #fff;
-  box-shadow: inset 0 0 0 .5px var(--hair);
+  background: var(--fill);
   color: var(--text);
-  font: inherit;
-  font-weight: 500;
+  font-size: 15px;
   cursor: pointer;
+  transition: background-color .3s var(--ease);
+}
+
+.pick span:hover {
+  background: var(--fill-hover);
+}
+
+.pick:focus-within span {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
 }
 
 /* the main button of a form: petrol, like switched-on buttons in the bar */
@@ -1266,17 +1629,18 @@ button.danger {
 /* --- one collection --- */
 /* everything above the grid sits on a full-width petrol band (border-image paints past the column) */
 #account-body:has(> .mini-grid) {
-  max-width: 1080px;
+  max-width: max(1080px, 72vw);  /* a very wide screen gets more columns, like the main wall */
   padding-top: 72px;
 }
 
 #account:has(.mini-grid) {
-  background: linear-gradient(var(--blue) 72px, var(--wall-dark) 0) local;
+  /* its own 72px picture: one gradient as tall as a long page leaves a light line at its edge */
+  background: linear-gradient(var(--blue), var(--blue)) 0 0 / 100% 72px no-repeat local, var(--wall-dark);
 }
 
 #account-body:has(> .mini-grid) > :not(.mini-grid, .mini-grid ~ *) {
   margin: 0;
-  color: #ffffffcc;
+  color: #ffffffd9;
   border-image: conic-gradient(var(--blue) 0 0) fill 0 // 0 100vmax;
 }
 
@@ -1284,7 +1648,7 @@ button.danger {
   outline-color: #fff;
 }
 
-#account-body:has(> .mini-grid) > h2 {
+#account #account-body:has(> .mini-grid) > h2 {
   padding-top: 4px;
   color: #fff;
   font-size: clamp(40px, 5vw, 56px);
@@ -1295,16 +1659,13 @@ button.danger {
   padding-top: 8px;
 }
 
-/* a gallery wall: whole works, never cropped, in columns like a salon hang */
+/* a gallery wall: whole works, never cropped, like the main grid */
 .mini-grid {
-  columns: 240px;
-  column-gap: 32px;
   padding-top: 40px;
   border-image: linear-gradient(var(--blue) 120px, #0000 0) fill 0 // 0 100vmax;
 }
 
 .mini-grid > p {
-  column-span: all;
   margin: 0;
   padding: 48px 24px;
   text-align: center;
@@ -1314,9 +1675,19 @@ button.danger {
 
 .mini {
   position: relative;
-  margin: 0 0 40px;
-  break-inside: avoid;
+  align-self: start;
+  margin: 0;
   animation: rise .6s var(--ease) both;
+}
+
+/* a long wall: the browser skips the cards far off screen. The margin keeps their shadows whole
+   (Safari doesn't know it: there, nothing is skipped). app.js says how tall a skipped card is. */
+@supports (overflow-clip-margin: 1px) {
+  .work,
+  .mini {
+    content-visibility: auto;
+    overflow-clip-margin: 48px;
+  }
 }
 
 .mini:nth-child(2) { animation-delay: .06s; }
@@ -1340,6 +1711,8 @@ button.danger {
 
 /* the link to the picture is still on its way: a breathing plate, alt text hidden */
 .mini img:not([src]) {
+  /* an empty picture: without it Chrome draws its broken-image icon in the corner */
+  content: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg'/%3E") / attr(alt);
   aspect-ratio: 4 / 5;
   color: transparent;
   background: var(--wall-light);
@@ -1365,9 +1738,7 @@ button.danger {
   color: var(--text);
   font-size: 13px;
   font-weight: 600;
-  background: var(--glass);
-  backdrop-filter: blur(16px) saturate(1.4);
-  -webkit-backdrop-filter: blur(16px) saturate(1.4);
+  background: #fffffff0;  /* nearly solid: red text must stay readable over a dark picture. No blur: 400 works had 1,200 */
   box-shadow: inset 0 0 0 .5px var(--hair);
 }
 
@@ -1377,29 +1748,30 @@ button.danger {
 }
 
 /* --- "Save" in the viewer --- */
-#save-box {
+#save-box,
+#new-collection {
   display: flex;
   gap: 8px;
   margin: 16px 0;
 }
 
-#save-box[hidden] {
+:is(#save-box, #new-collection)[hidden] {
   display: none;
 }
 
-#save-box select {
+:is(#save-box select, #new-name) {
   flex: 1;
   min-width: 0;
 }
 
-#save {
+:is(#save, #new-collection button) {
   padding-inline: 20px;
   background: var(--blue);
   color: #fff;
   font-weight: 600;
 }
 
-#save:hover {
+:is(#save, #new-collection button):hover {
   background: #0b3d58;
 }
 
@@ -1431,9 +1803,13 @@ button.open-work:hover img {
   filter: brightness(.92);
 }
 
-.stack button.danger {
+.stack > button.danger:not(.quiet) {
   color: #fff;
   background: #c00;
+}
+
+.stack > button.danger:not(.quiet):hover {
+  background: #a00000;
 }
 
 /* feed: why a work is in your feed */
@@ -1447,7 +1823,35 @@ button.open-work:hover img {
   margin: -4px 0 0;
 }
 
-#work-reason:empty {
+/* the makers are links in the middle of a line, each kept with its comma */
+#work-maker .comma {
+  color: var(--text-soft);
+}
+
+#work-maker .quiet {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  text-align: left;
+  white-space: normal;
+}
+
+dd.chips {
+  margin-block: 8px 14px;
+}
+
+dd .chip {
+  font-size: 13px;
+  min-height: 32px;
+  padding: 4px 12px;
+}
+
+#work-original {
+  margin: 0;
+  color: var(--text);
+}
+
+:is(#work-original, #work-maker, #work-reason):empty {
   display: none;
 }
 
@@ -1598,7 +2002,7 @@ button.quiet.add {
 .avatar.preview {
   width: 72px;
   height: 72px;
-  margin-bottom: 6px;
+  margin-bottom: 2px;
   box-shadow: none;
 }
 
@@ -1685,8 +2089,7 @@ button.quiet.add {
   transition: border-color .2s var(--ease), background-color .2s var(--ease);
 }
 
-.dropzone:hover,
-.dropzone.over {
+.dropzone:hover {
   border-color: var(--accent);
   background: #f5f9ff;
 }
@@ -1694,6 +2097,22 @@ button.quiet.add {
 .dropzone:focus-within {
   outline: 3px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* a file held over the page: let go anywhere */
+#account-body.dropping::after {
+  content: "Drop to add to this collection";
+  position: fixed;
+  z-index: 2;
+  inset: 12px;
+  display: grid;
+  place-items: center;
+  color: var(--blue);
+  font: 600 32px/1.1 var(--serif);
+  background: #ffffffd9;
+  border: 3px dashed var(--accent);
+  border-radius: 22px;
+  pointer-events: none;
 }
 
 /* the real file input stays, invisible, for keyboards and screen readers */
@@ -1731,7 +2150,7 @@ button.quiet.add {
 }
 
 /* viewer: a picture you uploaded has no Met page and nothing to save */
-#viewer-layout.picture :is(#save-box, #met-link, #full-image, #hide, #share-work, #login-to-save) {
+#viewer-layout.picture :is(#save-box, #new-collection, #met-link, #full-image, #hide, #share-work, #login-to-save) {
   display: none;
 }
 
@@ -1761,6 +2180,14 @@ button.quiet.add {
   box-shadow: 0 12px 32px -12px #00000080;
   transform: translateX(-50%);
   animation: toast-in .35s var(--ease);
+}
+
+/* in the viewer: under the picture, above the zoom buttons */
+@media (min-width: 801px) {
+  #viewer-layout:not(.slideshow) ~ .toast {
+    left: calc((100% - 360px) / 2);
+    bottom: 84px;
+  }
 }
 
 .toast:not(:has(button)) {
@@ -1811,9 +2238,22 @@ button.quiet.add {
   color: var(--red);
 }
 
+/* phone or tablet: on the left, or the page's close button covers "Remove" as it scrolls by */
+@media (max-width: 600px), (hover: none) {
+  .mini .mini-tools {
+    right: auto;
+    left: 10px;
+  }
+}
+
 @media (hover: none) {
   .mini .mini-tools {
     opacity: 1;
+  }
+
+  .mini .mini-tools button {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 
@@ -1862,9 +2302,89 @@ button.quiet.add {
   overflow-wrap: anywhere;
 }
 
+/* logged in or not? "Log in" must not flash at someone who is */
+#account-button.asking {
+  color: transparent;
+}
+
 #account-button {
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+
+/* ========== 5. ON PAPER ========== */
+/* only the art and its text: no buttons, no pages under the one you're on */
+@media print {
+  * {
+    box-shadow: none !important;  /* a PDF turns them into grey boxes */
+  }
+
+  h1,
+  h1 + p {
+    color: #1d1d1f !important;
+  }
+
+  body:has(dialog[open]) > :not(dialog[open]),
+  body:has(#viewer[open]) > #account,
+  #account::before, #account::after,
+  header, #skip, #message, #zoom-buttons, #detail-status, #save-box, #new-collection, #login-to-save, #hide,
+  #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
+  .collection-actions, .profile-actions, .quiet.add, .hint, #account-close {
+    display: none !important;
+  }
+
+  dialog[open] {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 100%;
+    max-width: none;
+    height: auto;
+    max-height: none;
+    overflow: visible;
+    background: #fff !important;
+  }
+
+  #viewer-layout,
+  #stage {
+    display: block !important;
+    height: auto;
+    padding: 0;
+    overflow: visible;
+    background: none;
+  }
+
+  #big-image {
+    position: static;
+    width: auto;
+    max-width: 100%;
+    height: auto;
+    max-height: 11cm;
+    margin: 0 auto;
+    transform: none !important;
+  }
+
+  aside {
+    padding: 24px 0 0 !important;
+    overflow: visible;
+    box-shadow: none;
+  }
+
+  #account-body,
+  #account-body * {
+    color: #1d1d1f !important;  /* the blue band stays on the screen */
+    border-image: none !important;
+    animation: none !important;
+  }
+
+  .work, .mini, dd {
+    break-inside: avoid;
+  }
+
+  .work,
+  .mini {
+    content-visibility: visible;
+  }
 }

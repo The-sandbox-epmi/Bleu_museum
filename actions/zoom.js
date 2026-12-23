@@ -43,7 +43,13 @@ function isZoomed() {
 
 function resetZoom() {
   zoom = 1;
+  pinchAt = null;              // a new picture: a pinch that never said it ended doesn't count any more
   drawZoom();
+}
+
+// a drag, a pinch or a swipe (app.js) is going on
+function handOnPicture() {
+  return Boolean(drag || pinchAt || swipe?.way);
 }
 
 // Zoom so that the point under the mouse stays in place.
@@ -119,8 +125,11 @@ stage.addEventListener('gesturechange', event => {
   event.preventDefault();
   pinchTo(zoomBeforePinch * event.scale, pointOf(event));
 });
+// touchcancel: a phone call or a notification took over, and no gestureend comes
+for (const end of ['gestureend', 'touchcancel']) stage.addEventListener(end, () => { pinchAt = null; });
 
 function pinchTo(newZoom, middle) {
+  pinchAt ??= middle;          // the slideshow changed the picture under your fingers
   moveX += middle[0] - pinchAt[0];
   moveY += middle[1] - pinchAt[1];
   pinchAt = middle;
@@ -162,7 +171,7 @@ if (!('GestureEvent' in window)) {
   const lift = event => {
     fingers.delete(event.pointerId);
     if (fingers.size < 2 && pinch) {
-      pinch = null;
+      pinch = pinchAt = null;
       drag = null;             // lift and touch again to move: no jump to where the other finger was
     }
   };

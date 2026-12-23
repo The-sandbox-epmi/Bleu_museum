@@ -6,7 +6,9 @@ your real accounts are never touched. The feed tests read met.db (read-only).
 import base64
 import contextlib
 import csv
+import gzip
 import io
+import itertools
 import http.client
 import json
 import shutil
@@ -111,6 +113,32 @@ class Search(unittest.TestCase):
         ]:
             work = server.as_work({"title": title})
             self.assertEqual((work["title"], work.get("original")), (want, original))
+        self.assertEqual(server.as_work({"title": "", "date": "ca.1796"})["date"], "ca. 1796")
+
+    def test_a_paragraph_explains_each_work(self):
+        def about(**facts):
+            return server.as_work({"title": "x", "department": "Asian Art", **facts})["about"]
+        kylix = about(kind="Kylix fragment; lipped inside", culture="Greek, Attic", date="ca. 500 BCE", y0=-505, y1=-495,
+                      medium="Terracotta", tags="Men, Hercules", department="Greek and Roman Art")
+        self.assertTrue(kylix.startswith("This is a Greek kylix fragment from Attica, the land around Athens, made around 500 BCE. That's about 2,500"))
+        for part in ("A kylix is", "Fired clay", "What to look for: men and Hercules.", "Athens was known"):
+            self.assertIn(part, kylix)
+        self.assertTrue(about(kind="Earrings", culture="Japan", date="19th century").startswith("These are earrings from Japan, made in the 19th century."))
+        self.assertIn("Hiroshige (1797", about(kind="Print", artist="Utagawa Hiroshige"))
+        self.assertNotIn("Hiroshige (1797", about(kind="Print", artist="Utagawa Hiroshige II"))  # someone else
+        self.assertIn("instrument", about(kind="Frame Drum"))  # not a picture frame
+        self.assertNotIn("furniture", about(kind="Table knife"))
+        self.assertNotIn("Lead is", about(kind="Jar", medium="Lead-glazed earthenware"))  # a glaze, not a lead jar
+        self.assertNotIn("Iron is", about(kind="Painting", classification="Paintings", medium="Iron and gold on silk"))
+        self.assertEqual(about(kind=""), "This is a work of art. It's in the Met's Asian Art collection.")
+
+    @needs_met
+    def test_every_work_has_a_clean_paragraph(self):
+        with contextlib.closing(server.connect()) as con:
+            for row in con.execute("SELECT * FROM art WHERE id % 97 = 0"):
+                text = server.as_work(row)["about"]
+                self.assertGreaterEqual(text.count(". "), 1, row["id"])
+                self.assertNotRegex(text, r"None|<|&\w+;|\(\(|\)\)|made made", row["id"])
 
     def test_long_queries_are_cut_to_ten_different_words(self):
         same = server.search({"q": ["e"], "hl": ["0"]})["total"]
@@ -158,6 +186,77 @@ class Build(unittest.TestCase):
         found = lambda q: sorted(w["id"] for w in server.search({"q": [q]})["items"])
         self.assertEqual(found("swords"), [1, 2])
         self.assertEqual(found("as"), [])  # too short to be a plural
+
+    def test_the_department_and_other_spellings_are_found(self):
+        self.build({"Object ID": 1, "Title": "Bowl", "Department": "Egyptian Art"}, {"Object ID": 2, "Title": "Egyptian Court"},
+                   {"Object ID": 3, "Title": "Armor"}, {"Object ID": 4, "Title": "Mask", "Department": "Arts of Africa"})
+        found = lambda q: [w["id"] for w in server.search({"q": [q], "sort": ["best"]})["items"]]
+        self.assertEqual(found("egyptian"), [2, 1])  # the title counts more
+        self.assertEqual(found("egyptian bowl"), [1])
+        self.assertEqual(found("armour"), [3])
+        self.assertEqual(found("african"), [4])
+        accents = "e\u0301"  # é as two characters, as a Mac's file names have it
+        self.assertEqual(server.words_of(f"C{accents}zanne ẹ́rọ̀"), [f"C{accents}zanne", "ẹ́rọ̀"])
+        # a met.db from before: its search has no department, server.py makes it again
+        with contextlib.closing(server.connect()) as con:
+            con.executescript("""DROP TABLE fts; CREATE VIRTUAL TABLE fts USING fts5(title, content='art', content_rowid='id');
+                                 INSERT INTO fts(fts) VALUES ('rebuild')""")
+            server.build_db.index(con)
+        self.assertEqual(found("egyptian"), [2, 1])
+
+    def test_every_mix_of_words_filters_and_order(self):
+        works = [{"Object ID": i, "Title": title, "Department": department, "Object Begin Date": year, "Object End Date": year,
+                  "Object Date": year, "Is Highlight": str(i % 2 == 0)}
+                 for i, (title, department, year) in enumerate(itertools.product(("Cat", "Dog"), ("Asian Art", "Photographs"), (1650, 1889)), 1)]
+        self.build(*works)
+        taste = f'{server.ABOUT_THE_ART} : ("Cat" OR "Dog")'
+        for q, dept, years, hl, (sort, match) in itertools.product(
+                ("", "cat", "cats 1889", "19th century cat", "asian"), ("", "Asian Art"), (("", ""), ("1800", "1900")), ("0", "1"),
+                (("best", None), ("old", None), ("new", None), ("shuffle", None), ("foryou", taste))):
+            with self.subTest(q=q, dept=dept, years=years, hl=hl, sort=sort, match=match):
+                p = {"q": [q], "dept": [dept], "from": [years[0]], "to": [years[1]], "hl": [hl], "sort": [sort]}
+                want = {w["Object ID"] for w in works
+                        if ("cat" not in q or w["Title"] == "Cat") and ("1889" not in q and "19th" not in q or w["Object Date"] == 1889)
+                        and (q != "asian" or w["Department"] == "Asian Art") and (not dept or w["Department"] == dept)
+                        and (not years[0] or w["Object Date"] == 1889) and (hl == "0" or w["Is Highlight"] == "True")}
+                found = server.search(p, match, boost=["Asian Art"] if match else ())
+                self.assertEqual({w["id"] for w in found["items"]}, want)
+                self.assertEqual(found["total"], len(want))
+
+    def test_an_empty_search_says_what_would_find_something(self):
+        self.build({"Object ID": 1, "Title": "Vase", "Department": "Asian Art"}, {"Object ID": 2, "Title": "Vase", "Department": "Asian Art"})
+        wider = lambda q, dept: server.wider({"q": [q], "hl": ["1"], "dept": [dept]})
+        self.assertEqual(wider("vase", "Asian Art"), {"hl": 2})
+        self.assertEqual(wider("vase", "Photographs"), {"all": 2})
+        self.assertEqual(wider("picasso", "Photographs"), {})
+
+    def test_years_and_centuries_are_found(self):
+        dates = [("1889", 1889, 1889), ("19th century", 1800, 1899), ("18th century", 1700, 1800), ("5th century BCE", -500, -401)]
+        self.build(*({"Object ID": i, "Title": "Vase", "Object Date": date, "Object Begin Date": y0, "Object End Date": y1}
+                     for i, (date, y0, y1) in enumerate(dates, 1)))
+        found = lambda q: sorted(w["id"] for w in server.search({"q": [q]})["items"])
+        self.assertEqual(found("vase 1889"), [1])
+        self.assertEqual(found("19th century"), [1, 2])
+        self.assertEqual(found("18th-century vase"), [3])
+        self.assertEqual(found("5th century BC vase"), [4])
+        self.assertEqual(found("5th century B.C.E."), [4])
+        self.assertEqual(found("19th century sword"), [])
+        self.assertEqual(found("0th century"), [])  # nonsense, not a crash
+        self.assertEqual(found("vase XIXe siècle"), [1, 2])
+        self.assertEqual(found("19e siecle"), [1, 2])
+        self.assertEqual(found("Ve siècle av. J.-C."), [4])
+        for roman, n in (("i", 1), ("iv", 4), ("ix", 9), ("xiv", 14), ("xviii", 18), ("xix", 19)):
+            self.assertEqual(server.century_of(f"{roman}e siècle")[1], n * 100)
+
+    def test_french_words_are_found(self):
+        self.build({"Object ID": 1, "Title": "Sword"}, {"Object ID": 2, "Title": "Two swords"}, {"Object ID": 3, "Title": "Black cat", "Culture": "Japan"},
+                   {"Object ID": 4, "Title": "Tissue box"}, {"Object ID": 5, "Title": "Textile"})
+        found = lambda q: sorted(w["id"] for w in server.search({"q": [q]})["items"])
+        self.assertEqual(found("épée"), [1, 2])
+        self.assertEqual(found("Épées"), [1, 2])
+        self.assertEqual(found("e\u0301pe\u0301e"), [1, 2])  # accents that are a character of their own
+        self.assertEqual(found("le chat noir japonais"), [3])
+        self.assertEqual(found("tissue"), [4])  # an English word is only itself
 
     def test_a_rebuild_keeps_the_image_links(self):
         self.build({"Object ID": 1}, {"Object ID": 2})
@@ -426,6 +525,43 @@ class Head(Base):
             self.assertEqual((r.status, r.getheader("X-Content-Type-Options")), (501, "nosniff"))
             self.assertIn("default-src 'self'", r.getheader("Content-Security-Policy"))
             con.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+    def test_our_files_are_compressed_and_private_answers_are_not(self):
+        httpd = server.Server(("127.0.0.1", 0), server.Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+        def get(path, **headers):
+            con = http.client.HTTPConnection(*httpd.server_address, timeout=5)
+            con.request("GET", path, headers=headers)
+            r = con.getresponse()
+            body = r.read()
+            con.close()
+            return r, body
+
+        try:
+            plain, original = get("/app.js")
+            packed, small = get("/app.js", **{"Accept-Encoding": "gzip, br"})
+            self.assertIsNone(plain.getheader("Content-Encoding"))
+            self.assertEqual(packed.getheader("Content-Encoding"), "gzip")
+            self.assertEqual(gzip.decompress(small), original)
+            again, body = get("/app.js", **{"Accept-Encoding": "gzip, br", "If-None-Match": packed.getheader("ETag")})
+            self.assertEqual((again.status, body), (304, b""))
+            icon, picture = get("/icon.png")
+            self.assertEqual((icon.getheader("Content-Type"), picture[:4]), ("image/png", b"\x89PNG"))
+            manifest, text = get("/manifest.json")
+            self.assertEqual((manifest.status, json.loads(text)["start_url"]), (200, "/"))
+            private, _ = get("/api/me", **{"Accept-Encoding": "gzip, br"})  # its size could leak what's in it
+            self.assertIsNone(private.getheader("Content-Encoding"))
+            with mock.patch.object(server, "search", lambda p: {"total": 99, "items": []}), \
+                 mock.patch.object(server, "feed", lambda p, uid: {"total": 99, "items": []}):
+                public, small = get("/api/search?sort=best", **{"Accept-Encoding": "gzip"})  # the same for everyone
+                self.assertEqual(json.loads(gzip.decompress(small))["total"], 99)
+                for sort in ("foryou", "f%6Fryou"):  # yours only
+                    private, _ = get("/api/search?sort=" + sort, **{"Accept-Encoding": "gzip"})
+                    self.assertIsNone(private.getheader("Content-Encoding"))
         finally:
             httpd.shutdown()
             httpd.server_close()
@@ -1310,6 +1446,9 @@ class Feed(Base):
     def test_did_you_mean(self):
         for typed, meant in (("rembrant", "rembrandt"), ("Hokusay wave", "hokusai wave"), ("renior", "renoir"),
                              ("Cézane", "cezanne"), ("portait", "portrait"),
+                             # spelled the way it sounds
+                             ("elefant", "elephant"), ("vaze", "vase"), ("sfinx", "sphinx"), ("rodan", "rodin"),
+                             ("croun", "crown"), ("bote", "boat"),
                              ("vangogh", "van gogh"), ("greatwave", "great wave"), ("ancient greek vase", "greek vase"), ("rembrandt", ""), ("zzzzqq", ""), ("", ""), ('"NEAR( or', "")):
             self.assertEqual(server.did_you_mean(typed), meant, typed)
 
@@ -1326,6 +1465,8 @@ class Feed(Base):
         self.assertEqual(names[0], "Katsushika Hokusai")
         self.assertEqual(sum(n.startswith("Katsushika Hokusai") for n in names), 1)  # variants once
         self.assertIn("Katsushika Hokusai", server.suggest("katsushika hok"))
+        self.assertIn("Leonardo da Vinci", server.suggest("leo"))  # few works, but highlights
+        self.assertEqual([n for n in server.suggest("win") if ", " in n], [])  # one name each, no joint credits
         self.assertEqual(server.suggest("h"), [])
         for typed in ("un", "an", "anonymous british"):  # "no name" placeholders aren't suggested
             self.assertFalse([n for n in server.suggest(typed) if n.split()[0].lower() in ("unknown", "unidentified", "anonymous")])

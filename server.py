@@ -2,6 +2,7 @@
 import difflib
 import errno
 import functools
+import gzip
 import hashlib
 import html
 import json
@@ -26,6 +27,8 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import build_db
 import users_db
+from explain import explain
+from french import in_english
 
 PORT = int(os.environ.get("PORT", 8765))
 # only this computer by default. The lab's attacker VM needs HOST=0.0.0.0 (every network card): then the
@@ -35,8 +38,11 @@ PAGE = 40
 MAX_IDS = 60  # most works one /api/images request may ask for
 FEW = 2  # a search with this many works or less may be a typo ("portait" is on 2)
 # words that say nothing about the art: "the cat" is a search for cat (alone, "a" still searches for a)
-LITTLE_WORDS = set("the a an of and in on to with by for from at s le la les l un une du des de d et".split())
+LITTLE_WORDS = set("the a an of and in on to with by for from at s le la les l un une du des de d et en au aux avec dans sur".split())
+ALSO = {"african": "africa", "armour": "armor", "jewellery": "jewelry", "colour": "color", "grey": "gray"}  # as the Met says it
 MAX_WORDS = 10  # most words one search looks for
+# the feed doesn't look at the department: a taste for "Prints" isn't one for all of Drawings and Prints
+ABOUT_THE_ART = "{title artist culture medium kind classification tags}"
 FEED_TERMS = 8  # how many of your favourite artists/tags/cultures the feed looks for
 FEED_FIELDS = (("artist", 3), ("culture", 2), ("tags", 2), ("classification", 1))  # an artist says most
 TASTE_PER_PAGE = 32  # feed page = 32 works matching your taste...
@@ -48,7 +54,11 @@ FILES = {
     "/style.css": ("style.css", "text/css"),
     "/app.js": ("actions/app.js", "text/javascript"),
     "/zoom.js": ("actions/zoom.js", "text/javascript"),
+    "/icon.png": ("icon.png", "image/png"),
+    "/manifest.json": ("manifest.json", "application/manifest+json"),
 }
+PUBLIC = r"/api/(search|images|suggest|departments|work/\d+|image/\d+)$"  # answers with nothing about you in them
+squeeze = functools.lru_cache(8)(functools.partial(gzip.compress, mtime=0))  # mtime=0: same file, same bytes, same ETag
 slots = threading.Semaphore(10)  # stay polite with the Met API
 pool = ThreadPoolExecutor(10)    # looks up the works of one /api/images request side by side
 fails = {}  # "ip:1.2.3.4" or "user:alice" -> times of recent failed logins
@@ -83,9 +93,32 @@ def num(p, k, default=0):
     return int(param(p, k)) if re.fullmatch(r"-?\d{1,9}", param(p, k)) else default
 
 
+CENTURY = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)[\s-]+century\b(\s*b\.?c\b\.?(?:e\b\.?)?)?")
+SIECLE = re.compile(r"\b(\d{1,2}|[ivx]{1,5})(?:er|e|ème|eme)\s+si[eè]cle\b(\s*av(?:ant|\.)?\s*j\.?\s*-?\s*c\b\.?)?")  # "XIXe siècle"
+
+
+def century_of(text):
+    """The century in a search, as its first and last year, and the rest of the search:
+    "19th century vase" -> (1800, 1900, " vase"). None, None when there is none."""
+    found = CENTURY.search(text) or SIECLE.search(unicodedata.normalize("NFC", text))
+    if not found or found[1].strip("0") == "":
+        return None, None, text
+    text = found.string
+    if found[1].isdecimal():
+        n = int(found[1])
+    else:  # Roman: a smaller letter before a bigger one counts against it (XIX = 10 - 1 + 10)
+        digits = [{"i": 1, "v": 5, "x": 10}[letter] for letter in found[1]]
+        n = sum(-d if d < max(digits[i:]) else d for i, d in enumerate(digits))
+    rest = text[:found.start()] + " " + text[found.end():]
+    return (-n * 100, -n * 100 + 100, rest) if found[2] else (n * 100 - 100, n * 100, rest)
+
+
+WORD = re.compile(r"[\w\u0300-\u036f]+")  # with accents that are a character of their own: "Ẹ́rọ̀nwwọ̀n" is one word
+
+
 def words_of(text):
     """The words to look for: each once, without the little ones (unless there's nothing else)."""
-    typed = list(dict.fromkeys(re.findall(r"\w+", text)))
+    typed = list(dict.fromkeys(WORD.findall(text)))
     return ([w for w in typed if w not in LITTLE_WORDS] or typed)[:MAX_WORDS]
 
 
@@ -96,9 +129,12 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     get = lambda k: param(p, k)
     where, args, join = [], [], ""
     # 10 different words is more than anyone types; 200 cost the server 3 s a search
-    words = words_of(get("q").lower())
-    singular = lambda w: f' OR "{w[:-1]}"' if len(w) > 3 and w.endswith("s") else ""  # "cats" finds "cat" too
-    fts = [" AND ".join(f'("{w}"*{singular(w)})' for w in words)] if words else []
+    start, end, text = century_of(get("q").lower())
+    words = words_of(text)
+    # "cats" finds "cat" too, "armour" finds "armor", and "épée" finds swords
+    also = lambda w: "".join(f' OR "{other}"' for other in (w[:-1] if len(w) > 3 and w.endswith("s") else "", ALSO.get(w),
+                                                            *(form for e in in_english(plain(w)) for form in (e, e + "s"))) if other)
+    fts = [" AND ".join(f'("{w}"*{also(w)})' for w in words)] if words else []
     if match:
         fts.append(match)
     if fts:  # one MATCH per query: the typed words AND the feed's taste
@@ -109,7 +145,7 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
         where.append(f"art.id NOT IN ({','.join('?' * len(skip))})")
         args.extend(skip)
     if get("dept"):
-        where.append("department = ?")
+        where.append("art.department = ?")  # the search index has one too
         args.append(get("dept"))
     if get("from"):
         where.append("y1 >= ?")
@@ -117,6 +153,9 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     if get("to"):
         where.append("y0 < ?")
         args.append(num(p, "to"))
+    if end is not None:
+        where.append("y1 > ? AND y0 < ?")  # "1700–1800" isn't 19th century
+        args += [start, end]
     if get("hl") == "1":
         where.append("highlight = 1")
     cond = "WHERE " + " AND ".join(where) if where else ""
@@ -127,12 +166,12 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     elif sort == "new":
         order = "y1 IS NULL, y1 DESC, art.id"
     elif (sort == "best" and words) or match:
-        # title and artist count most
-        order = "bm25(fts, 8, 8, 3, 1, 3, 1, 2) - highlight * 4, art.id"
+        # title and artist count most, the department least
+        order = "bm25(fts, 8, 8, 3, 1, 3, 1, 2, .5, 2) - highlight * 4, art.id"
         if words and not match:
             # whole words first: "cat" also finds Catherine and catalogues, but cats (or a cat) go before them
             order = "art.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?), " + order
-            order_args = [" AND ".join(f'("{w}" OR "{w}s"{singular(w)})' for w in words)]
+            order_args = [" AND ".join(f'("{w}" OR "{w}s"{also(w)})' for w in words)]
     else:  # shuffle: same seed = same order, so paging works
         order, order_args = "(art.id * ?) % 999983, art.id", [max(1, num(p, "seed", 1))]
 
@@ -162,6 +201,15 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     for item in items:
         item.pop("score", None)
     return {"total": total, "page": PAGE, "items": items}
+
+
+def wider(p):
+    """For a search that found nothing: how many works it finds without "Highlights only" ({"hl": 10}),
+    else without any filter ({"all": 10}), else {}: the button on the page never leads to nothing again."""
+    for name, dropped in ("hl", ["hl"]), ("all", ["hl", "dept", "from", "to"]):
+        if total := search({k: v for k, v in p.items() if k not in dropped}, limit=1)["total"]:
+            return {name: total}
+    return {}
 
 
 def departments():
@@ -207,16 +255,18 @@ def image(oid):
 
 def as_work(row):
     """A row of art for the page. The Met writes 7,857 titles as "original|English": the English one
-    becomes the title, the other goes to "original". ("Nativity | Adoration", with spaces, is a pair.)"""
+    becomes the title, the other goes to "original". ("Nativity | Adoration", with spaces, is a pair.) "about" is the paragraph that explains it."""
     work = dict(row)
     for key in ("title", "date", "medium", "dimensions"):  # 800 have codes for italics: "(&lt;i&gt;Tsuba&lt;/i&gt;)"
         work[key] = re.sub(r"</?(i|em)>", "", html.unescape(work.get(key) or ""), flags=re.I)
+    work["date"] = re.sub(r"\bca\.(?=\w)", "ca. ", work["date"])  # "ca.1796", on 130 works
     parts = [p.strip() for p in re.split(r"\|(?!\s)", work["title"]) if p.strip()]
     if len(parts) > 1:
         title = next((p for p in parts if re.match(r"[ -\u024f]", p)), parts[-1])  # starts in the Latin alphabet
         original = " · ".join(p for p in parts if p != title)
         work["title"] = title.removesuffix(original).strip() or title  # some repeat the original at the end
         work["original"] = original
+    work["about"] = explain(work)
     return work
 
 
@@ -254,20 +304,32 @@ def audited_upload(save, uid, ip, *args):
 
 
 @functools.lru_cache(maxsize=512)
+def plain(text):
+    """Small letters without accents, like the search index."""
+    return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(c))
+
+
 def suggest(text):
-    """Up to 8 artists whose name has these words (the last one may be half typed), most works first.
+    """Up to 8 artists whose name has these words (the last one may be half typed), most works first
+    (a highlight counts for 20: Leonardo da Vinci has 7 works, 3 of them highlights, and goes before Leonardo Marini's 35).
     Name variants ("Katsushika Hokusai" and "Katsushika Hokusai 葛飾北斎") are offered once."""
-    words = re.findall(r"\w+", text.lower())[:5]
+    words = WORD.findall(text.lower())[:5]
     if not words or len(" ".join(words)) < 2:
         return []
     query = "artist : (" + " AND ".join([phrase(w) for w in words[:-1]] + [phrase(words[-1]) + "*"]) + ")"
     with closing(connect()) as con:
-        rows = con.execute("""SELECT a.artist, count(*) AS n FROM fts JOIN art a ON a.id = fts.rowid
+        rows = con.execute("""SELECT a.artist, count(*) + 20 * sum(a.highlight) AS n FROM fts JOIN art a ON a.id = fts.rowid
                               WHERE fts MATCH ? AND a.artist <> ''
                               GROUP BY a.artist ORDER BY n DESC LIMIT 30""", (query,)).fetchall()
+    typed = [plain(w) for w in words]
+
+    def is_meant(name):
+        parts = WORD.findall(plain(name))
+        return all(w in parts for w in typed[:-1]) and any(p.startswith(typed[-1]) for p in parts)
+
     names, seen = [], set()
-    # one person first ("Vincent van Gogh"), joint credits ("Philips Galle, Jan van der Straet…") only to fill up
-    for artist, _ in sorted(rows, key=lambda r: ", " in r[0]):
+    # from a joint credit ("Winslow Homer, Harper's Weekly") only the one you're typing
+    for artist in (name for credit, _ in rows for name in credit.split(", ") if is_meant(name)):
         # "Teisai Hokuba 蹄斎北馬" -> "Teisai Hokuba": the name in another script at the end goes (search finds both)
         name = re.sub(r"\s+[^\u0000-\u024f\s]+$", "", artist) or artist
         if re.match(r"(unknown|unidentified|anonymous)\b", name, re.I):
@@ -286,6 +348,24 @@ def known_words():
         return dict(con.execute("SELECT term, doc FROM temp.words WHERE doc >= 5 AND length(term) > 3").fetchall())
 
 
+def sound(word):
+    """How a word sounds, roughly, for spelling by ear: any vowels are alike, "elefant" = "elephant"."""
+    word = re.sub("c(?=[eiy])", "s", word)  # lace, but cat
+    word = re.sub("(?<=..)e(?=s?$)", "", word)  # a silent e: boat, bote
+    for spelled, heard in (("ph", "f"), ("gh", ""), ("c", "k"), ("q", "k"), ("z", "s")):
+        word = word.replace(spelled, heard)
+    return re.sub(r"(.)\1+", r"\1", re.sub("[aeiouy]+w?", "a", word))  # the w of crown is a vowel too
+
+
+@functools.lru_cache(maxsize=1)
+def known_sounds():
+    """A sound -> the known words that have it."""
+    sounds = {}
+    for word in known_words():
+        sounds.setdefault(sound(word), []).append(word)
+    return sounds
+
+
 def unglued(word):
     """Two words typed as one: "vangogh" -> "van gogh". "" when no cut gives words found side by side."""
     cuts = [f"{word[:i]} {word[i:]}" for i in range(2, min(len(word), 30) - 1)]
@@ -299,9 +379,7 @@ def unglued(word):
 def did_you_mean(text):
     """A search that found (nearly) nothing, with its misspelled words put right ("rembrant" -> "rembrandt").
     "" when there is nothing better to offer."""
-    # without accents, like the search index
-    plain = "".join(c for c in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(c))
-    words = words_of(plain)
+    words = words_of(plain(text))
     known, fixed = known_words(), []
     for word in words:
         if search({"q": [word]}, limit=1)["total"] > FEW:
@@ -310,11 +388,17 @@ def did_you_mean(text):
         if two := unglued(word):
             fixed.append(two)
             continue
-        near = difflib.get_close_matches(word, [w for w in known if abs(len(w) - len(word)) <= 1], 5, 0.8)
-        if not near or not word.isalpha():
+        if not word.isalpha():
             return ""
-        # the closest; two as close: the one on more works ("renior" is Renoir, not senior)
-        fixed.append(max(near, key=lambda w: (difflib.SequenceMatcher(None, w, word).ratio(), known[w])))
+        near = difflib.get_close_matches(word, [w for w in known if abs(len(w) - len(word)) <= 1], 5, 0.8)
+        alike = [w for w in known_sounds().get(sound(word), []) if abs(len(w) - len(word)) <= 2]
+        # how close it is; the same sound counts too ("elefant" is an elephant, not elegant)
+        close = {w: difflib.SequenceMatcher(None, w, word).ratio() + (w in alike) * 0.12 for w in {*near, *alike}}
+        # nearly as close: the one on more works ("renior" is Renoir, not senior)
+        best = max(close, key=lambda w: close[w] + math.log10(known[w]) * 0.02, default="")
+        if close.get(best, 0) < 0.8:
+            return ""
+        fixed.append(best)
     count = lambda some: search({"q": [" ".join(some)]}, limit=1)["total"]
     if fixed != words and count(fixed):
         return " ".join(fixed)
@@ -357,7 +441,7 @@ def rarity(term):
     """How much a term says about taste: rare ("Hokusai") says more than common ("Men").
     0 for a term on 1 work or less: nothing else to recommend with it."""
     with closing(connect()) as con:
-        n = con.execute("SELECT count(*) FROM fts WHERE fts MATCH ?", (phrase(term),)).fetchone()[0]
+        n = con.execute("SELECT count(*) FROM fts WHERE fts MATCH ?", (f"{ABOUT_THE_ART} : {phrase(term)}",)).fetchone()[0]
     return math.log((art_count() + 1) / (n + 1)) if n > 1 else 0
 
 
@@ -453,7 +537,7 @@ def feed(p, uid):
         return search({**p, "sort": ["best"]})
 
     page = max(0, num(p, "offset")) // PAGE
-    mine = search(p, " OR ".join(map(phrase, terms)), skip, favourite_departments(weighted),
+    mine = search(p, f"{ABOUT_THE_ART} : ({' OR '.join(map(phrase, terms))})", skip, favourite_departments(weighted),
                   TASTE_PER_PAGE, page * TASTE_PER_PAGE)
     pages = math.ceil(mine["total"] / TASTE_PER_PAGE)
     # when the matches run out (few teapots match your taste), go on with everything else the search finds.
@@ -606,7 +690,7 @@ class Handler(BaseHTTPRequestHandler):
             users_db.request.ua = (self.headers.get("User-Agent") or "")[:200] or None  # for the audit log
         return ok
 
-    def send_revalidated(self, body, kind, tag):
+    def send_revalidated(self, body, kind, tag, headers=()):
         """The browser keeps a copy but asks every time ("no-cache"); unchanged = a tiny 304, no body."""
         if self.headers.get("If-None-Match") == tag:
             self.send_response(304)
@@ -614,7 +698,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
         else:
-            self.send(200, body, kind, [("ETag", tag), ("Cache-Control", "no-cache")])
+            self.send(200, body, kind, [("ETag", tag), ("Cache-Control", "no-cache"), *headers])
 
     def do_GET(self):
         self.answer(self.get)
@@ -645,7 +729,13 @@ class Handler(BaseHTTPRequestHandler):
             out = route(u, uid)
             if out is not SENT:
                 headers = [("Set-Cookie", self.cookie)] if self.cookie else []
-                self.send(200, json.dumps(out).encode(), headers=headers)
+                body = json.dumps(out).encode()
+                # the Met's data, the same for everyone: 5 to 10 times smaller, felt on a phone. "For you" is private: not that one
+                if re.match(PUBLIC, u.path) and parse_qs(u.query).get("sort") != ["foryou"] \
+                        and "gzip" in self.headers.get("Accept-Encoding", ""):
+                    body = gzip.compress(body, 5)
+                    headers += [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")]
+                self.send(200, body, headers=headers)
         except users_db.Bad as e:
             self.send(e.code, json.dumps({"error": str(e), **e.extra}).encode())
         except (BrokenPipeError, ConnectionResetError):
@@ -667,8 +757,13 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in FILES:
             name, kind = FILES[u.path]
             body = (build_db.ROOT / name).read_bytes()
+            headers = [("Vary", "Accept-Encoding")]
+            # only public things (see PUBLIC too): compressed answers with private data can leak it through their size (BREACH)
+            if "gzip" in self.headers.get("Accept-Encoding", ""):
+                body = squeeze(body)
+                headers.append(("Content-Encoding", "gzip"))
             # an update to app.js or style.css shows at the next reload, never a stale copy
-            self.send_revalidated(body, kind, '"' + hashlib.sha256(body).hexdigest()[:16] + '"')
+            self.send_revalidated(body, kind, '"' + hashlib.sha256(body).hexdigest()[:16] + '"', headers)
             return SENT
         # only names we made ourselves (32 hex + .jpg/.png): no "../" tricks possible
         if m := re.fullmatch(r"/uploads/([0-9a-f]{32})\.(jpg|png)", u.path):
@@ -684,6 +779,9 @@ class Handler(BaseHTTPRequestHandler):
             found = feed(p, uid) if p.get("sort") == ["foryou"] else search(p)
             if found["total"] <= FEW and param(p, "q"):
                 found["meant"] = did_you_mean(param(p, "q")[:200])
+            # (also with no words: a department and an era with nothing in common)
+            if not found["total"] and not found.get("meant"):
+                found["wider"] = wider(p)
             return found
         if u.path == "/api/images":
             text = parse_qs(u.query).get("ids", [""])[0]
@@ -952,6 +1050,10 @@ if __name__ == "__main__":
     if not build_db.DB.exists():
         print("First run: building the database (about 30 s)...")
         build_db.build()
+    with closing(connect()) as con:
+        if "date" not in [column["name"] for column in con.execute("PRAGMA table_info(fts)")]:
+            print("Updating the search (a few seconds, only once)...")  # a met.db made before it had them
+            build_db.index(con)
     users_db.init()
     try:
         server = Server((HOST, PORT), Handler)
@@ -965,7 +1067,8 @@ if __name__ == "__main__":
         tls.load_cert_chain(CERT, KEY)
         # the handshake happens in each request's own thread: a slow one can't stall the others
         server.socket = tls.wrap_socket(server.socket, server_side=True, do_handshake_on_connect=False)
-    print(f"Open {'https' if HTTPS else 'http'}://localhost:{PORT}   (Ctrl+C to stop)")
+    here = "localhost" if HOST in ("127.0.0.1", "0.0.0.0") else HOST  # one address only: localhost doesn't answer then
+    print(f"Open {'https' if HTTPS else 'http'}://{here}:{PORT}   (Ctrl+C to stop)")
     if HOST != "127.0.0.1":
         print(f"Listening on {HOST}: other computers on the network can reach it" + ("" if HTTPS else ", over plain HTTP"))
     try:

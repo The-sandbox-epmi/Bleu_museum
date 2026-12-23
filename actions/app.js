@@ -50,6 +50,8 @@ function $(id) {
   return document.getElementById(id);
 }
 
+$('title-font').media = 'all';  // see index.html: the page is there already, now the titles get their font
+
 function newSeed() {
   return 1 + Math.floor(Math.random() * 900000);
 }
@@ -248,16 +250,24 @@ function makeWall(grid) {
       grid.replaceChildren();
       columns.fill(0);
     },
-    // the cards are in another order now: they glide to their new places
-    reorder() {
+    // the cards are in another order now: they glide to their new places.
+    // held = the one you're moving: the page scrolls with it, so its button stays under your finger
+    // (or the next tap would move the work that took its place)
+    reorder(held) {
       const cards = [...grid.children];
       cards.forEach(card => { card.style.animation = 'none'; });  // moving a card would replay its entrance
       const before = cards.map(card => [card.offsetLeft, card.offsetTop]);
       placeAgain();
+      const page = $('account');
+      const scrolled = page.scrollTop;
+      if (held) page.scrollTop += held.offsetTop - before[cards.indexOf(held)][1];
+      const shift = page.scrollTop - scrolled;
       if (calm.matches) return;
+      const near = top => Math.abs(top - page.scrollTop) < 2 * innerHeight;  // the others: nobody sees them move
       cards.forEach((card, i) => {
+        if (!near(card.offsetTop) && !near(before[i][1] + shift)) return;
         const x = before[i][0] - card.offsetLeft;
-        const y = before[i][1] - card.offsetTop;
+        const y = before[i][1] - card.offsetTop + shift;
         if (x || y) card.animate([{ transform: `translate(${x}px, ${y}px)` }, { transform: 'none' }], { ...FLIGHT, duration: 350 });
       });
     },
@@ -388,6 +398,16 @@ function searchURL() {
 const RETRY_TIME = 5000;  // ms between tries while the server is away
 let retryTimer = null;
 
+// The server is away: say so once, and leave it there through the retries
+const saysDown = () => $('message').textContent.includes(SERVER_DOWN);
+function showDown() {
+  if (saysDown()) return;
+  $('message').replaceChildren(
+    ...(works.length ? [] : [make('h2', '', 'The gallery did not load')]),
+    make('p', '', SERVER_DOWN),
+    make('p', '', 'It carries on by itself when the server is back.'));
+}
+
 async function loadMore() {
   const reachedEnd = offset > 0 && offset >= total;
   if (loading || reachedEnd) return;
@@ -395,7 +415,7 @@ async function loadMore() {
   loading = true;
   const mySearch = searchNumber;
   const isOld = () => mySearch !== searchNumber;
-  $('message').textContent = 'Loading…';
+  if (!saysDown()) $('message').textContent = 'Loading…';
 
   try {
     const page = await getJSON(searchURL(), searchAbort.signal);
@@ -410,17 +430,16 @@ async function loadMore() {
     works.push(...fresh);
     addCards(fresh);
 
-    $('count').textContent = page.taste
-      ? 'For you · because you like ' + page.taste.slice(0, 5).join(', ')
-      : $('sort').value === 'foryou' && !$('search').value.trim()  // nothing to learn from yet: a shuffle, and say how to change that
-        ? (me ? 'For you learns from what you open and save. For now, a shuffle.'
-              : 'Log in, and For you learns what you like. For now, a shuffle.')
+    const learning = $('sort').value === 'foryou' && !page.taste && !$('search').value.trim();  // nothing to learn from yet
+    $('count').textContent = page.taste ? 'For you · because you like ' + page.taste.slice(0, 5).join(', ')
+      : learning ? ''  // explainFeed() says it, where everyone sees it
         : total.toLocaleString() + (total === 1 ? ' work' : ' works');
-    showEnd(page.meant);
+    if (learning && offset === page.page) explainFeed();
+    showEnd(page.meant, page.wider);
   } catch {
     if (!isOld()) {
       if (offset === 0) clearGrid();
-      $('message').textContent = SERVER_DOWN;
+      showDown();
       // try again by itself: restart server.py and the page carries on, no reload or scroll needed
       clearTimeout(retryTimer);
       retryTimer = setTimeout(() => {
@@ -438,28 +457,49 @@ async function loadMore() {
   }
 }
 
+// "For you" with nothing to learn from yet is a shuffle: say how to change that
+async function explainFeed() {
+  if (!me) await refreshMe().catch(() => {});  // the page just opened: it may not know you yet
+  if (me) return toast('For you learns from what you open and save. For now, a shuffle.');
+  toast('Log in, and For you learns what you like. For now, a shuffle.', {
+    label: 'Log in',
+    run: async () => showLogin(() => {  // then back to the feed, now yours
+      $('account').close();
+      newSearch();
+    }),
+  });
+}
+
 // Under the last work: that's all, and a button to see more (instead of telling you which filter to go and change).
 // meant = your search with its spelling put right, when it found (nearly) nothing
-function showEnd(meant) {
+// wider = when it found nothing: how many works there are outside the highlights (hl), or without any filter (all)
+function showEnd(meant, wider = {}) {
   const box = $('message');
   if (offset < total) return box.replaceChildren();
   const highlights = isOn($('highlights')) && $('sort').value !== 'foryou';  // the feed isn't only highlights
-  const filters = $('department').value || $('era').value;
   if (total > 0) {
     // 1,559 highlights out of 260,000 works: "everything" would mislead
     box.replaceChildren(make('p', '', highlights ? 'That’s every highlight.' : 'That’s everything.'));
   } else {
     box.replaceChildren(make('h2', '', 'Nothing found'));
-    if (!meant) box.append(make('p', '', highlights || filters ? 'Not with these filters.' : 'Try another word: a thing, an artist, a place.'));
+    if (!meant) box.append(make('p', '', wider.hl ? 'Not among the highlights.' : wider.all ? 'Not with these filters.'
+      : 'The Met’s free collection doesn’t have it. Try another word: a thing, an artist, a place.'));
   }
   if (meant) {
     box.append(widenButton(`Did you mean “${meant}”?`, () => { $('search').value = meant; }));
     if (total === 0) return;  // the right spelling first; other filters are the next step, if it needs one
   }
-  if (highlights) box.append(widenButton('Search the whole collection', () => { $('highlights').ariaPressed = 'false'; }));
-  else if (total === 0 && filters) {
-    box.append(widenButton('Search every department and era', () => { $('department').value = $('era').value = ''; }));
-  } else if (total === 0) {
+  const see = count => `See ${count.toLocaleString()} ${count === 1 ? 'work' : 'works'} `;
+  if (total > 0) {
+    if (highlights) box.append(widenButton('Search the whole collection', () => { $('highlights').ariaPressed = 'false'; }));
+  } else if (wider.hl) {
+    box.append(widenButton(see(wider.hl) + 'outside the highlights', () => { $('highlights').ariaPressed = 'false'; }));
+  } else if (wider.all) {
+    box.append(widenButton(see(wider.all) + 'without the filters', () => {
+      $('highlights').ariaPressed = 'false';
+      $('department').value = $('era').value = '';
+    }));
+  } else {
     box.append(widenButton('Clear the search', () => { $('search').value = ''; }));
   }
 }
@@ -583,6 +623,11 @@ async function openWork(position, thumbnail) {
   // The user moved on while we were waiting.
   const movedOn = () => current !== position || shown()[position] !== work || !$('viewer').open;
 
+  // a slow answer: say so, or an empty (or faded) stage looks broken. Fast ones never show it
+  const slow = setTimeout(() => {
+    if (!movedOn() && $('big-image').classList.contains('changing')) $('detail-status').textContent ||= 'Loading the picture…';
+  }, 800);
+
   let images, ready;
   while (!ready) {
     try {
@@ -601,6 +646,7 @@ async function openWork(position, thumbnail) {
     }
     if (movedOn()) return;
   }
+  clearTimeout(slow);
   $('detail-status').textContent = '';
 
   if (!images.small) {
@@ -646,6 +692,9 @@ function showText(work) {
     $('work-maker').append(...(i ? [' ', box] : [box]));
   }
   $('work-reason').textContent = work.reason || '';  // feed: why it's here
+  $('work-about').textContent = (work.about || '').replace(/–/g, '–\u2060');  // a paragraph that explains it (explain.py)
+  hush();
+  $('listen').hidden = !work.about || !window.speechSynthesis;
   $('met-link').href = 'https://www.metmuseum.org/art/collection/search/' + work.id;
 
   const facts = {
@@ -669,6 +718,44 @@ function showText(work) {
   }
   document.querySelector('aside').scrollTop = 0;  // the next work starts at its title
 }
+
+// the paragraph out loud, in the browser's own voice: easier than reading, for some of us
+let speaking = null;
+function hush() {
+  if (!speaking) return;
+  speaking = null;
+  speechSynthesis.cancel();
+  window.CSS?.highlights?.delete('spoken');
+  $('listen').lastChild.textContent = 'Listen';
+}
+
+$('listen').onclick = () => {
+  if (speaking) return hush();
+  // a sentence at a time: Chrome goes quiet in the middle of a long text
+  const text = $('work-about').firstChild;
+  const sentences = [...text.data.matchAll(/\S.*?[.?!](?= |$)/g)].map(({ 0: words, index }) => {
+    const sentence = new SpeechSynthesisUtterance(words.replaceAll('\u2060', ''));
+    sentence.onstart = () => {  // follow along with your eyes
+      if (speaking !== mine || !window.CSS?.highlights) return;
+      const range = new Range();
+      range.setStart(text, index);
+      range.setEnd(text, index + words.length);
+      CSS.highlights.set('spoken', new Highlight(range));
+    };
+    return sentence;
+  });
+  const mine = speaking = sentences;  // also keeps them from being thrown away before they're read
+  const done = () => { if (speaking === mine) hush(); };
+  for (const sentence of sentences) {
+    sentence.lang = 'en-US';
+    sentence.onerror = done;
+    speechSynthesis.speak(sentence);
+  }
+  sentences.at(-1).onend = done;
+  $('listen').lastChild.textContent = 'Stop';
+};
+$('viewer').addEventListener('close', hush);
+addEventListener('pagehide', hush);
 
 // "H. 14 1/4 in. (36 cm); W. 8 in. (20 cm)": one measure per line, and a number never breaks from its fraction
 // or unit, nor "(47 x 109.2 x 54.6 cm)" in the middle
@@ -718,7 +805,9 @@ function showBigImage(work, images) {
 
   const stillHere = () => shown()[current] === work && bigImage.getAttribute('src') === images.small;
   $('detail-status').textContent = 'Loading full detail…';
-  loadPicture(images.large).then(loaded => {
+  loadPicture(images.large).then(async loaded => {
+    // the swap holds the page up for a moment: not while a hand is moving the picture
+    while (handOnPicture() && stillHere()) await new Promise(requestAnimationFrame);
     if (loaded && stillHere()) bigImage.src = images.large;
     if (shown()[current] === work) $('detail-status').textContent = '';
   });
@@ -1044,36 +1133,49 @@ try {
   // storage blocked: lights on
 }
 
-// phones: swipe the picture left for the next work, right for the one before
+// phones: swipe the picture left for the next work, right for the one before, down to close
 // (not while zoomed: then a drag moves the picture; not with a second finger: that's a pinch)
 let swipe = null;
 $('stage').addEventListener('pointerdown', event => {
+  $('viewer').classList.remove('pulled');  // a second finger, mid-pull
   swipe = event.pointerType !== 'mouse' && event.isPrimary && !isZoomed() ? { x: event.clientX, y: event.clientY } : null;
 });
 // the picture follows the finger
 $('stage').addEventListener('pointermove', event => {
   if (!swipe || !event.isPrimary || isZoomed()) return;
   const dx = event.clientX - swipe.x;
-  if (Math.abs(dx) > Math.abs(event.clientY - swipe.y)) $('big-image').style.transform = `translateX(${dx}px)`;
+  const dy = event.clientY - swipe.y;
+  if (Math.hypot(dx, dy) > 8) swipe.way ??= Math.abs(dx) > Math.abs(dy) ? 'sideways' : 'down';  // its first pixels decide
+  if (swipe.way === 'sideways') $('big-image').style.transform = `translateX(${dx}px)`;
+  if (swipe.way === 'down') {
+    $('viewer').classList.add('pulled');
+    $('big-image').style.transform = `translateY(${Math.max(0, dy)}px) scale(${1 - Math.max(0, dy) / 1500})`;
+  }
 });
 // and glides back when it isn't going anywhere
-function springBack() {
+async function springBack() {
   const from = $('big-image').style.transform;
   resetZoom();
-  if (from && !calm.matches) $('big-image').animate([{ transform: from }, { transform: 'none' }], { ...FLIGHT, duration: 300 });
+  if (from && !calm.matches) await ended($('big-image').animate([{ transform: from }, { transform: 'none' }], { ...FLIGHT, duration: 300 }));
+  if (swipe?.way !== 'down') $('viewer').classList.remove('pulled');
 }
 $('stage').addEventListener('pointerup', event => {
   if (!swipe || !event.isPrimary) return;
   const dx = event.clientX - swipe.x;
   const dy = event.clientY - swipe.y;
+  const { way } = swipe;
   swipe = null;
-  if (Math.abs(dx) > 50 && Math.abs(dx) > 2 * Math.abs(dy)) goTo(dx < 0 ? 1 : -1);  // clearly sideways
-  if (!$('big-image').classList.contains('changing')) springBack();  // too short, or no work that way
+  if (way === 'down' && dy > 90) return closeViewer();  // flies to its card from under the finger
+  if (way === 'sideways' && Math.abs(dx) > 50 && Math.abs(dx) > 2 * Math.abs(dy)) goTo(dx < 0 ? 1 : -1);  // clearly sideways
+  if (way === 'down' || !$('big-image').classList.contains('changing')) springBack();  // too short, or no work that way
 });
 $('stage').addEventListener('pointercancel', () => {
   if (swipe) springBack();
   swipe = null;
 });
+
+// iPhones only show :active (a pressed button) on a page that listens to touches
+document.addEventListener('touchstart', () => {}, { passive: true });
 
 // "Skip to the art": focus the first work (not the address: "#grid" would go through route())
 $('skip').onclick = event => {
@@ -1142,14 +1244,78 @@ async function untilItWorks(ask) {
     try {
       return await ask();
     } catch {
-      if (!works.length) $('message').textContent = SERVER_DOWN;
+      if (!works.length) showDown();
       await new Promise(resolve => setTimeout(resolve, RETRY_TIME));
     }
   }
 }
 const departmentsReady = untilItWorks(fillDepartments);
-if (new URLSearchParams(location.search).has('dept')) departmentsReady.then(() => { readSearch(); loadMore(); });
-else loadMore();
+
+// Phones drop a tab in the background and load it again when you come back: same shuffle, same place on the wall.
+// (At the top there's no place to keep: a reload gives a new shuffle.)
+let returning = false;         // still on the way back: nothing worth remembering yet
+const reloaded = performance.getEntriesByType('navigation')[0]?.type !== 'navigate';
+let pagePlace = reloaded ? recall('page') : null;  // how far down the open profile, collection or Settings was
+
+function recall(key) {
+  try {
+    return JSON.parse(sessionStorage.getItem(key));
+  } catch {
+    return null;  // storage blocked: a reload starts at the top
+  }
+}
+
+// where a page starts: at its top, unless it's the one you were on before the reload
+function startOf(hash) {
+  const top = pagePlace?.hash === hash ? pagePlace.top : 0;
+  pagePlace = null;
+  return top;
+}
+
+// Safari scrolls a page that just opened to its X, a frame later: say it again after that
+async function goDown(top) {
+  $('account').scrollTop = top;
+  if (!top) return;
+  for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);
+  if ($('account').scrollTop === 0) $('account').scrollTop = top;
+}
+
+function rememberPlace() {
+  if (document.visibilityState === 'visible' || returning) return;
+  const card = scrollY > innerHeight && [...$('grid').children].find(c => c.getBoundingClientRect().bottom > innerHeight / 3);
+  try {
+    if (!pagePlace) sessionStorage.setItem('page', JSON.stringify({ hash: $('account').open ? pageShown : '', top: $('account').scrollTop }));
+    if (!card) return sessionStorage.removeItem('place');
+    const top = card.getBoundingClientRect().top;
+    sessionStorage.setItem('place', JSON.stringify({ search: location.search, seed, id: card.work.id, top, count: works.length }));
+  } catch { /* storage blocked */ }
+}
+document.addEventListener('visibilitychange', rememberPlace);
+
+async function firstLoad() {
+  const place = recall('place');
+  if (!place || !reloaded || place.search !== location.search) return loadMore();
+
+  returning = true;
+  seed = place.seed;
+  const mySearch = searchNumber;
+  const card = () => [...$('grid').children].find(c => c.work.id === place.id);
+  while (!card() && works.length < place.count && !retryTimer && mySearch === searchNumber) {
+    const before = offset;
+    await loadMore();
+    if (offset === before) break;
+  }
+  if (card() && mySearch === searchNumber && scrollY === 0) {
+    for (let i = 0; i < 4; i++) {  // the cards there get their real height once they're on screen
+      scrollBy(0, card().getBoundingClientRect().top - place.top);
+      await new Promise(requestAnimationFrame);
+    }
+  }
+  returning = false;
+}
+
+if (new URLSearchParams(location.search).has('dept')) departmentsReady.then(() => { readSearch(); firstLoad(); });
+else firstLoad();
 untilItWorks(refreshMe).then(() => $('account').open || route());  // open already: you're logging in, stay there
 
 
@@ -1295,12 +1461,29 @@ function miniAvatar(file) {
   return face;
 }
 
+async function copyText(text) {
+  if (navigator.clipboard) return navigator.clipboard.writeText(text);
+  // your phone, over plain http://<this computer's IP>: browsers keep the clipboard for https. The old way still works
+  const box = make('textarea');
+  box.value = text;
+  box.readOnly = true;  // or the phone's keyboard pops up
+  box.style.cssText = 'position: fixed; top: 0; opacity: 0;';
+  const before = document.activeElement;
+  // in the page on top: nothing outside it can be selected (and Safari doesn't focus a button you tap)
+  ($('viewer').open ? $('viewer') : $('account').open ? $('account') : document.body).append(box);
+  box.select();
+  const copied = document.execCommand('copy');
+  box.remove();
+  before.focus({ preventScroll: true });
+  if (!copied) throw new Error('not copied');
+}
+
 // Copies the link (a function = read it at click time); shows `fallback` (or the link) when there's no clipboard
 function shareButton(link, fallback = link) {
   const share = make('button', '', 'Share');
   share.onclick = async () => {
     try {
-      await navigator.clipboard.writeText(typeof link === 'function' ? link() : link);
+      await copyText(typeof link === 'function' ? link() : link);
       share.textContent = 'Link copied ✓';
     } catch {
       share.textContent = fallback;
@@ -1319,6 +1502,7 @@ function leavePage() {
 
 function openAccount(...parts) {
   leavePage();
+  if ($('account').open && !$('account-body').classList.contains('again')) offerUnsaved();  // on to another page
   pageHash = pageShown = '';  // showPage() writes the new one
   $('account-body').replaceChildren(...parts);
   if (!$('account').open) $('account').showModal();
@@ -1336,7 +1520,7 @@ function showPage(hash, title, ...parts) {
   const again = pageShown === hash && $('account').open;
   $('account-body').classList.toggle('again', again);
   openAccount(...parts);
-  if (!again) $('account').scrollTop = 0;  // a new page starts at its top
+  if (!again) goDown(startOf(hash));
   pageShown = hash;
   go(hash, title);
 }
@@ -1379,6 +1563,13 @@ function notHere(title, why) {
   openAccount(make('h2', '', title), make('p', 'soft', why), back);
 }
 
+// a name, a password or a code: a phone must not capitalize or "correct" it, nor a spell checker send it away
+function asTyped(input) {
+  input.autocapitalize = 'none';
+  input.setAttribute('autocorrect', 'off');
+  input.spellcheck = false;
+}
+
 // A label with an input inside:  field('Name')  ->  { label, input }
 function field(text, type = 'text', value = '') {
   const label = make('label', 'field', text);
@@ -1387,6 +1578,7 @@ function field(text, type = 'text', value = '') {
   if (type !== 'file') input.value = value;
   label.append(input);
   if (type === 'password') {
+    asTyped(input);         // "Show" makes it a normal text field
     input.required = true;  // an empty try would only count as a wrong password
     // see what you typed (a typo in a password is invisible otherwise)
     const eye = make('button', 'show-password', 'Show');
@@ -1413,6 +1605,13 @@ function field(text, type = 'text', value = '') {
     label.append(caps);
   }
   return { label, input };
+}
+
+// what the server accepts, said before you try and not after
+function addRule(field, text) {
+  const rule = make('span', '', text);
+  field.label.append(rule);
+  return rule;
 }
 
 // A form that runs action() on submit and shows its error, if any.
@@ -1448,12 +1647,10 @@ function makeForm(title, fields, buttonText, action) {
 
 // then = what to do once you're in (default: your profile)
 function showLogin(then = () => showProfile(me.username)) {
-  setTitle('Log in');
   const name = field('Username');
   const password = field('Password', 'password');
   name.input.autocomplete = 'username';
-  name.input.autocapitalize = 'none';  // phones would make "tester" into "Tester"
-  name.input.spellcheck = false;
+  asTyped(name.input);
   name.input.maxLength = 20;           // the server's limits
   name.input.required = true;
   password.input.maxLength = 200;
@@ -1479,37 +1676,49 @@ function showLogin(then = () => showProfile(me.username)) {
     await refreshMe();
     then();
     // the login before this one: if it wasn't you, someone has your password
-    if (last) toast(`Last login: ${deviceName(last.ua)} · ${last.ip || 'address not recorded'} · ${shortDate(last.time)}`);
+    const before = last ? `Last login: ${deviceName(last.ua)} · ${last.ip || 'address not recorded'} · ${shortDate(last.time)}` : '';
+    // a recovery code (longer than the app's 6 digits) works once: say how many are left, before there are none
+    if (code.input.value.replace(/\W/g, '').length > 6) {
+      toast(`Recovery code used, ${me.recovery_left} left. ${before}`, {
+        label: 'Settings',
+        run: async () => {
+          showSettings();
+          $('account-body').querySelector('.mfa').scrollIntoView({ block: 'center' });
+        },
+      });
+    } else if (before) toast(before);
   };
 
-  const form = makeForm('Log in', [name, password, code], 'Log in', () => enter('/api/login'));
+  let joining = false;
+  const form = makeForm('Log in', [name, password, code], 'Log in', () => enter(joining ? '/api/signup' : '/api/login'));
+  const rules = [addRule(name, '3 to 20 letters, numbers or _'), addRule(password, '8 characters or more')];
 
-  // same fields, other button: make the account instead
-  const signup = make('button', 'quiet', 'New here? Sign up with these');
-  signup.type = 'button';
-  signup.onclick = async () => {
-    if (!form.reportValidity()) return;
-    const error = form.querySelector('.error');
-    try {
-      await enter('/api/signup');
-    } catch (problem) {
-      error.textContent = problem.message;
-    }
+  // the same form makes accounts too: what you typed stays
+  const other = make('button', 'quiet');
+  other.type = 'button';
+  const show = () => {
+    const title = joining ? 'Create an account' : 'Log in';
+    setTitle(title);
+    form.querySelector('h3').textContent = title;
+    form.querySelector('.error').textContent = '';
+    form.querySelector('.error + button').textContent = joining ? 'Sign up' : 'Log in';
+    other.textContent = joining ? 'Have an account? Log in' : 'New here? Create an account';
+    password.input.autocomplete = joining ? 'new-password' : 'current-password';
+    for (const rule of rules) rule.hidden = !joining;
+    forgot.hidden = joining;
+    code.label.hidden = lostPhone.hidden = true;
   };
-  // the phone's number pad can't type a recovery code: switch to letters
-  const lostPhone = make('button', 'quiet', 'Lost your phone? Use a recovery code');
-  lostPhone.type = 'button';
+  other.onclick = () => {
+    joining = !joining;
+    show();
+    (name.input.value ? password : name).input.focus();
+  };
+  const lostPhone = lostPhoneButton(code);
   lostPhone.hidden = true;
-  lostPhone.onclick = () => {
-    code.input.inputMode = 'text';
-    code.input.autocomplete = 'off';
-    code.label.firstChild.textContent = 'Recovery code';
-    lostPhone.hidden = true;
-    code.input.focus();
-  };
   // no email here, so no reset link: say who can help instead of leaving people stuck
   const forgot = make('p', 'soft', 'Forgot your password? Ask whoever runs this server: they can set a new one.');
-  form.append(lostPhone, signup, forgot);
+  form.append(lostPhone, other, forgot);
+  show();
   openAccount(form);
 }
 
@@ -1559,7 +1768,8 @@ function monthYear(sqliteTime) {
 
 // -> "22 Dec, 18:35" (your time zone)
 function shortDate(sqliteTime) {
-  return fromSqlite(sqliteTime).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+  return fromSqlite(sqliteTime).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+    .replaceAll(' ', '\u00a0');  // never "23" on one line and "Dec" on the next
 }
 
 // "A very long title that goes on" -> "A very long title th…"
@@ -1719,6 +1929,7 @@ function editProfileForm(profile) {
   const avatar = field('Avatar', 'file');
   name.input.maxLength = 50;
   bio.input.maxLength = 500;
+  for (const { input } of [name, bio]) input.saved = input.value;  // see offerUnsaved()
   avatar.input.accept = 'image/*';  // cleanPicture turns what the browser can read into JPEG or PNG
 
   // see the new picture before saving it
@@ -1737,6 +1948,7 @@ function editProfileForm(profile) {
 
   const form = makeForm('Edit profile', [name, bio, avatar], 'Save profile', async () => {
     await post('/api/profile', { display_name: name.input.value, bio: bio.input.value });
+    for (const { input } of [name, bio]) input.saved = input.value;
     const file = avatar.input.files[0];
     if (file) await postPicture('/api/avatar', file);
     await refreshMe();
@@ -1792,7 +2004,7 @@ function deleteAccountForm() {
 // "Not interested" works, each with a way back. Folded away: most people never need it.
 function hiddenList() {
   const details = make('details', 'hidden-works');
-  const summary = make('summary', '', 'Works you said "Not interested" to');
+  const summary = make('summary', '', 'Works you said “Not interested” to');
   const list = make('ul');
   details.append(summary, list);
   details.ontoggle = async () => {
@@ -1850,10 +2062,25 @@ function exportButton() {
 // The authenticator app's 6-digit code (the phone's keyboard shows numbers, and can fill it from a text)
 function codeField() {
   const code = field('6-digit code from your authenticator app');
+  asTyped(code.input);
   code.input.inputMode = 'numeric';
   code.input.autocomplete = 'one-time-code';
   code.input.maxLength = 20;  // "123 456", or a recovery code "k3j9-x2pq-7mzt"
   return code;
+}
+
+// The phone's number pad can't type a recovery code: this switches the box to letters
+function lostPhoneButton(code) {
+  const button = make('button', 'quiet', 'Lost your phone? Use a recovery code');
+  button.type = 'button';
+  button.onclick = () => {
+    code.input.inputMode = 'text';
+    code.input.autocomplete = 'off';
+    code.label.firstChild.textContent = 'Recovery code';
+    button.hidden = true;
+    code.input.focus();
+  };
+  return button;
 }
 
 // Two-step login: after the password, a code from an app on your phone. A stolen password isn't enough.
@@ -1886,7 +2113,7 @@ function mfaSection() {
         form.querySelector('.error').textContent = problem.message;
       }
     };
-    form.append(renew);
+    form.append(renew, lostPhoneButton(code));  // a recovery code turns it off too (it can't make new ones)
     const left = make('p', me.recovery_left < 3 ? 'error' : 'soft',  // running out: say it in red
       `${me.recovery_left} recovery code${me.recovery_left === 1 ? '' : 's'} left. Type your password and the app's code below for new ones.`);
     return [make('p', '', 'On: logging in asks for a code from your authenticator app.'), left, form];
@@ -1924,7 +2151,7 @@ function recoveryCard(codes) {
   const copy = make('button', '', 'Copy the codes');
   copy.onclick = async () => {
     try {
-      await navigator.clipboard.writeText(codes.join('\n'));
+      await copyText(codes.join('\n'));
       copy.textContent = 'Copied ✓';
     } catch {
       copy.textContent = 'Select them and copy';  // no clipboard here: the box selects all on click
@@ -2005,8 +2232,9 @@ function activityList() {
 // "Mozilla/5.0 (Macintosh; Intel Mac OS X …) … Chrome/131 Safari/537" -> "Chrome on Mac"
 function deviceName(ua) {
   if (!ua) return 'Unknown browser';
-  const browser = /Edg\//.test(ua) ? 'Edge' : /Firefox\/|FxiOS/.test(ua) ? 'Firefox'
+  const browser = /Edg(iOS|A)?\//.test(ua) ? 'Edge' : /Firefox\/|FxiOS/.test(ua) ? 'Firefox'
     : /Chrome\/|CriOS/.test(ua) ? 'Chrome' : /Safari\//.test(ua) ? 'Safari'
+    : /iPhone.*AppleWebKit/.test(ua) ? 'App'  // opened from the Home Screen icon: it leaves Safari's name out
     : ua.split(/[\s/]/)[0];  // a script: "curl", "python-requests"
   const system = /iPhone|iPad/.test(ua) ? 'iPhone' : /Android/.test(ua) ? 'Android'  // before Mac: iPhones say "like Mac OS X"
     : /Mac OS X/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : /Linux/.test(ua) ? 'Linux' : '';
@@ -2045,6 +2273,8 @@ function logoutButton() {
 
 // --- one collection ---
 
+let editing = false;  // touch screens: are the tools on the works showing?
+
 async function showCollection(id) {
   let collection;
   try {
@@ -2058,7 +2288,9 @@ async function showCollection(id) {
     return notHere('This collection isn’t here', 'It was deleted, or it’s private.');
   }
   if (!collection) return;
-  const place = pageShown === '#collection/' + id && $('account').open ? $('account').scrollTop : 0;  // the same page again
+  const again = pageShown === '#collection/' + id && $('account').open;  // the same page, after a change
+  const place = again ? $('account').scrollTop : startOf('#collection/' + id);
+  editing &&= again;
   // after a change; not if you left during it (a long upload): that would pull you back here
   const reload = async () => {
     if ($('account').open && location.hash === '#collection/' + id) await showCollection(id);
@@ -2105,6 +2337,7 @@ async function showCollection(id) {
 
   // --- the wall ---
   const grid = make('div', 'mini-grid masonry');
+  const touch = matchMedia('(hover: none)').matches;
   miniWatcher.disconnect();  // the last wall's cards are gone
   const cards = everything.map(miniCard);
   if (everything.length === 0) {
@@ -2115,16 +2348,44 @@ async function showCollection(id) {
   }
   const canMove = collection.mine && everything.length > 1;
 
+  // With several columns a moved work can land in another one, and another work under your finger:
+  // quick taps in the same spot go on moving the first
+  let lastMove = null;
+  grid.addEventListener('click', event => {
+    if (!lastMove || !event.detail || lastMove.move.contains(event.target)) return;
+    const { move, x, y, time } = lastMove;
+    lastMove = null;
+    if (event.timeStamp - time > 1000 || Math.hypot(event.clientX - x, event.clientY - y) > 12) return;
+    event.stopPropagation();
+    move.dispatchEvent(new MouseEvent('click', { detail: 1, clientX: x, clientY: y }));
+  }, true);
+  const hint = make('p', 'hint', (touch ? 'Use ← → on a work to change the order.' : 'Drag works to change their order.') +  // touch screens can't drag
+    ' The first one is the cover.');
+
+  // a mouse shows a work's tools as it passes over; a finger can't, and always there they'd hide the art
+  if (touch && collection.mine && everything.length) {
+    const edit = make('button');
+    const show = () => {
+      edit.textContent = editing ? 'Done' : 'Edit';
+      grid.classList.toggle('editing', editing);
+      hint.hidden = !editing;
+    };
+    edit.onclick = () => {
+      editing = !editing;
+      show();
+    };
+    show();
+    actions.append(edit);
+  }
+
   showPage('#collection/' + id, collection.name, owner, make('h2', '', collection.name), make('p', 'bio', collection.description || ''),
               make('p', 'collection-meta', meta.join(' · ')), actions,
-              ...(canMove ? [make('p', 'hint', (matchMedia('(hover: none)').matches  // touch screens can't drag
-                ? 'Use ← → on a work to change the order.' : 'Drag works to change their order.') +
-                ' The first one is the cover.')] : []),
+              ...(canMove ? [hint] : []),
               grid, ...(collection.mine ? [dropZone(id, reload), editCollection(collection, reload)] : []));
   const wall = everything.length ? makeWall(grid) : null;  // now that the page is open: it needs its width
   wall?.add(cards);
   if (canMove) enableDragging(grid, wall, saveOrder);
-  $('account').scrollTop = place;
+  goDown(place);
 
   // the order you see on the wall becomes the order on the server (and in the viewer)
   async function saveOrder() {
@@ -2168,12 +2429,13 @@ async function showCollection(id) {
           const move = make('button', 'quiet', glyph);
           move.setAttribute('aria-label', `${label}: ${image.alt}`);  // every card has these: say which work
           move.title = label;
-          move.onclick = () => {
+          move.onclick = event => {
             const other = step < 0 ? card.previousElementSibling : card.nextElementSibling;
+            if (event.detail) lastMove = { move, x: event.clientX, y: event.clientY, time: event.timeStamp };  // not the keyboard
             if (!other?.classList.contains('mini')) return;
             if (step < 0) other.before(card);
             else other.after(card);
-            wall.reorder();
+            wall.reorder(card);
             move.focus();
             saveOrder();
           };
@@ -2302,6 +2564,11 @@ function dropZone(id, reload) {
     }
     await reload();
     const added = list.length - failed.length;
+    // they go at the end: show the first one, or they'd be out of sight under the last work
+    if (added && $('account').open && pageShown === '#collection/' + id) {
+      for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);  // the cards have their real height then
+      [...$('account-body').querySelectorAll('.mini')].at(-added)?.scrollIntoView({ block: 'center' });
+    }
     toast([added ? plural(added, 'picture') + ' added' : '', ...failed].filter(Boolean).join(' · '));
   };
   let queue = Promise.resolve();  // more files while the first ones go up: after them
@@ -2347,6 +2614,7 @@ function editCollection(collection, reload) {
   name.input.maxLength = 60;
   name.input.required = true;
   description.input.maxLength = 300;
+  for (const { input } of [name, description]) input.saved = input.value;  // see offerUnsaved()
   const form = makeForm('', [name, description, isPublic], 'Save changes', async () => {  // the summary is its title
     await post(`/api/collections/${collection.id}/edit`, {
       name: name.input.value, description: description.input.value, public: isPublic.input.checked,
@@ -2420,7 +2688,11 @@ $('save-to').onchange = () => {
 function askName(on) {
   $('new-collection').hidden = !on;
   $('save-box').hidden = on || !me;
-  if (on) $('new-name').focus();
+  if (!on) return;
+  // the first one ever: a name is ready, so saving is one tap (typing replaces it)
+  if (!me.collections.length) $('new-name').value ||= 'Favorites';
+  $('new-name').focus();
+  $('new-name').select();
 }
 
 function closeName() {
@@ -2516,17 +2788,29 @@ function logInAgain() {
 }
 
 let stayHere = false;          // the viewer closes to go somewhere else, not Back
-// logged out in the viewer: log in, then come straight back to this work, ready to save it
+// logged out in the viewer: log in (or change your mind), then come straight back to this work,
+// with the collection it was in still under it
 $('login-to-save').onclick = () => {
   const list = viewing;
   const position = current;
-  stayHere = true;  // stay at this address: going Back would close the login page
-  $('viewer').close();
-  showLogin(() => {
+  const collection = $('account').open && pageShown.match(/^#collection\/(\d+)$/);
+  let isBack = false;
+  const back = async () => {
+    if (isBack) return;
+    isBack = true;
+    if (collection) {
+      await showCollection(Number(collection[1]));
+      return $('account-body').querySelectorAll('.open-work')[position]?.click();
+    }
     $('account').close();
     viewing = list;
     openWork(position);
-  });
+  };
+  stayHere = true;  // stay at this address: going Back would close the login page
+  $('viewer').close();
+  showLogin(back);
+  // (pageShown: the browser's Back already took you to another page)
+  $('account').addEventListener('close', () => pageShown || back(), { once: true });
 };
 
 // "Not interested": the feed hides this work and leans away from its artist and tags
@@ -2551,11 +2835,31 @@ $('hide').onclick = async () => {
 
 $('account-button').onclick = () => (me ? showProfile(me.username) : showLogin());
 $('account-close').onclick = () => $('account').close();
+
+// you left a page with text you typed and didn't save: a way back to it
+function offerUnsaved() {
+  const typed = [...$('account-body').querySelectorAll('input, textarea')].find(input => 'saved' in input && input.value !== input.saved);
+  if (!typed || !me) return;
+  const [hash, title, owner] = [pageShown, document.title.replace(' · Bleu Museum', ''), me.username];
+  const parts = [...$('account-body').children];
+  toast('Your changes weren’t saved', {
+    label: 'Go back',
+    run: async () => {
+      if (me?.username !== owner) return;  // someone else's account now
+      showPage(hash, title, ...parts);
+      for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);  // after Safari's scroll, see goDown()
+      typed.scrollIntoView({ block: 'center' });
+      typed.focus({ preventScroll: true });
+    },
+  });
+}
 // closing the account page: the address goes back to the plain gallery
 $('account').addEventListener('close', () => {
+  if ($('account').open) return;  // open again already: that page has the address and the tab now
   leavePage();
   pageHash = '';
   if ($('viewer').open) return;  // opening a work from a collection: the viewer has the address and the tab now
+  offerUnsaved();
   if (location.hash) history.pushState(null, '', location.pathname + location.search);
   setTitle();
 });

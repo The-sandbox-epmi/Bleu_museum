@@ -1,6 +1,7 @@
 /* ========== COLORS (change the look here) ========== */
 :root {
   color-scheme: light;
+  --panel: max(360px, min(22.5rem, 45vw));  /* text beside a work: wider with bigger letters */
   --wall: #ffffff;       /* page background: white */
   --wall-dark: #f5f5f7;  /* side panel: soft grey */
   --wall-light: #e8e8ed; /* card while its image loads */
@@ -40,7 +41,7 @@ body {
   margin: 0;
   background: var(--wall);
   color: var(--text);
-  font: 17px/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  font: 1.0625rem/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
   overflow-x: clip;
 }
@@ -49,7 +50,9 @@ body {
   background: #0071e333;
 }
 
+/* text sizes are in rem: 1rem is 16px, or what you chose in the settings of your browser */
 html {
+  -webkit-tap-highlight-color: transparent;  /* iPhone: no grey box over what you tap; :active answers instead */
   accent-color: var(--accent);
   caret-color: var(--accent);
   scroll-padding-top: 120px;  /* Tab to a card half under the sticky bar: it scrolls out from under it */
@@ -69,12 +72,12 @@ a {
 
 #brand h1 {
   margin: 0;
-  font: 600 clamp(32px, 4vw, 44px)/1.05 var(--serif);
+  font: 600 clamp(2rem, 4vw, 2.75rem)/1.05 var(--serif);
 }
 
 #brand p {
   margin: 2px 0 0;
-  font-size: 15px;
+  font-size: .9375rem;
   color: #ffffffbf;
 }
 
@@ -187,7 +190,7 @@ header {
 header :is(input, select, button) {
   min-height: 36px;
   padding-block: 4px;
-  font-size: 15px;
+  font-size: .9375rem;
   border-radius: 999px;
   background-color: #fff;
   box-shadow: inset 0 0 0 .5px var(--hair), 0 1px 2px #0000000d;
@@ -243,6 +246,19 @@ header button:active {
 
 header select {
   max-width: 200px;
+}
+
+/* its width once app.js has added the departments: without it, everything beside it jumped at each start */
+#department {
+  width: clamp(161px, 100vw - 214px, 200px);  /* on a phone the next menu shows its edge: the row slides */
+  padding-right: 32px;
+}
+
+/* a department or a period is chosen: tinted, so you see why there are fewer works */
+#filters select:has(option:checked:not([value=""], #sort *)) {
+  color: var(--blue);
+  background-color: #dcebf3;
+  box-shadow: inset 0 0 0 1px #0e4c6e59;
 }
 
 select {
@@ -316,7 +332,7 @@ header option {
 #message {
   min-height: 40px;
   padding: 0 20px 80px;
-  font-size: 15px;
+  font-size: .9375rem;
   text-align: center;
   color: var(--text-soft);
 }
@@ -324,7 +340,7 @@ header option {
 #message h2 {
   margin: 0;
   color: var(--blue);
-  font: 600 32px/1.1 var(--serif);
+  font: 600 2rem/1.1 var(--serif);
 }
 
 #message p {
@@ -420,7 +436,7 @@ header option {
 /* the image failed: say so quietly inside the plate */
 .frame > span {
   margin: auto;
-  font-size: 13px;
+  font-size: .8125rem;
   color: var(--text-soft);
 }
 
@@ -448,6 +464,19 @@ header option {
   transform: translateY(-1px) scale(.99);
 }
 
+@media (hover: none) {
+  /* a phone keeps :hover on what you tapped last: that work would stay lifted */
+  .work:hover:not(:active, :focus-visible) img {
+    transform: none;
+  }
+
+  /* what your finger is on (not the pictures: each scroll starts on one) */
+  button:active:not(.work, .open-work),
+  select:active {
+    opacity: .65;
+  }
+}
+
 .label {
   display: block;
   margin-top: 16px;
@@ -459,7 +488,7 @@ header option {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  font: 600 21px/1.2 var(--serif);
+  font: 600 1.3125rem/1.2 var(--serif);
   margin-bottom: 4px;
 }
 
@@ -469,14 +498,14 @@ header option {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 15px;
+  font-size: .9375rem;
   line-height: 1.4;
   color: var(--text-soft);
 }
 
 /* the date reads as a quieter second line */
 .label span + span {
-  font-size: 13px;
+  font-size: .8125rem;
   font-variant-numeric: tabular-nums;
 }
 
@@ -518,7 +547,7 @@ dialog {
   animation: veil .4s var(--ease);
 }
 
-#viewer.flying #stage {
+#viewer:is(.flying, .pulled) #stage {
   z-index: 1;  /* over the side panel on the way */
   overflow: visible;
 }
@@ -531,6 +560,19 @@ dialog {
 
 #viewer.flying aside {
   animation: appear .4s var(--ease), from-side .5s var(--ease);
+}
+
+/* a finger pulls the picture down to close: the rest makes way */
+:where(#viewer) :where(aside, #zoom-buttons) {  /* :where: the slideshow's slower fade wins */
+  transition: opacity .25s var(--ease);
+}
+
+#viewer.pulled aside {
+  opacity: .3;
+}
+
+#viewer.pulled #zoom-buttons {
+  opacity: 0;
 }
 
 #viewer.leaving {
@@ -575,7 +617,7 @@ dialog {
 
 #viewer-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-columns: minmax(0, 1fr) var(--panel);
   height: 100%;
 }
 
@@ -625,6 +667,23 @@ dialog {
   --hair: #ffffff26;
   --fill: #ffffff1f;
   color: #fff;
+}
+
+/* the slideshow's caption is in the dark room too */
+.lights-off.slideshow aside {
+  --hair: #ffffff26;
+  --fill: #ffffff1f;
+  --fill-hover: #ffffff33;
+  --text: #fff;
+  --text-soft: #ffffffb3;
+  --blue: #fff;
+  --accent-text: #8cc8ff;
+  color: #fff;
+  background: #2c3034d9;
+}
+
+.lights-off.slideshow #play {
+  color: #1d1d1f;  /* its button is white here, like the lights' own */
 }
 
 #zoom-buttons #lights[aria-pressed=true] {
@@ -686,7 +745,7 @@ dialog {
 
 #zoom-level {
   min-width: 72px;
-  font-size: 15px;
+  font-size: .9375rem;
   font-variant-numeric: tabular-nums;
 }
 
@@ -703,7 +762,7 @@ button:is(:disabled, [aria-disabled=true]) {
   align-items: center;
   gap: 8px;
   padding: 6px 14px;
-  font-size: 13px;
+  font-size: .8125rem;
   background: var(--glass);
   backdrop-filter: blur(16px) saturate(1.4);
   -webkit-backdrop-filter: blur(16px) saturate(1.4);
@@ -763,7 +822,7 @@ aside {
   align-items: center;
   gap: 8px;
   padding-inline: 16px;
-  font-size: 15px;
+  font-size: .9375rem;
   font-weight: 500;
   box-shadow: inset 0 0 0 .5px var(--hair);
 }
@@ -812,13 +871,13 @@ aside {
 
 aside h2 {
   margin: 0;
-  font: 600 clamp(28px, 3vw, 36px)/1.08 var(--serif);
+  font: 600 clamp(1.75rem, 3vw, 2.25rem)/1.08 var(--serif);
   color: var(--blue);
   text-wrap: balance;
 }
 
 #work-title.long {
-  font-size: 24px;
+  font-size: 1.5rem;
   line-height: 1.15;
 }
 
@@ -834,7 +893,7 @@ dl {
 
 dt {
   padding-top: 12px;
-  font-size: 13px;
+  font-size: .8125rem;
   color: var(--text-soft);
   border-top: .5px solid var(--hair);
 }
@@ -842,7 +901,7 @@ dt {
 dd {
   white-space: pre-line;  /* a size often has a line per part (mount, frame…) */
   margin: 2px 0 12px;
-  font-size: 15px;
+  font-size: .9375rem;
   overflow-wrap: anywhere;
 }
 
@@ -886,7 +945,7 @@ dd {
   align-self: flex-start;
   min-height: 44px;  /* easy to tap */
   margin-block: -6px;
-  font-size: 15px;
+  font-size: .9375rem;
   font-weight: 500;
   text-decoration: none;
 }
@@ -939,6 +998,7 @@ dd {
 #account-body:not(:has(.mini-grid)) > :is(.session-buttons, .hidden-works, h3 ~ .quiet:not(.add)),
 .mfa > p {
   padding-inline: 16px;
+  text-align: left;  /* a button on two lines would centre them */
 }
 
 .mfa > :is(.mfa-key, a) {
@@ -966,9 +1026,10 @@ dd {
 
 #share-work,
 #login-to-save {
+  flex: none;
   align-self: flex-start;
   min-height: 32px;
-  font-size: 15px;
+  font-size: .9375rem;
   font-weight: 500;
 }
 
@@ -1010,7 +1071,7 @@ dd {
   -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  font-size: 24px;
+  font-size: 1.5rem;
   line-height: 1.15;
 }
 
@@ -1076,7 +1137,7 @@ dd {
 
   /* an iPhone zooms the whole page in when you tap a field with smaller text, and stays zoomed */
   header :is(input, select) {
-    font-size: 16px;
+    font-size: 1rem;
   }
 }
 
@@ -1105,7 +1166,7 @@ dd {
 
 @media (min-width: 501px) and (max-width: 800px) and (orientation: landscape) {
   #viewer-layout:not(.slideshow) {
-    grid-template-columns: minmax(0, 1fr) 336px;  /* the buttons on one line */
+    grid-template-columns: minmax(0, 1fr) max(336px, min(21rem, 50vw));  /* the buttons on one line */
   }
 }
 
@@ -1145,11 +1206,19 @@ dd {
 #account {
   --red: #d70015;  /* 5.6:1 on white */
   overflow-y: auto;
+  overscroll-behavior: contain;  /* at its end, the gallery behind doesn't scroll on */
   background: var(--wall-dark);
   /* closing: it fades out instead of vanishing (browsers without allow-discrete just close it) */
   opacity: 0;
   pointer-events: none;
   transition: opacity .22s var(--ease), overlay .22s allow-discrete, display .22s allow-discrete;
+}
+
+/* Safari forgets overscroll-behavior on a page too short to scroll (log in): hold the gallery still there */
+@supports (font: -apple-system-body) {
+  html:has(#account[open]) {
+    overflow: hidden;
+  }
 }
 
 #account[open] {
@@ -1196,7 +1265,7 @@ dd {
   top: 24px;
   left: var(--side);
   color: #fff;
-  font: 600 24px/1 var(--serif);
+  font: 600 1.5rem/1 var(--serif);
   pointer-events: none;
 }
 
@@ -1211,7 +1280,7 @@ dd {
   content: "Bleu Museum" / "";  /* decoration: screen readers skip it */
   margin-bottom: 24px;
   color: #fff;
-  font: 600 clamp(40px, 6vw, 56px)/1.05 var(--serif);
+  font: 600 clamp(2.5rem, 6vw, 3.5rem)/1.05 var(--serif);
   text-align: center;
 }
 
@@ -1226,8 +1295,7 @@ dd {
 #account-body > :nth-child(n+5) { animation-delay: .16s; }
 
 /* the same page again, after a change: no entrance */
-#account-body.again > *,
-#account-body.again .mini {
+#account-body.again > * {
   animation: none;
 }
 
@@ -1285,7 +1353,7 @@ dd {
 #account h2 {
   margin: 0;
   color: var(--blue);
-  font: 600 clamp(32px, 4vw, 40px)/1.1 var(--serif);
+  font: 600 clamp(2rem, 4vw, 2.5rem)/1.1 var(--serif);
   text-wrap: balance;
 }
 
@@ -1294,7 +1362,7 @@ dd {
   margin: 36px 0 8px;
   padding-inline: 16px;
   color: var(--text-soft);
-  font-size: 13px;
+  font-size: .8125rem;
   font-weight: 500;
   letter-spacing: .04em;
   text-transform: uppercase;
@@ -1308,7 +1376,7 @@ dd {
   min-height: 1.4em;
   margin: 0;
   color: var(--red);
-  font-size: 15px;
+  font-size: .9375rem;
 }
 
 /* no error: take no room, but stay in place so screen readers hear the next one */
@@ -1350,7 +1418,7 @@ button.danger {
 }
 
 .profile-head h2 {
-  font-size: clamp(36px, 5vw, 48px);
+  font-size: clamp(2.25rem, 5vw, 3rem);
 }
 
 .avatar {
@@ -1419,13 +1487,14 @@ button.danger {
   align-items: center;
 }
 
+/* an empty collection: as big as a cover, so the names line up, but quieter */
 .collections button.quiet::before {
   content: "";
   flex: none;
-  width: 32px;
-  height: 32px;
+  width: 48px;
+  height: 48px;
   border-radius: 8px;
-  background: var(--blue) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23fff' stroke-width='1.8' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E") 50% / 18px no-repeat;
+  background: var(--wall-light) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='1.8' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E") 50% / 18px no-repeat;
 }
 
 .collections button.quiet::after {
@@ -1457,7 +1526,7 @@ button.danger {
   margin: 0;
   padding: 0;
   color: var(--text);
-  font-size: 20px;
+  font-size: 1.25rem;
   font-weight: 600;
   letter-spacing: 0;
   text-transform: none;
@@ -1484,7 +1553,7 @@ button.danger {
   border-radius: 8px;
   background: none;
   color: var(--accent-text);
-  font-size: 13px;
+  font-size: .8125rem;
   font-weight: 600;
 }
 
@@ -1519,7 +1588,7 @@ button.danger {
   padding: 8px 12px;
   border-radius: 8px;
   background: var(--fill);
-  font: 600 17px/1.4 ui-monospace, "SF Mono", Menlo, monospace;
+  font: 600 1.0625rem/1.4 ui-monospace, "SF Mono", Menlo, monospace;
   letter-spacing: .04em;
   -webkit-user-select: all;
   user-select: all;  /* one click selects the whole key, to copy it */
@@ -1540,14 +1609,14 @@ button.danger {
   grid-template-columns: minmax(0, 1fr);
   gap: 6px;
   color: var(--text-soft);
-  font-size: 13px;
+  font-size: .8125rem;
   font-weight: 500;
 }
 
 .field input,
 .field textarea {
   color: var(--text);
-  font-size: 17px;
+  font-size: 1.0625rem;
   font-weight: 400;
   border-radius: 10px;
 }
@@ -1580,7 +1649,7 @@ button.danger {
   border-radius: 999px;
   background: var(--fill);
   color: var(--text);
-  font-size: 15px;
+  font-size: .9375rem;
   cursor: pointer;
   transition: background-color .3s var(--ease);
 }
@@ -1619,7 +1688,7 @@ button.danger {
 #account .stack:only-child h3 {
   margin-bottom: 4px;
   color: var(--blue);
-  font: 600 30px/1.1 var(--serif);
+  font: 600 1.875rem/1.1 var(--serif);
 }
 
 .stack:only-child > button {
@@ -1651,11 +1720,11 @@ button.danger {
 #account #account-body:has(> .mini-grid) > h2 {
   padding-top: 4px;
   color: #fff;
-  font-size: clamp(40px, 5vw, 56px);
+  font-size: clamp(2.5rem, 5vw, 3.5rem);
 }
 
 #account-body:has(> .mini-grid) > p {
-  max-width: none;
+  max-width: 60ch;  /* lines short enough to read easily */
   padding-top: 8px;
 }
 
@@ -1677,7 +1746,6 @@ button.danger {
   position: relative;
   align-self: start;
   margin: 0;
-  animation: rise .6s var(--ease) both;
 }
 
 /* a long wall: the browser skips the cards far off screen. The margin keeps their shadows whole
@@ -1689,11 +1757,6 @@ button.danger {
     overflow-clip-margin: 48px;
   }
 }
-
-.mini:nth-child(2) { animation-delay: .06s; }
-.mini:nth-child(3) { animation-delay: .12s; }
-.mini:nth-child(4) { animation-delay: .18s; }
-.mini:nth-child(n+5) { animation-delay: .24s; }
 
 .mini img {
   display: block;
@@ -1727,7 +1790,7 @@ button.danger {
   -webkit-line-clamp: 2;
   overflow: hidden;
   margin-top: 14px;
-  font: 600 19px/1.2 var(--serif);
+  font: 600 1.1875rem/1.2 var(--serif);
 }
 
 /* the owner's tool buttons on a card (see .mini-tools): small glass pills */
@@ -1736,7 +1799,7 @@ button.danger {
   min-height: 32px;
   padding: 4px 12px;
   color: var(--text);
-  font-size: 13px;
+  font-size: .8125rem;
   font-weight: 600;
   background: #fffffff0;  /* nearly solid: red text must stay readable over a dark picture. No blur: 400 works had 1,200 */
   box-shadow: inset 0 0 0 .5px var(--hair);
@@ -1816,7 +1879,7 @@ button.open-work:hover img {
 .label .reason,
 #work-reason {
   color: var(--accent-text);
-  font-size: 13px;
+  font-size: .8125rem;
 }
 
 #work-reason {
@@ -1841,9 +1904,31 @@ dd.chips {
 }
 
 dd .chip {
-  font-size: 13px;
+  font-size: .8125rem;
   min-height: 32px;
   padding: 4px 12px;
+}
+
+/* the sentence being read out loud */
+::highlight(spoken) {
+  background: #cfe6ff;
+  color: #1d1d1f;
+}
+
+#listen:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: -8px;  /* it belongs to the paragraph above */
+}
+
+/* the paragraph that explains the work: darker and airier than the facts, it's there to be read */
+#work-about {
+  margin: 0;
+  color: var(--text);
+  font-size: 1rem;
+  line-height: 1.6;
+  text-wrap: pretty;
 }
 
 #work-original {
@@ -1851,11 +1936,13 @@ dd .chip {
   color: var(--text);
 }
 
-:is(#work-original, #work-maker, #work-reason):empty {
+:is(#work-original, #work-maker, #work-reason, #work-about):empty {
   display: none;
 }
 
-#hide {
+#hide,
+#listen {
+  flex: none;
   align-self: flex-start;
 }
 
@@ -1879,7 +1966,7 @@ dd .chip {
 .profile-head .stats {
   margin: 0;
   color: var(--text);
-  font-size: 15px;
+  font-size: .9375rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
@@ -1916,7 +2003,7 @@ dd .chip {
 
 .taste p {
   margin: 0 0 10px;
-  font-size: 13px;
+  font-size: .8125rem;
 }
 
 /* recently opened: one row of small squares, scrolls sideways when there are many */
@@ -1959,7 +2046,7 @@ dd .chip {
 .chip {
   min-height: 36px;
   padding: 6px 14px;
-  font-size: 15px;
+  font-size: .9375rem;
 }
 
 /* collection rows: real cover picture instead of the generic icon */
@@ -1989,7 +2076,7 @@ dd .chip {
 }
 
 .row-text .soft {
-  font-size: 13px;
+  font-size: .8125rem;
 }
 
 button.quiet.add {
@@ -2032,7 +2119,7 @@ button.quiet.add {
 }
 
 #account-body:has(> .mini-grid) > .collection-meta {
-  font-size: 15px;
+  font-size: .9375rem;
   font-variant-numeric: tabular-nums;
 }
 
@@ -2063,7 +2150,7 @@ button.quiet.add {
   min-height: 36px;
   margin-top: 10px;
   padding: 6px 10px;
-  font: 600 17px/1.2 var(--serif);
+  font: 600 1.0625rem/1.2 var(--serif);
   background: none;
   border-radius: 8px;
 }
@@ -2108,7 +2195,7 @@ button.quiet.add {
   display: grid;
   place-items: center;
   color: var(--blue);
-  font: 600 32px/1.1 var(--serif);
+  font: 600 2rem/1.1 var(--serif);
   background: #ffffffd9;
   border: 3px dashed var(--accent);
   border-radius: 22px;
@@ -2128,7 +2215,7 @@ button.quiet.add {
 }
 
 .dropzone .soft {
-  font-size: 13px;
+  font-size: .8125rem;
 }
 
 /* edit: folded away under the wall */
@@ -2174,7 +2261,7 @@ button.quiet.add {
   max-width: min(560px, calc(100vw - 32px));
   padding: 10px 10px 10px 20px;
   color: #fff;
-  font-size: 15px;
+  font-size: .9375rem;
   background: #1d1d1fe6;
   border-radius: 28px;
   box-shadow: 0 12px 32px -12px #00000080;
@@ -2185,7 +2272,7 @@ button.quiet.add {
 /* in the viewer: under the picture, above the zoom buttons */
 @media (min-width: 801px) {
   #viewer-layout:not(.slideshow) ~ .toast {
-    left: calc((100% - 360px) / 2);
+    left: calc((100% - var(--panel)) / 2);
     bottom: 84px;
   }
 }
@@ -2195,6 +2282,7 @@ button.quiet.add {
 }
 
 .toast button {
+  flex: none;             /* the words make room, the button stays on one line */
   min-height: 36px;
   padding: 6px 16px;
   color: #fff;
@@ -2251,6 +2339,11 @@ button.quiet.add {
     opacity: 1;
   }
 
+  /* behind the page's Edit button: the art first */
+  .mini-grid:not(.editing) .mini-tools {
+    display: none;
+  }
+
   .mini .mini-tools button {
     min-width: 44px;
     min-height: 44px;
@@ -2272,14 +2365,14 @@ button.quiet.add {
 }
 
 #account-body:has(> .mini-grid) > .hint {
-  font-size: 13px;
+  font-size: .8125rem;
 }
 
 /* viewer: where this work is already saved */
 #saved-in {
   margin: -8px 0 0;
   color: var(--text-soft);
-  font-size: 13px;
+  font-size: .8125rem;
 }
 
 #saved-in:empty {
@@ -2330,7 +2423,7 @@ button.quiet.add {
   body:has(dialog[open]) > :not(dialog[open]),
   body:has(#viewer[open]) > #account,
   #account::before, #account::after,
-  header, #skip, #message, #zoom-buttons, #detail-status, #save-box, #new-collection, #login-to-save, #hide,
+  header, #skip, #message, #zoom-buttons, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
   .collection-actions, .profile-actions, .quiet.add, .hint, #account-close {
     display: none !important;
@@ -2353,7 +2446,13 @@ button.quiet.add {
     height: auto;
     padding: 0;
     overflow: visible;
-    background: none;
+    background: none !important;  /* the soft grey of the screen */
+  }
+
+  #viewer aside,
+  #viewer-layout::before, #viewer-layout::after,
+  #stage::before, #stage::after {
+    background: none !important;
   }
 
   #big-image {
@@ -2361,7 +2460,7 @@ button.quiet.add {
     width: auto;
     max-width: 100%;
     height: auto;
-    max-height: 11cm;
+    max-height: 13cm;
     margin: 0 auto;
     transform: none !important;
   }
@@ -2377,6 +2476,25 @@ button.quiet.add {
     color: #1d1d1f !important;  /* the blue band stays on the screen */
     border-image: none !important;
     animation: none !important;
+  }
+
+  /* each label beside its text, not above: nearly every work fits on one page */
+  #work-facts {
+    display: grid;
+    grid-template-columns: 3.4cm 1fr;
+  }
+
+  #work-facts :is(dt, dd) {
+    margin: 0;
+    padding: 5px 0;
+    border-top: .5px solid #0000001a;
+    border-bottom: 0;
+    line-height: 1.45;
+  }
+
+  #work-facts .chip {
+    min-height: 0;
+    padding: 0 8px 0 0;
   }
 
   .work, .mini, dd {

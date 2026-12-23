@@ -34,6 +34,19 @@ def rows():
             )
 
 
+def index(con):
+    """(Re)make the search index from the art table: a few seconds. All or nothing, if it's stopped halfway.
+    With the department: it's often the only place that says a work is Egyptian or Islamic. And the date: "van gogh 1889"."""
+    con.executescript("""
+        BEGIN;
+        DROP TABLE IF EXISTS fts;
+        CREATE VIRTUAL TABLE fts USING fts5(title, artist, culture, medium, kind, classification, tags, department, date,
+            content='art', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+        INSERT INTO fts(fts) VALUES ('rebuild');
+        COMMIT;
+    """)
+
+
 def build():
     if not CSV.exists():
         sys.exit(f"{CSV.relative_to(ROOT)} is missing: get the Met's data first (README: git clone …openaccess.git)")
@@ -48,8 +61,6 @@ def build():
         CREATE TABLE art (id INTEGER PRIMARY KEY, title, artist, date, y0 INTEGER, y1 INTEGER,
             department, culture, medium, kind, classification, dimensions, credit, gallery,
             tags, highlight INTEGER);
-        CREATE VIRTUAL TABLE fts USING fts5(title, artist, culture, medium, kind, classification, tags,
-            content='art', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
         -- image lookups from the Met API are remembered here
         CREATE TABLE images (id INTEGER PRIMARY KEY, small TEXT, large TEXT, extra TEXT);
     """)
@@ -57,9 +68,9 @@ def build():
     con.executescript("""
         CREATE INDEX art_dept ON art(department);
         CREATE INDEX art_hl ON art(highlight);
-        INSERT INTO fts(fts) VALUES ('rebuild');
     """)
     con.commit()
+    index(con)
     if DB.exists():  # a rebuild (newer CSV): keep the image links already looked up, asking again takes hours
         try:
             con.execute("ATTACH ? AS old", (str(DB),))

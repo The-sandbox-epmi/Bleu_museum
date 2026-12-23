@@ -1,0 +1,10 @@
+{
+  "name": "Bleu Museum",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#0e4c6e",
+  "background_color": "#ffffff",
+  "icons": [{ "src": "/icon.png", "sizes": "180x180", "type": "image/png" }]
+}

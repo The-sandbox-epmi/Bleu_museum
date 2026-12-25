@@ -1,0 +1,243 @@
+// A visit to the site, played in a real browser. test_page.py adds this script to the page, after the others:
+// it can use what they use (works, me, $…). What went wrong goes to the test with POST /test-done.
+
+const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function check(what, ok) {
+  if (!ok) wrong.push(what);
+}
+
+// a slow computer gets its time; what never comes ends the visit
+async function until(what, test) {
+  for (const end = Date.now() + 15000; Date.now() < end; await wait(20)) {
+    if (test()) return;
+  }
+  throw new Error('never happened: ' + what);
+}
+
+const wall = () => [...document.querySelectorAll('#grid .work b')].map(title => title.textContent).sort().join(', ');
+const card = title => [...document.querySelectorAll('#grid .work')].find(card => card.work.title === title);
+const middle = element => { const box = element.getBoundingClientRect(); return box.left + box.width / 2; };
+
+function set(id, value, event) {  // type or choose, like a person does
+  $(id).value = value;
+  $(id).dispatchEvent(new Event(event));
+}
+
+async function open(title) {
+  card(title).click();
+  await until(title + ' opens', () => $('viewer').open && $('work-title').textContent === title && !$('big-image').classList.contains('changing'));
+}
+
+async function back(what) {
+  history.back();
+  await until('Back closes ' + what, () => !document.querySelector('dialog[open]') && location.hash === '');
+}
+
+// two fingers move apart around the middle of a zoomed picture: it must stay in place. Then one finger moves it
+function twoFingers() {
+  const { left, top, width, height } = stage.getBoundingClientRect();
+  const at = away => ({ clientX: left + width / 2 + away, clientY: top + height / 2 + away, bubbles: true, cancelable: true });
+  const finger = (type, pointerId, away) => stage.dispatchEvent(new PointerEvent(type, { ...at(away), pointerId, pointerType: 'touch' }));
+  const safari = (type, scale) => visit === 'tablet' && stage.dispatchEvent(Object.assign(new MouseEvent(type, at(0)), { scale }));
+  stage.setPointerCapture = () => {};  // only for real fingers
+  setZoom(2);
+  finger('pointerdown', 1, -20);
+  finger('pointerdown', 2, 20);
+  safari('gesturestart', 1);
+  for (const away of [30, 40]) {
+    finger('pointermove', 1, -away);
+    finger('pointermove', 2, away);
+    safari('gesturechange', away / 20);
+  }
+  check(`a pinch zooms where it is: ${[zoom, moveX, moveY]}`, Math.abs(zoom - 4) < .01 && Math.hypot(moveX, moveY) < 5);
+  finger('pointerup', 1, -40);
+  finger('pointerup', 2, 40);
+  safari('gestureend', 2);
+  finger('pointermove', 2, 90);
+  check('after it, nothing moves', Math.hypot(moveX, moveY) < 5);
+  finger('pointerdown', 3, 0);
+  finger('pointermove', 3, 50);
+  check('one finger moves the picture', Math.hypot(moveX, moveY) > 40);
+  finger('lostpointercapture', 3, 50);
+  resetZoom();
+}
+
+async function play() {
+  // the address is a shared link to a work: it opens over the gallery
+  await until('the linked work opens', () => $('viewer').open && $('work-title').textContent === 'Vase' && !$('big-image').classList.contains('changing'));
+  toast('Hello');
+  check('a message is in the middle, under the picture', Math.abs(middle(document.querySelector('.toast')) - middle($('stage'))) < 2);
+  $('lights').click();
+  check('the lights go off', $('viewer-layout').classList.contains('lights-off'));
+  $('close').click();
+  await until('the viewer closes', () => !$('viewer').open && location.hash === '');
+
+  await until('the wall has its pictures', () => document.querySelectorAll('#grid img.loaded').length === 4);
+  await until('the work without one leaves it', () => wall() === 'Bowl, Sleeping cat, Two cats, Vase');
+  await until('the page knows nobody is logged in', () => !$('account-button').classList.contains('asking'));
+
+  set('search', 'cat', 'input');
+  await until('the search finds the cats', () => wall() === 'Sleeping cat, Two cats');
+  check('the address has the search', new URLSearchParams(location.search).get('q') === 'cat');
+
+  // one work, the next one, and Back to the wall
+  await open('Sleeping cat');
+  check('the work has its address', location.hash === '#work/1');
+  const makers = [...$('work-maker').querySelectorAll('button')].map(link => link.title);
+  check('each maker is a link: ' + makers, makers.join('; ') === 'See more: Utagawa Kuniyoshi; See more: Hobbs, Brockunier and Company');
+  twoFingers();
+  await until('it has two views', () => $('other-views').children.length === 2);
+  $('other-views').lastChild.click();
+  await until('the other view shows', () => $('big-image').src.endsWith('?back'));
+  check('"Full-size image" is the view you see', $('full-image').href === $('big-image').src);
+  (works[0].id === 1 ? $('next') : $('previous')).click();
+  await until('the other cat', () => $('work-title').textContent === 'Two cats' && location.hash === '#work/2');
+  await back('the viewer');
+  await until('the keyboard is at the work you ended on', () => document.activeElement === card('Two cats'));
+  set('search', '', 'input');
+  await until('everything is back', () => document.querySelectorAll('#grid img.loaded').length === 4);
+
+  // the slideshow, closed while it asks for its first picture: it must not come back by itself, picture or not
+  const first = works.find(work => !work.gone);
+  const known = await first.images;
+  for (const late of [known, { small: '', large: '', extra: [] }]) {
+    let answer;
+    first.images = new Promise(resolve => { answer = resolve; });
+    $('start-slideshow').click();
+    check('the slideshow is on', $('viewer').open && slideTimer);
+    $('close').click();
+    await until('the slideshow closes', () => !$('viewer').open && location.hash === '');
+    answer(late);
+    await wait(100);
+    check('a closed slideshow stays closed', !slideTimer && !$('viewer').open);
+  }
+  first.images = Promise.resolve(known);
+
+  // a picture that never comes: said in the middle of its plate, which keeps its size
+  const failed = card('Bowl');
+  const frame = failed.querySelector('.frame');
+  frame.replaceChildren();
+  frame.style.aspectRatio = '';  // never seen: its shape isn't known
+  failed.tries = 2;
+  failed.work.images = Promise.reject(new Error('no answer'));
+  await showCardImage(failed);
+  const words = document.createRange();
+  words.selectNodeContents(frame.firstChild);
+  const [plate, said] = [frame.getBoundingClientRect(), words.getBoundingClientRect()];
+  check('a failed picture says so', frame.textContent === 'Image did not load');
+  check('in the middle of a plate', plate.height > plate.width && Math.abs(plate.top + plate.bottom - said.top - said.bottom) < 4);
+
+  // an account
+  $('account-button').click();
+  const form = $('account-body').querySelector('form');
+  form.querySelector('.show-password').click();
+  const [name, password] = form.querySelectorAll('input');
+  [...form.querySelectorAll('button')].find(button => button.textContent.startsWith('New here')).click();
+  name.value = visit;
+  password.value = 'a long pass phrase';
+  form.requestSubmit();
+  await until('the new account is logged in', () => me?.username === visit && $('account-button').textContent === visit);
+  await until('its profile opens', () => location.hash === '#user/' + visit);
+  $('account-close').click();
+  await until('the profile closes', () => !$('account').open && location.hash === '');
+  location.hash = '#user/' + visit.toUpperCase();
+  await until('a link with other capitals opens it too', () => $('account').open && location.hash === '#user/' + visit);
+  await back('the profile');
+
+  // the first save makes a collection
+  await open('Sleeping cat');
+  $('save').click();
+  check('a name is ready', $('new-name').value === 'Favorites');
+  $('new-collection').requestSubmit();
+  await until('the work is saved', () => $('save').textContent === 'Saved ✓');
+  await until('the server has it', () => !saving.size);
+  const mine = await getJSON('/api/me');
+  check('saved on the server', mine.saved[1]?.length === 1);
+  await back('the viewer');
+
+  // a photo kept as PNG, over the limit: it goes up as JPEG. A small PNG stays one
+  const picture = (width, height = width) => new Promise(done => {
+    const canvas = Object.assign(make('canvas'), { width, height });
+    const noise = new ImageData(width, height);
+    for (let i = 0; i < noise.data.length; i += 65536) crypto.getRandomValues(noise.data.subarray(i, i + 65536));
+    for (let i = 3; i < noise.data.length; i += 4) noise.data[i] = 255;
+    canvas.getContext('2d').putImageData(noise, 0, 0);
+    canvas.toBlob(blob => done(new File([blob], width + '.png', { type: 'image/png' })));
+  });
+  const id = mine.collections[0].id;
+  const files = [await picture(1500), await picture(20)];
+  check('the big one is over the limit', files[0].size > MAX_PICTURE);
+  await showCollection(id);
+  $('account-body').querySelector('.dropzone').add(files);
+  await until('the pictures are in', () => document.querySelector('.toast')?.textContent === '2 pictures added');
+  const kinds = (await getJSON('/api/collections/' + id)).items.filter(item => item.type === 'pic').map(item => item.filename.split('.')[1]);
+  check('as JPEG and PNG: ' + kinds, kinds.join() === 'jpg,png');
+  await until('the collection shows them', () => [...document.querySelectorAll('.mini img')].filter(image => image.naturalWidth).length === 3);
+  const edit = $('account-body').querySelector('.edit-collection form');
+  check('"Delete this collection" only deletes: ' + edit.querySelector('.danger').type, edit.querySelector('.danger').type === 'button');
+  const { avatar } = await postPicture('/api/avatar', await picture(1600, 900));
+  const face = await loadPicture('/uploads/' + avatar);
+  check(`a wide profile picture is small, and fills its circle: ${face?.naturalWidth} x ${face?.naturalHeight}`, face?.naturalWidth === 683 && face.naturalHeight === FACE_SIDE);
+  await back('the collection');
+
+  // Settings: a change you didn't save, a page that isn't there, and "Go back"
+  showSettings();
+  const senders = [...document.querySelectorAll('form')].map(form => [...form.elements].filter(box => box.type === 'submit').length);
+  check('each form has one button that sends it: ' + senders, senders.every(count => count === 1));
+  $('account-body').querySelector('form input').value = 'Half a new na';
+  location.hash = '#user/nobody_here';
+  await until('nobody there', () => document.title.startsWith('Not found'));
+  document.querySelector('.toast button').click();
+  await until('"Go back" goes back', () => location.hash === '#settings');
+  check('the tab has the right name again: ' + document.title, document.title.startsWith('Settings'));
+  showProfile(visit);
+  await until('the profile, from Settings', () => location.hash === '#user/' + visit);
+  document.querySelector('.toast')?.remove();
+  $('account').close();
+
+  // the feed: from everything, not only the highlights
+  set('sort', 'foryou', 'change');
+  await until('the feed has the cat outside the highlights', () => wall().includes('Cat in the snow') && !loading);
+  check('it says why', card('Cat in the snow').querySelector('.reason')?.textContent.startsWith('Because you like'));
+  check('its end says that is everything', $('message').textContent === 'That’s everything.');
+  $('highlights').click();
+  await until('only its highlights', () => !loading && !wall().includes('Cat in the snow'));
+  check('its end says that is every highlight', $('message').textContent.startsWith('That’s every highlight.'));
+
+  // log out, a wrong password, and in again
+  $('account-button').click();
+  await until('the profile is back', () => $('account-body').querySelector('.profile-actions button'));
+  $('account-body').querySelector('.profile-actions button').click();
+  [...$('account-body').querySelectorAll('.session-buttons button')].find(button => button.textContent === 'Log out').click();
+  await until('logged out', () => !me && $('account-button').textContent === 'Log in');
+  // Settings still open when the session ends: this answer is an error, and must not replace the page
+  let asked = '';
+  HTMLAnchorElement.prototype.click = function () { asked = this.pathname + ' ' + this.hasAttribute('download'); };
+  exportButton().click();
+  delete HTMLAnchorElement.prototype.click;
+  check('"Download my data" is a download: ' + asked, asked === '/api/export true');
+  const login = $('account-body').querySelector('form');
+  const [user, secret] = login.querySelectorAll('input');
+  user.value = visit;
+  secret.value = 'not my password';
+  login.requestSubmit();
+  await until('a wrong password is refused', () => login.querySelector('.error').textContent);
+  check('nobody is logged in', !me);
+  secret.value = 'a long pass phrase';
+  login.requestSubmit();
+  await until('the right one works', () => me?.username === visit);
+
+  // a collection deleted with half a name typed in it: no "Go back" to what is gone
+  await showCollection(id);
+  const box = $('account-body').querySelector('.edit-collection');
+  box.querySelector('input').value = 'Half a na';
+  window.confirm = () => true;
+  box.querySelector('.danger').click();
+  await until('the profile, without the collection', () => location.hash === '#user/' + visit);
+  const message = document.querySelector('.toast').textContent;
+  check('it says what is deleted: ' + message, message === 'Deleted “Favorites”');
+}
+
+play().catch(problem => wrong.push(String(problem)))
+  .then(() => fetch('/test-done?' + visit, { method: 'POST', body: JSON.stringify(wrong) }));

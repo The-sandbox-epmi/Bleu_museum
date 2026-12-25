@@ -2,6 +2,7 @@ users.db
 users.db-wal
 users.db-shm
 met.db
+openaccess/
 met.tmp
 __pycache__/
 uploads/

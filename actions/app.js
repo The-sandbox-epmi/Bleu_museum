@@ -61,6 +61,7 @@ function make(tag, className = '', text = '') {
   const element = document.createElement(tag);
   if (className) element.className = className;
   if (text) element.textContent = text;
+  if (tag === 'button') element.type = 'button';  // else it sends the form it's in: only makeForm()'s own button may
   return element;
 }
 
@@ -76,10 +77,7 @@ function makerOf(work) {
   return work.artist || work.culture || work.department;
 }
 
-// "Aaron Martinet, Anonymous, French, 19th century" -> two makers. The Met puts a comma between makers,
-// but also inside a name: "W. Duke, Sons & Co.", "Mary, Queen of Scots", "Giuseppe Porta, called Il Salviati",
-// "India (Gujarat, Patan)".
-const NEXT_MAKER = /, (?![^(]*\)|Sons\b|Jr|Inc|King of|Queen of|\p{Ll}|(?:(?!Anonymous)\p{L}+, )*(?:late |early |mid-)?\d+(?:st|nd|rd|th) )/u;
+const NEXT_PLACE = /, (?![^(]*\)|[a-z\d])/;  // "Greek, Attic" is two places, "India (Gujarat, Patan)" one. Like server.py
 
 function isOn(button) {
   return button.ariaPressed === 'true';
@@ -275,6 +273,20 @@ function makeWall(grid) {
   };
 }
 
+// What this browser remembers. Storage blocked or full: only this visit remembers.
+function kept(key, store = 'localStorage') {
+  try {
+    return JSON.parse(window[store].getItem(key));
+  } catch {
+    return null;
+  }
+}
+function keep(key, value, store = 'localStorage') {
+  try {
+    window[store].setItem(key, JSON.stringify(value));
+  } catch { /* blocked or full */ }
+}
+
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const FLIGHT = { duration: 480, easing: 'cubic-bezier(.32, .72, 0, 1)' };  // --ease in style.css
 const gallery = makeWall($('grid'));
@@ -282,29 +294,15 @@ const gallery = makeWall($('grid'));
 // The shape (height / width) of every picture seen, kept in this browser: next time
 // its card has the right height from the start, and nothing moves when it loads.
 const MAX_SHAPES = 5000;
-const shapes = new Map(readShapes());
+const shapes = new Map(kept('shapes') || []);
 let shapesTimer = null;
-
-function readShapes() {
-  try {
-    return JSON.parse(localStorage.getItem('shapes')) || [];
-  } catch {
-    return [];  // storage blocked, or not ours: start again
-  }
-}
 
 function rememberShape(work, image) {
   const shape = Math.round(image.naturalHeight / image.naturalWidth * 1000) / 1000;
   if (!shape || shapes.get(work.id) === shape) return;
   shapes.set(work.id, shape);
   clearTimeout(shapesTimer);
-  shapesTimer = setTimeout(() => {
-    try {
-      localStorage.setItem('shapes', JSON.stringify([...shapes].slice(-MAX_SHAPES)));
-    } catch {
-      // storage full or blocked: only this visit remembers
-    }
-  }, 1000);
+  shapesTimer = setTimeout(() => keep('shapes', [...shapes].slice(-MAX_SHAPES)), 1000);
 }
 
 function makeCard(work) {
@@ -476,7 +474,7 @@ async function explainFeed() {
 function showEnd(meant, wider = {}) {
   const box = $('message');
   if (offset < total) return box.replaceChildren();
-  const highlights = isOn($('highlights')) && $('sort').value !== 'foryou';  // the feed isn't only highlights
+  const highlights = isOn($('highlights'));
   if (total > 0) {
     // 1,559 highlights out of 260,000 works: "everything" would mislead
     box.replaceChildren(make('p', '', highlights ? 'That’s every highlight.' : 'That’s everything.'));
@@ -646,6 +644,7 @@ async function openWork(position, thumbnail) {
     }
     if (movedOn()) return;
   }
+  if (movedOn()) return;  // closed while we asked, and it has no picture: the next one must not open by itself
   clearTimeout(slow);
   $('detail-status').textContent = '';
 
@@ -680,8 +679,9 @@ function showText(work) {
   $('work-title').textContent = work.title;
   $('work-title').classList.toggle('long', work.title.length > 60);  // smaller: Save stays in reach
   $('work-original').textContent = work.original || '';  // its title in its own language
-  // "French, Paris" or several makers: a link each
-  const makers = work.isPicture ? [makerOf(work)] : makerOf(work).split(NEXT_MAKER).filter(Boolean).map(name => searchLink(name));
+  // several makers, or "French, Paris": a link each
+  const names = work.makers?.length ? work.makers : makerOf(work).split(NEXT_PLACE).filter(Boolean);
+  const makers = work.isPicture ? [makerOf(work)] : names.map(name => searchLink(name));
   $('work-maker').replaceChildren();
   for (const [i, part] of [...makers, work.date].filter(Boolean).entries()) {
     // in the link itself: a line never starts with a comma, and after a name on two lines it stays at its last word
@@ -861,7 +861,7 @@ function placeOver(thumbnail, image) {
 function grow(thumbnail, image) {
   const viewer = $('viewer');
   if (!viewer.classList.contains('flying')) return;
-  if (!canFly(thumbnail) || !image.naturalWidth) return viewer.classList.remove('flying');
+  if (!canFly(thumbnail)) return viewer.classList.remove('flying');
   thumbnail.style.visibility = 'hidden';  // one picture, not two
   const flight = $('big-image').animate([{ transform: placeOver(thumbnail, image) }, { transform: 'none' }], FLIGHT);
   ended(flight).then(() => {
@@ -931,7 +931,7 @@ async function showView(button, link) {
   if (!loaded) return;
   const old = $('big-image').cloneNode();
   resetZoom();
-  $('big-image').src = link;
+  $('big-image').src = $('full-image').href = link;
   passBy(old, true);
 }
 
@@ -957,7 +957,7 @@ async function goTo(step) {
 function startSlideshow() {
   stopSlideshow();
   if (isZoomed()) resetZoom();  // zoomed in, it would wait and never start
-  nextSlideIn(SLIDE_TIME);
+  nextSlideIn($('big-image').classList.contains('changing') ? SLOW_SLIDE : SLIDE_TIME);  // changing = still on its way
   $('play').ariaPressed = 'true';
   $('viewer-layout').classList.add('slideshow');
   showCaption();
@@ -1035,16 +1035,15 @@ async function suggestArtists() {
   const names = text.length < 2 ? [] : await getJSON('/api/suggest?q=' + encodeURIComponent(text), suggestAbort.signal)
     .catch(() => null);
   if (!names) return;  // stopped by a newer one, or the server is away: keep what's shown
-  $('suggestions').replaceChildren(...names.filter(name => name !== text).map(name => {
-    const option = make('option');
-    option.value = name;
-    return option;
-  }));
+  $('suggestions').replaceChildren(...names.filter(name => name !== text).map(name => new Option('', name)));
 }
 
 $('department').onchange = newSearch;
 $('era').onchange = newSearch;
-$('sort').onchange = newSearch;
+$('sort').onchange = () => {
+  if ($('sort').value === 'foryou') $('highlights').ariaPressed = 'false';  // 1,559 works are too few to know your taste
+  newSearch();
+};
 
 $('highlights').onclick = () => {
   $('highlights').ariaPressed = isOn($('highlights')) ? 'false' : 'true';
@@ -1057,11 +1056,11 @@ $('shuffle').onclick = () => {
   newSearch();
 };
 
-$('start-slideshow').onclick = async () => {
+$('start-slideshow').onclick = () => {
   const first = works.findIndex(work => !work.gone);
   if (first === -1) return;
-  await openWork(first);
-  startSlideshow();
+  openWork(first);
+  startSlideshow();  // now, not once the picture is here: closed before that, it must stay closed
 };
 
 // Viewer
@@ -1121,17 +1120,9 @@ function setLights(off) {
 }
 $('lights').onclick = () => {
   setLights(!isOn($('lights')));
-  try {
-    localStorage.setItem('lights', isOn($('lights')) ? 'off' : 'on');
-  } catch {
-    // storage blocked: only this visit remembers
-  }
+  keep('lights', isOn($('lights')) ? 'off' : 'on');
 };
-try {
-  setLights(localStorage.getItem('lights') === 'off');
-} catch {
-  // storage blocked: lights on
-}
+setLights(kept('lights') === 'off');
 
 // phones: swipe the picture left for the next work, right for the one before, down to close
 // (not while zoomed: then a drag moves the picture; not with a second finger: that's a pinch)
@@ -1223,11 +1214,7 @@ window.addEventListener('resize', loadIfNearBottom);
 
 async function fillDepartments() {
   const departments = await getJSON('/api/departments');
-  for (const [name] of departments) {
-    const option = make('option', '', name);
-    option.value = name;
-    $('department').append(option);
-  }
+  $('department').append(...departments.map(([name]) => new Option(name, name)));
 }
 
 // viewer: copy this work's link (its address is #work/id)
@@ -1236,7 +1223,6 @@ shareWork.id = 'share-work';
 shareWork.className = 'quiet';
 $('full-image').before(shareWork);
 
-$('grid').classList.add('masonry');
 readSearch();  // a shared search, or this one before a reload
 // the page opened while the server was restarting: ask again until it answers, like the gallery does
 async function untilItWorks(ask) {
@@ -1255,15 +1241,7 @@ const departmentsReady = untilItWorks(fillDepartments);
 // (At the top there's no place to keep: a reload gives a new shuffle.)
 let returning = false;         // still on the way back: nothing worth remembering yet
 const reloaded = performance.getEntriesByType('navigation')[0]?.type !== 'navigate';
-let pagePlace = reloaded ? recall('page') : null;  // how far down the open profile, collection or Settings was
-
-function recall(key) {
-  try {
-    return JSON.parse(sessionStorage.getItem(key));
-  } catch {
-    return null;  // storage blocked: a reload starts at the top
-  }
-}
+let pagePlace = reloaded ? kept('page', 'sessionStorage') : null;  // how far down the open profile, collection or Settings was
 
 // where a page starts: at its top, unless it's the one you were on before the reload
 function startOf(hash) {
@@ -1283,17 +1261,14 @@ async function goDown(top) {
 function rememberPlace() {
   if (document.visibilityState === 'visible' || returning) return;
   const card = scrollY > innerHeight && [...$('grid').children].find(c => c.getBoundingClientRect().bottom > innerHeight / 3);
-  try {
-    if (!pagePlace) sessionStorage.setItem('page', JSON.stringify({ hash: $('account').open ? pageShown : '', top: $('account').scrollTop }));
-    if (!card) return sessionStorage.removeItem('place');
-    const top = card.getBoundingClientRect().top;
-    sessionStorage.setItem('place', JSON.stringify({ search: location.search, seed, id: card.work.id, top, count: works.length }));
-  } catch { /* storage blocked */ }
+  if (!pagePlace) keep('page', { hash: $('account').open ? pageShown : '', top: $('account').scrollTop }, 'sessionStorage');
+  keep('place', card ? { search: location.search, seed, id: card.work.id, top: card.getBoundingClientRect().top, count: works.length }
+    : null, 'sessionStorage');
 }
 document.addEventListener('visibilitychange', rememberPlace);
 
 async function firstLoad() {
-  const place = recall('place');
+  const place = kept('place', 'sessionStorage');
   if (!place || !reloaded || place.search !== location.search) return loadMore();
 
   returning = true;
@@ -1323,6 +1298,7 @@ untilItWorks(refreshMe).then(() => $('account').open || route());  // open alrea
 
 const MAX_PICTURE = 5 * 1024 * 1024;   // same limit as the server
 const MAX_SIDE = 2400;                 // px, the long side of an uploaded picture: plenty for the viewer
+const FACE_SIDE = 384;                 // the short side of your profile picture: it fills a circle of 128, and a phone has 3 dots per px
 
 let me = null;                 // your profile when logged in, else null
 
@@ -1347,18 +1323,29 @@ async function post(url, body = {}) {
   return answer;
 }
 
+// post() for a button on its own: if it fails, a toast says why (a form has a red line for that). -> did it work?
+async function postOrToast(url, body) {
+  try {
+    await post(url, body);
+    return true;
+  } catch (problem) {
+    toast(problem.message);
+    return false;
+  }
+}
+
 async function postPicture(url, file) {
-  const clean = await cleanPicture(file);
+  const clean = await cleanPicture(file, url === '/api/avatar');
   if (clean.size > MAX_PICTURE) throw new Error('Pictures must be under 5 MB');
   return post(url, clean);
 }
 
 // Redraw a picture before it leaves the computer. That drops its hidden data (EXIF: the GPS
 // place, the camera, the time), keeps phone photos upright, and shrinks big ones under 5 MB.
-async function cleanPicture(file) {
+async function cleanPicture(file, isFace) {
   const bitmap = await createImageBitmap(file).catch(() => null);  // upright, like the photo app shows it
   if (!bitmap) return file;  // not a picture this browser can read: the server explains why not
-  const scale = Math.min(1, MAX_SIDE / Math.max(bitmap.width, bitmap.height));
+  const scale = Math.min(1, isFace ? FACE_SIDE / Math.min(bitmap.width, bitmap.height) : MAX_SIDE / Math.max(bitmap.width, bitmap.height));
   const canvas = make('canvas');
   canvas.width = Math.round(bitmap.width * scale);
   canvas.height = Math.round(bitmap.height * scale);
@@ -1372,6 +1359,8 @@ async function cleanPicture(file) {
   context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
   bitmap.close();
   const blob = await new Promise(done => canvas.toBlob(done, type, 0.9));
+  // a photo kept as PNG (a big screenshot) can stay over the limit: as JPEG it's a tenth of that
+  if (blob?.size > MAX_PICTURE && type === 'image/png') return cleanPicture(new File([blob], file.name), isFace);
   return blob || file;
 }
 
@@ -1384,7 +1373,7 @@ async function refreshMe() {
   me = fresh;
   const button = $('account-button');
   button.replaceChildren();
-  if (me?.avatar) button.append(miniAvatar(me.avatar));
+  if (me?.avatar) button.append(makeAvatar('mini-avatar', me.avatar));
   button.append(me ? me.display_name : 'Log in');
   button.classList.remove('asking');
   fillSaveBox();
@@ -1396,7 +1385,9 @@ async function refreshMe() {
 
 function go(hash, title) {
   pageHash = hash;
-  if (location.hash !== hash) history.pushState(null, '', hash);
+  // #user/ALICE is #user/alice: a new entry would send Back to a link that goes forward again
+  if (location.hash.toLowerCase() === hash.toLowerCase()) history.replaceState(history.state, '', hash);
+  else history.pushState(null, '', hash);
   setTitle(title);  // the tab and the Back button's history menu name the page
 }
 
@@ -1454,10 +1445,11 @@ async function openLinkedWork(id) {
 
 // --- small builders ---
 
-function miniAvatar(file) {
-  const face = make('img', 'mini-avatar');
+// someone's picture (no file: the grey silhouette of style.css)
+function makeAvatar(className, file) {
+  const face = make('img', className);
   face.alt = '';
-  face.src = '/uploads/' + file;
+  if (file) face.src = '/uploads/' + file;
   return face;
 }
 
@@ -1527,9 +1519,10 @@ function showPage(hash, title, ...parts) {
 
 // A page is on its way: if it takes more than a blink, open with "Loading…" so the click
 // is answered at once. Fast answers never show it.
-// Gives null when you went elsewhere meanwhile: a late page must not cover the one you're on.
+// Gives null when it didn't come (a page says so: `gone` for a 404, else `retry` is its button),
+// or when you went elsewhere meanwhile: a late page must not cover the one you're on.
 let loadingTimer = null;
-async function fetchPage(url, hash) {
+async function fetchPage(url, hash, retry, gone) {
   leavePage();
   let mine = pageNumber;
   const again = pageShown === hash && $('account').open;  // it's on screen already: it stays until the new one is here
@@ -1542,7 +1535,10 @@ async function fetchPage(url, hash) {
     return mine === pageNumber ? page : null;
   } catch (problem) {
     if (mine !== pageNumber) return null;
-    throw problem;
+    // only a 404 means it's gone; anything else (server stopped, a crash) is worth another try
+    if (problem.message === '404') notHere(...gone);
+    else notLoaded(retry);
+    return null;
   } finally {
     if (mine === pageNumber) clearTimeout(loadingTimer);  // else it's the next page's timer
   }
@@ -1552,15 +1548,16 @@ async function fetchPage(url, hash) {
 function notLoaded(retry) {
   const again = make('button', 'main', 'Try again');
   again.onclick = retry;
-  return [make('h2', '', 'This page did not load'), make('p', 'soft', SERVER_DOWN), again];
+  openAccount(make('h2', '', 'This page did not load'), make('p', 'soft', SERVER_DOWN), again);
+  setTitle('Not loaded');  // after it: "Go back" needs the name of the page you leave
 }
 
 // a link to something that isn't there (any more)
 function notHere(title, why) {
-  setTitle('Not found');  // not the last page's name
   const back = make('button', 'main', 'Back to the gallery');
   back.onclick = () => $('account').close();
   openAccount(make('h2', '', title), make('p', 'soft', why), back);
+  setTitle('Not found');
 }
 
 // a name, a password or a code: a phone must not capitalize or "correct" it, nor a spell checker send it away
@@ -1580,9 +1577,9 @@ function field(text, type = 'text', value = '') {
   if (type === 'password') {
     asTyped(input);         // "Show" makes it a normal text field
     input.required = true;  // an empty try would only count as a wrong password
+    input.autocomplete = 'current-password';  // the password manager can fill it in
     // see what you typed (a typo in a password is invisible otherwise)
     const eye = make('button', 'show-password', 'Show');
-    eye.type = 'button';  // not the form's submit
     eye.setAttribute('aria-pressed', 'false');
     eye.setAttribute('aria-label', 'Show password');
     eye.onclick = event => {
@@ -1620,6 +1617,7 @@ function makeForm(title, fields, buttonText, action) {
   const error = make('p', 'error');
   error.setAttribute('role', 'alert');
   const button = make('button', '', buttonText);
+  button.type = 'submit';
   form.append(...(title ? [make('h3', '', title)] : []), ...fields.map(f => f.label), error, button);
   form.onsubmit = async event => {
     event.preventDefault();
@@ -1654,9 +1652,7 @@ function showLogin(then = () => showProfile(me.username)) {
   name.input.maxLength = 20;           // the server's limits
   name.input.required = true;
   password.input.maxLength = 200;
-  password.input.autocomplete = 'current-password';
   const code = codeField();
-  code.label.hidden = true;  // shown when the server asks for it (two-step login is on)
   const enter = async url => {
     let last;
     try {
@@ -1695,7 +1691,6 @@ function showLogin(then = () => showProfile(me.username)) {
 
   // the same form makes accounts too: what you typed stays
   const other = make('button', 'quiet');
-  other.type = 'button';
   const show = () => {
     const title = joining ? 'Create an account' : 'Log in';
     setTitle(title);
@@ -1706,7 +1701,7 @@ function showLogin(then = () => showProfile(me.username)) {
     password.input.autocomplete = joining ? 'new-password' : 'current-password';
     for (const rule of rules) rule.hidden = !joining;
     forgot.hidden = joining;
-    code.label.hidden = lostPhone.hidden = true;
+    code.label.hidden = lostPhone.hidden = true;  // shown when the server asks for a code (two-step login is on)
   };
   other.onclick = () => {
     joining = !joining;
@@ -1714,7 +1709,6 @@ function showLogin(then = () => showProfile(me.username)) {
     (name.input.value ? password : name).input.focus();
   };
   const lostPhone = lostPhoneButton(code);
-  lostPhone.hidden = true;
   // no email here, so no reset link: say who can help instead of leaving people stuck
   const forgot = make('p', 'soft', 'Forgot your password? Ask whoever runs this server: they can set a new one.');
   form.append(lostPhone, other, forgot);
@@ -1725,27 +1719,15 @@ function showLogin(then = () => showProfile(me.username)) {
 // --- profile page ---
 
 async function showProfile(username) {
-  let profile;
-  try {
-    profile = await fetchPage('/api/profile/' + encodeURIComponent(username), '#user/' + username);
-  } catch (problem) {
-    // only a 404 means it's gone; anything else (server stopped, a crash) is worth another try
-    if (problem.message !== '404') {
-      setTitle('Not loaded');
-      return openAccount(...notLoaded(() => showProfile(username)));
-    }
-    return notHere('Nobody here', `There is no “${username}” in this museum.`);
-  }
+  const profile = await fetchPage('/api/profile/' + encodeURIComponent(username), '#user/' + username,
+    () => showProfile(username), ['Nobody here', `There is no “${username}” in this museum.`]);
   if (!profile) return;
 
   const head = make('div', 'profile-head');
-  const avatar = make('img', 'avatar');
-  avatar.alt = '';
-  if (profile.avatar) avatar.src = '/uploads/' + profile.avatar;
   const names = make('div');
   names.append(make('h2', '', profile.display_name),
                make('p', 'soft', `@${profile.username} · joined ${monthYear(profile.joined)}`));
-  head.append(avatar, names, statsLine(profile.collections));
+  head.append(makeAvatar('avatar', profile.avatar), names, statsLine(profile.collections));
   head.append(profileActions(profile));
 
   const parts = [head, make('p', 'bio', profile.bio || '')];
@@ -1933,9 +1915,7 @@ function editProfileForm(profile) {
   avatar.input.accept = 'image/*';  // cleanPicture turns what the browser can read into JPEG or PNG
 
   // see the new picture before saving it
-  const preview = make('img', 'avatar preview');
-  preview.alt = '';
-  if (profile.avatar) preview.src = '/uploads/' + profile.avatar;
+  const preview = makeAvatar('avatar preview', profile.avatar);
   avatar.input.onchange = () => {
     const file = avatar.input.files[0];
     if (!file) return;
@@ -1957,13 +1937,8 @@ function editProfileForm(profile) {
   if (profile.avatar) {
     // your face off the site: the file is deleted, not just hidden
     const remove = make('button', 'quiet', 'Remove picture');
-    remove.type = 'button';
     remove.onclick = async () => {
-      try {
-        await post('/api/avatar/remove');
-      } catch (problem) {
-        return toast(problem.message);
-      }
+      if (!await postOrToast('/api/avatar/remove')) return;
       await refreshMe();
       preview.removeAttribute('src');
       remove.remove();
@@ -1977,7 +1952,6 @@ function editProfileForm(profile) {
 function passwordForm() {
   const old = field('Current password', 'password');
   const fresh = field('New password (8+ characters)', 'password');
-  old.input.autocomplete = 'current-password';
   fresh.input.autocomplete = 'new-password';
   fresh.input.minLength = 8;
   return makeForm('Change password', [old, fresh], 'Change password', async () => {
@@ -1989,7 +1963,6 @@ function passwordForm() {
 
 function deleteAccountForm() {
   const password = field('Type your password to confirm', 'password');
-  password.input.autocomplete = 'current-password';
   const form = makeForm('Delete account', [password], 'Delete my account forever', async () => {
     if (!confirm('Delete your account, all your collections and pictures? This cannot be undone.')) return;
     await post('/api/account/delete', { password: password.input.value });
@@ -2022,13 +1995,9 @@ function hiddenList() {
       const back = make('button', 'quiet', 'Bring back');
       back.setAttribute('aria-label', 'Bring back ' + work.title);
       back.onclick = async () => {
-        try {
-          await post('/api/unhide', { art_id: work.id });
-          item.remove();
-          toast(`“${short(work.title)}” can come back in your feed`);
-        } catch (problem) {
-          toast(problem.message);
-        }
+        if (!await postOrToast('/api/unhide', { art_id: work.id })) return;
+        item.remove();
+        toast(`“${short(work.title)}” can come back in your feed`);
       };
       item.append(make('span', '', short(work.title, 60)), back);
       list.append(item);
@@ -2041,11 +2010,7 @@ function resetFeedButton() {
   const button = make('button', 'quiet', 'Reset my feed: forget what I opened and hid');
   button.onclick = async () => {
     if (!confirm('Forget every work you opened and every "Not interested"? Your collections stay.')) return;
-    try {
-      await post('/api/feed/reset');
-    } catch (problem) {
-      return toast(problem.message);
-    }
+    if (!await postOrToast('/api/feed/reset')) return;
     button.textContent = 'Feed reset ✓';
     if ($('sort').value === 'foryou') newSearch();
   };
@@ -2055,7 +2020,8 @@ function resetFeedButton() {
 // your copy of everything stored about you, as a JSON file (the server sends it as a download)
 function exportButton() {
   const button = make('button', 'quiet', 'Download my data (JSON)');
-  button.onclick = () => { location.href = '/api/export'; };
+  // a download, not a step to another address: with your session over, the answer is an error, and would replace the page
+  button.onclick = () => Object.assign(make('a'), { href: '/api/export', download: '' }).click();
   return button;
 }
 
@@ -2072,7 +2038,6 @@ function codeField() {
 // The phone's number pad can't type a recovery code: this switches the box to letters
 function lostPhoneButton(code) {
   const button = make('button', 'quiet', 'Lost your phone? Use a recovery code');
-  button.type = 'button';
   button.onclick = () => {
     code.input.inputMode = 'text';
     code.input.autocomplete = 'off';
@@ -2093,7 +2058,6 @@ function mfaSection() {
   };
   const whenOn = () => {
     const password = field('Password', 'password');
-    password.input.autocomplete = 'current-password';
     const code = codeField();
     // turning it off needs both: someone with only your session (or only your phone) can't
     const form = makeForm('', [password, code], 'Turn off two-step login', async () => {
@@ -2103,7 +2067,6 @@ function mfaSection() {
     form.querySelector(':scope > button').classList.add('danger');
     // same password and code, other button: 8 new recovery codes (the old ones stop working)
     const renew = make('button', 'quiet', 'Get new recovery codes instead');
-    renew.type = 'button';
     renew.onclick = async () => {
       try {
         const { recovery } = await post('/api/mfa/codes', { password: password.input.value, code: code.input.value });
@@ -2121,7 +2084,6 @@ function mfaSection() {
   const whenOff = () => {
     // your password first: a stolen session must not turn it on with the thief's phone (you'd be locked out)
     const password = field('Password', 'password');
-    password.input.autocomplete = 'current-password';
     const start = makeForm('', [password], 'Turn on two-step login', async () => {
       const setup = await post('/api/mfa/start', { password: password.input.value });
       const key = make('code', 'mfa-key', setup.secret.match(/.{1,4}/g).join(' '));
@@ -2177,11 +2139,7 @@ function sessionList() {
         const end = make('button', 'quiet', 'Log out');
         end.setAttribute('aria-label', `Log out ${deviceName(session.ua)}, ${session.ip || ''}`);  // which one, for screen readers
         end.onclick = async () => {
-          try {
-            await post(`/api/sessions/${session.id}/end`);
-          } catch (problem) {
-            return toast(problem.message);
-          }
+          if (!await postOrToast(`/api/sessions/${session.id}/end`)) return;
           item.remove();
           toast('That device is logged out');
         };
@@ -2207,7 +2165,8 @@ const ACTIVITY_TEXT = {
   recovery_codes_failed: 'Wrong password or code (new recovery codes)',
   session_new_ip: 'Device moved to a new address',
 };
-const WARNING_EVENTS = ['login_failed', 'mfa_failed', 'login_throttled', 'password_change_failed', 'recovery_codes_failed'];
+const WARNING_EVENTS = ['login_failed', 'mfa_failed', 'login_throttled', 'password_change_failed', 'recovery_codes_failed',
+  'account_delete_failed', 'mfa_change_failed'];
 
 function activityList() {
   const list = make('ul', 'session-list activity-list');
@@ -2257,11 +2216,7 @@ function logoutButton() {
   const everywhere = make('button', 'quiet', 'Log out everywhere');
   everywhere.onclick = async () => {
     if (!confirm('Log out on every device, this one too?')) return;
-    try {
-      await post('/api/logout/all');
-    } catch (problem) {
-      return toast(problem.message);
-    }
+    if (!await postOrToast('/api/logout/all')) return;
     await refreshMe();
     showLogin();
     toast('Logged out everywhere');
@@ -2276,17 +2231,8 @@ function logoutButton() {
 let editing = false;  // touch screens: are the tools on the works showing?
 
 async function showCollection(id) {
-  let collection;
-  try {
-    collection = await fetchPage('/api/collections/' + id, '#collection/' + id);
-  } catch (problem) {
-    // only a 404 means it's gone; anything else (server stopped, a crash) is worth another try
-    if (problem.message !== '404') {
-      setTitle('Not loaded');
-      return openAccount(...notLoaded(() => showCollection(id)));
-    }
-    return notHere('This collection isn’t here', 'It was deleted, or it’s private.');
-  }
+  const collection = await fetchPage('/api/collections/' + id, '#collection/' + id,
+    () => showCollection(id), ['This collection isn’t here', 'It was deleted, or it’s private.']);
   if (!collection) return;
   const again = pageShown === '#collection/' + id && $('account').open;  // the same page, after a change
   const place = again ? $('account').scrollTop : startOf('#collection/' + id);
@@ -2316,7 +2262,7 @@ async function showCollection(id) {
 
   // --- header, on the petrol band ---
   const owner = make('button', 'quiet owner');
-  if (collection.avatar) owner.append(miniAvatar(collection.avatar));
+  if (collection.avatar) owner.append(makeAvatar('mini-avatar', collection.avatar));
   owner.append('by ' + collection.display_name);
   owner.onclick = () => showProfile(collection.username);
 
@@ -2393,13 +2339,8 @@ async function showCollection(id) {
     if (cards.every((card, i) => card.work === everything[i])) return;  // nothing moved
     everything.splice(0, everything.length, ...cards.map(card => card.work));
     everything.forEach((work, i) => { work.position = i + 1; });
-    try {
-      await post(`/api/collections/${id}/order`, { order: everything.map(keyOf) });
-      toast('New order saved');
-    } catch (problem) {
-      toast(problem.message);
-      reload();
-    }
+    if (await postOrToast(`/api/collections/${id}/order`, { order: everything.map(keyOf) })) toast('New order saved');
+    else reload();
   }
 
   function miniCard(work) {
@@ -2459,22 +2400,18 @@ async function showCollection(id) {
   }
 
   async function removeItem(work) {
-    try {
-      if (work.isPicture) {
-        if (!confirm('Delete this picture? This cannot be undone.')) return;
-        await post(`/api/pics/${work.picture.id}/delete`);
-      } else {
-        await post(`/api/collections/${id}/unart`, { art_id: work.id });
-        toast(`Removed “${short(work.title)}”`, {
-          label: 'Undo',
-          run: async () => {  // back in the same place
-            await post(`/api/collections/${id}/art`, { art_id: work.id, position: work.position });
-            await Promise.all([refreshMe(), reload()]);
-          },
-        });
-      }
-    } catch (problem) {
-      return toast(problem.message);
+    if (work.isPicture) {
+      if (!confirm('Delete this picture? This cannot be undone.')) return;
+      if (!await postOrToast(`/api/pics/${work.picture.id}/delete`)) return;
+    } else {
+      if (!await postOrToast(`/api/collections/${id}/unart`, { art_id: work.id })) return;
+      toast(`Removed “${short(work.title)}”`, {
+        label: 'Undo',
+        run: async () => {  // back in the same place
+          await post(`/api/collections/${id}/art`, { art_id: work.id, position: work.position });
+          await Promise.all([refreshMe(), reload()]);
+        },
+      });
     }
     await Promise.all([work.isPicture || refreshMe(), reload()]);  // pictures aren't in me.saved
   }
@@ -2526,14 +2463,10 @@ function captionField(work) {
   input.setAttribute('aria-label', `Caption of uploaded picture ${work.position}`);  // one box per picture: say which
   const save = async () => {
     if (input.value === (picture.title || '')) return;
-    try {
-      await post(`/api/pics/${picture.id}/caption`, { title: input.value });
-      picture.title = input.value;
-      work.title = input.value || 'Picture';  // the viewer shows it right away
-      toast('Caption saved');
-    } catch (problem) {
-      toast(problem.message);
-    }
+    if (!await postOrToast(`/api/pics/${picture.id}/caption`, { title: input.value })) return;
+    picture.title = input.value;
+    work.title = input.value || 'Picture';  // the viewer shows it right away
+    toast('Caption saved');
   };
   input.onchange = save;
   input.onkeydown = event => { if (event.key === 'Enter') input.blur(); };
@@ -2625,12 +2558,9 @@ function editCollection(collection, reload) {
   const remove = make('button', 'quiet danger', 'Delete this collection');
   remove.onclick = async () => {
     if (!confirm(`Delete “${collection.name}” and everything in it? This cannot be undone.`)) return;
-    try {
-      await post(`/api/collections/${collection.id}/delete`);
-    } catch (problem) {
-      return toast(problem.message);
-    }
+    if (!await postOrToast(`/api/collections/${collection.id}/delete`)) return;
     await refreshMe();
+    details.remove();  // with what was typed in it: offerUnsaved() must not offer to go back to it
     showProfile(collection.username);
     toast(`Deleted “${short(collection.name)}”`);
   };
@@ -2646,16 +2576,10 @@ function fillSaveBox() {
   if (!me) askName(false);  // else it stays: you may be typing a name when this refreshes
   $('save-box').hidden = !me || !$('new-collection').hidden;
   $('login-to-save').hidden = Boolean(me);
-  const options = (me ? me.collections : []).map(collection => {
-    const option = make('option', '', collection.name);
-    option.value = collection.id;
-    return option;
-  });
-  const add = make('option', '', '+ New collection…');
-  add.value = 'new';
-  $('save-to').replaceChildren(...options, add);
+  const options = (me ? me.collections : []).map(collection => new Option(collection.name, collection.id));
+  $('save-to').replaceChildren(...options, new Option('+ New collection…', 'new'));
   // the collection you used last time (this visit or the last one) comes first
-  const remembered = chosen && chosen !== 'new' ? chosen : localStorage.getItem('lastCollection');
+  const remembered = chosen && chosen !== 'new' ? chosen : String(kept('lastCollection') || '');
   if (remembered && options.some(o => o.value === remembered)) $('save-to').value = remembered;
   else if (options.length) $('save-to').value = options[0].value;  // not on "+ New collection…"
   paintSave();
@@ -2681,7 +2605,7 @@ function paintSave() {
 // "+ New collection…": the menu makes place for a name box; then make it and save the work in it
 $('save-to').onchange = () => {
   if ($('save-to').value === 'new') return askName(true);
-  localStorage.setItem('lastCollection', $('save-to').value);
+  keep('lastCollection', $('save-to').value);
   paintSave();
 };
 
@@ -2705,7 +2629,7 @@ $('new-collection').onsubmit = async event => {
   try {
     const { id } = await post('/api/collections', { name: $('new-name').value });
     $('new-name').value = '';
-    localStorage.setItem('lastCollection', String(id));
+    keep('lastCollection', id);
     askName(false);
     await refreshMe();  // the menu has the new one now
     $('save-to').value = String(id);

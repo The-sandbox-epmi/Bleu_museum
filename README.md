@@ -22,7 +22,7 @@ git clone https://github.com/metmuseum/openaccess.git   # the Met's CSV (big)
 python3 server.py                                        # first run builds met.db (~30 s)
 ```
 
-Then open http://localhost:8765. Run the tests with `python3 -m unittest discover tests` (GitHub runs them on every push too; without `met.db` there, the tests that need it are skipped).
+Then open http://localhost:8765. Run the tests with `python3 -m unittest discover tests` (20 seconds; one of them visits the site in Chrome, if you have it, without opening a window). GitHub runs them on every push too; without `met.db` there, the tests that need it are skipped (here too, when it's from an older version: start `server.py` once, it updates it).
 
 **From another machine (the lab's attacker VM):** `HOST=0.0.0.0 python3 server.py`, then open `http://<this computer's IP>:8765`. By default only this computer can connect. `PORT=8080` picks another port. Turn on HTTPS (below) first: passwords cross the network.
 
@@ -37,6 +37,7 @@ Then open http://localhost:8765. Run the tests with `python3 -m unittest discove
 ```bash
 openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 365 -subj /CN=localhost \
   -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"   # browsers read the name here; with HOST=0.0.0.0 add ,IP:<this computer's IP>
+chmod 600 key.pem   # Apple's openssl lets every account on this computer read it
 ```
 
 ## What it does

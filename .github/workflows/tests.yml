@@ -1,6 +1,6 @@
 # Runs the tests on every push and pull request.
-# met.db isn't here (it's built from the Met's big CSV), so the 12 tests that need it are skipped;
-# the accounts, security and audit-log tests all run.
+# met.db isn't here (it's built from the Met's big CSV), so the tests that need it are skipped;
+# the accounts, security and audit-log tests all run, and so does the visit in Chrome (GitHub's machines have it).
 name: tests
 
 on: [push, pull_request]
@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04  # not "latest": that's 26.04 now, and GitHub has no Python 3.9 for it
     strategy:
       matrix:
         python: ["3.9", "3.x"]  # the oldest the README promises, and the newest

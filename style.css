@@ -107,9 +107,7 @@ select:hover {
   background-color: var(--fill-hover);
 }
 
-button svg {
-  display: block;
-  margin: auto;
+:is(button, a) svg {
   fill: none;
   stroke: currentColor;
   stroke-width: 2;
@@ -117,11 +115,29 @@ button svg {
   stroke-linejoin: round;
 }
 
-/* a button that is switched on */
-button[aria-pressed=true] {
+button svg {
+  display: block;
+  margin: auto;
+}
+
+[hidden] {
+  display: none !important;  /* else a rule that makes it a grid or a flex box shows it */
+}
+
+/* petrol: a button that is switched on, and the main one of a page, a form or the viewer */
+button[aria-pressed=true],
+.main,
+.stack > button:not(.quiet),
+:is(#save, #new-collection button) {
   background: var(--blue);
   color: #fff;
   font-weight: 600;
+}
+
+.main:hover,
+.stack > button:not(.quiet):hover,
+:is(#save, #new-collection button):hover {
+  background: #0b3d58;
 }
 
 :focus-visible {
@@ -130,7 +146,6 @@ button[aria-pressed=true] {
 }
 
 /* ========== 1. TOP BAR ========== */
-/* grey-white bar under the petrol name band; glass once it sticks */
 /* off screen until a keyboard user tabs to it */
 #skip {
   position: absolute;
@@ -154,6 +169,7 @@ button[aria-pressed=true] {
   outline: none;  /* only the fallback target when there's no work yet */
 }
 
+/* grey-white bar under the petrol name band; glass once it sticks */
 header {
   position: sticky;
   top: 0;
@@ -163,7 +179,6 @@ header {
   align-items: center;
   gap: 6px;
   padding: 8px var(--side);
-  color: var(--text);
   background: #f2f3f5;
   box-shadow: inset 0 -.5px var(--hair);
   backdrop-filter: blur(24px) saturate(1.8);
@@ -191,7 +206,6 @@ header :is(input, select, button) {
   min-height: 36px;
   padding-block: 4px;
   font-size: .9375rem;
-  border-radius: 999px;
   background-color: #fff;
   box-shadow: inset 0 0 0 .5px var(--hair), 0 1px 2px #0000000d;
 }
@@ -199,12 +213,6 @@ header :is(input, select, button) {
 header :is(select, button:not([aria-pressed=true])):hover,
 #search:focus {
   background-color: #fafafa;
-}
-
-/* switched on: petrol blue with white text */
-header button[aria-pressed=true] {
-  background: var(--blue);
-  color: #fff;
 }
 
 header button {
@@ -318,10 +326,13 @@ header option {
   white-space: nowrap;
 }
 
+/* masonry: app.js sets how many columns, and gives each card its place, "grid-area: row / column / span N",
+   N = how many 8px rows the card (plus the gap under it) is tall. */
 #grid,
 .mini-grid.masonry {
-  display: grid;  /* app.js sets how many columns */
-  gap: clamp(36px, 4vw, 56px) clamp(20px, 3vw, 40px);
+  display: grid;
+  grid-auto-rows: 8px;
+  gap: 0 clamp(20px, 3vw, 40px);
 }
 
 #grid {
@@ -354,42 +365,6 @@ header option {
 .main {
   margin-top: 20px;
   padding-inline: 22px;
-  background: var(--blue);
-  color: #fff;
-  font-weight: 600;
-}
-
-.main:hover {
-  background: #0b3d58;
-}
-
-/* masonry: app.js adds .masonry and gives each card its place, "grid-area: row / column / span N",
-   N = how many 8px rows the card (plus the gap under it) is tall. */
-:is(#grid, .mini-grid).masonry {
-  grid-auto-rows: 8px;
-  row-gap: 0;
-}
-
-#grid.masonry .frame {
-  position: relative;
-  display: block;
-  height: auto;
-}
-
-/* whole work at the column's width, never cropped */
-#grid.masonry .frame img {
-  width: 100%;
-  max-height: none;
-}
-
-/* no picture yet: a plate with a typical painting's shape, so the card already has a height */
-#grid.masonry .frame:empty,
-#grid.masonry .frame:has(img:not(.loaded)) {
-  aspect-ratio: 4 / 5;
-}
-
-#grid.masonry .frame:has(img:not(.loaded)) img {
-  position: absolute;  /* takes no room until it has loaded */
 }
 
 /* one work = a frame (image) + a label (text) */
@@ -400,7 +375,6 @@ header option {
   padding: 0;
   text-align: left;
   background: none;
-  border: 0;
   border-radius: 4px;
 }
 
@@ -413,17 +387,19 @@ header option {
 }
 
 .frame {
-  display: flex;
-  align-items: flex-end;
-  justify-content: flex-start;
-  height: 320px;
+  position: relative;
+  display: block;
 }
 
-/* waiting for its picture: a soft breathing plate, not an empty hole */
-.frame:empty,
-.frame:has(img:not(.loaded)) {
+/* no picture (yet): a plate with a typical painting's shape, so the card already has a height */
+.frame:not(:has(.loaded)) {
+  aspect-ratio: 4 / 5;
   background: var(--wall-light);
   border-radius: 4px;
+}
+
+/* on its way: the plate breathes softly */
+.frame:not(:has(.loaded, span)) {
   animation: breathe-plate 1.6s ease-in-out infinite alternate;
 }
 
@@ -433,20 +409,27 @@ header option {
   }
 }
 
-/* the image failed: say so quietly inside the plate */
+/* the image failed: say so quietly in the middle of the plate */
 .frame > span {
-  margin: auto;
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
   font-size: .8125rem;
   color: var(--text-soft);
 }
 
+/* the whole work at the column's width, never cropped */
 .frame img {
   display: block;
-  max-width: 100%;
-  max-height: 100%;
+  width: 100%;
   box-shadow: 0 6px 20px #1d1d1f26;
   opacity: 0;
   transition: opacity .5s;
+}
+
+.frame img:not(.loaded) {
+  position: absolute;  /* takes no room until it has loaded */
 }
 
 .frame img.loaded {
@@ -719,7 +702,7 @@ dialog {
   z-index: -1;
 }
 
-/* floating glass control: the only blur in the viewer */
+/* floating glass control */
 #zoom-buttons {
   position: absolute;
   right: 16px;
@@ -743,8 +726,8 @@ dialog {
   background: var(--fill);
 }
 
-#zoom-level {
-  min-width: 72px;
+#zoom-buttons #zoom-level {
+  min-width: 5em;  /* "1000%": the buttons don't move when the number gets longer */
   font-size: .9375rem;
   font-variant-numeric: tabular-nums;
 }
@@ -1033,14 +1016,6 @@ dd {
   font-weight: 500;
 }
 
-:is(#met-link, #full-image) svg {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 2;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-
 /* ========== SLIDESHOW: the image takes the whole viewer ========== */
 #viewer-layout.slideshow {
   grid-template-columns: minmax(0, 1fr);
@@ -1104,15 +1079,6 @@ dd {
     order: -1;
   }
 
-  /* touch screens keep 44px targets */
-  header :is(input, select, button) {
-    min-height: 44px;
-  }
-
-  .frame {
-    height: 260px;
-  }
-
   .slideshow #zoom-buttons {
     display: none;  /* the caption needs the room; pinch still zooms */
   }
@@ -1129,12 +1095,14 @@ dd {
   }
 }
 
-@media (pointer: coarse) {
-  /* a finger needs 44px, on a tablet too */
+/* a finger needs 44px, on a tablet too */
+@media (max-width: 800px), (pointer: coarse) {
   header :is(input, select, button) {
     min-height: 44px;
   }
+}
 
+@media (pointer: coarse) {
   /* an iPhone zooms the whole page in when you tap a field with smaller text, and stays zoomed */
   header :is(input, select) {
     font-size: 1rem;
@@ -1387,25 +1355,18 @@ dd {
 
 /* a text-like button */
 button.quiet {
-  min-height: 44px;
   padding-inline: 0;
   background: none;
   color: var(--accent-text);
 }
 
 button.quiet:hover {
-  background: none;
   text-decoration: underline;
   text-underline-offset: 3px;
 }
 
 button.danger {
   color: var(--red);
-}
-
-/* last buttons of a page (Log out, Delete this collection) */
-#account-body > button.quiet:last-child {
-  margin-top: 24px;
 }
 
 /* --- profile --- */
@@ -1415,10 +1376,6 @@ button.danger {
   align-items: center;
   gap: 16px;
   text-align: center;
-}
-
-.profile-head h2 {
-  font-size: clamp(2.25rem, 5vw, 3rem);
 }
 
 .avatar {
@@ -1553,7 +1510,6 @@ button.danger {
   border-radius: 8px;
   background: none;
   color: var(--accent-text);
-  font-size: .8125rem;
   font-weight: 600;
 }
 
@@ -1562,16 +1518,8 @@ button.danger {
   font-weight: 600;
 }
 
-.caps-warning[hidden] {
-  display: none;
-}
-
 .show-password:hover {
   background: var(--fill);
-}
-
-.field[hidden] {
-  display: none;  /* .field's grid would beat [hidden] */
 }
 
 .mfa {
@@ -1663,17 +1611,10 @@ button.danger {
   outline-offset: 2px;
 }
 
-/* the main button of a form: petrol, like switched-on buttons in the bar */
+/* the main button of a form */
 .stack > button:not(.quiet) {
   justify-self: start;
   padding-inline: 22px;
-  background: var(--blue);
-  color: #fff;
-  font-weight: 600;
-}
-
-.stack > button:not(.quiet):hover {
-  background: #0b3d58;
 }
 
 /* log in: the form alone, centred */
@@ -1761,7 +1702,6 @@ button.danger {
 .mini img {
   display: block;
   width: 100%;
-  height: auto;
   border-radius: 2px;
   box-shadow: 0 6px 20px #1d1d1f26;
   transition: transform .4s var(--ease), box-shadow .4s var(--ease);
@@ -1793,7 +1733,7 @@ button.danger {
   font: 600 1.1875rem/1.2 var(--serif);
 }
 
-/* the owner's tool buttons on a card (see .mini-tools): small glass pills */
+/* the owner's tool buttons on a card (see .mini-tools): small white pills */
 .mini button.quiet {
   min-width: 32px;
   min-height: 32px;
@@ -1818,10 +1758,6 @@ button.danger {
   margin: 16px 0;
 }
 
-:is(#save-box, #new-collection)[hidden] {
-  display: none;
-}
-
 :is(#save-box select, #new-name) {
   flex: 1;
   min-width: 0;
@@ -1829,13 +1765,6 @@ button.danger {
 
 :is(#save, #new-collection button) {
   padding-inline: 20px;
-  background: var(--blue);
-  color: #fff;
-  font-weight: 600;
-}
-
-:is(#save, #new-collection button):hover {
-  background: #0b3d58;
 }
 
 /* checkbox + its text on one line */
@@ -1915,7 +1844,7 @@ dd .chip {
   color: #1d1d1f;
 }
 
-#listen:not([hidden]) {
+#listen {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1965,7 +1894,6 @@ dd .chip {
 /* ========== PROFILE ========== */
 .profile-head .stats {
   margin: 0;
-  color: var(--text);
   font-size: .9375rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
@@ -2022,7 +1950,6 @@ dd .chip {
   padding: 0;
   overflow: hidden;
   border-radius: 10px;
-  background: var(--fill);
 }
 
 .recent-work img {
@@ -2080,7 +2007,7 @@ dd .chip {
 }
 
 button.quiet.add {
-  margin-top: 8px;
+  margin-top: 24px;
   padding-inline: 16px;
   font-weight: 600;
 }
@@ -2270,7 +2197,7 @@ button.quiet.add {
 }
 
 /* in the viewer: under the picture, above the zoom buttons */
-@media (min-width: 801px) {
+@media (min-width: 801px) and (orientation: landscape), (min-width: 1025px) {
   #viewer-layout:not(.slideshow) ~ .toast {
     left: calc((100% - var(--panel)) / 2);
     bottom: 84px;
@@ -2285,7 +2212,6 @@ button.quiet.add {
   flex: none;             /* the words make room, the button stays on one line */
   min-height: 36px;
   padding: 6px 16px;
-  color: #fff;
   font-weight: 600;
   background: #ffffff26;
 }
@@ -2371,7 +2297,6 @@ button.quiet.add {
 /* viewer: where this work is already saved */
 #saved-in {
   margin: -8px 0 0;
-  color: var(--text-soft);
   font-size: .8125rem;
 }
 
@@ -2433,10 +2358,7 @@ button.quiet.add {
     position: absolute;
     inset: 0 auto auto 0;
     width: 100%;
-    max-width: none;
     height: auto;
-    max-height: none;
-    overflow: visible;
     background: #fff !important;
   }
 
@@ -2444,7 +2366,6 @@ button.quiet.add {
   #stage {
     display: block !important;
     height: auto;
-    padding: 0;
     overflow: visible;
     background: none !important;  /* the soft grey of the screen */
   }
@@ -2456,7 +2377,6 @@ button.quiet.add {
   }
 
   #big-image {
-    position: static;
     width: auto;
     max-width: 100%;
     height: auto;
@@ -2468,7 +2388,6 @@ button.quiet.add {
   aside {
     padding: 24px 0 0 !important;
     overflow: visible;
-    box-shadow: none;
   }
 
   #account-body,
@@ -2488,7 +2407,6 @@ button.quiet.add {
     margin: 0;
     padding: 5px 0;
     border-top: .5px solid #0000001a;
-    border-bottom: 0;
     line-height: 1.45;
   }
 

@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import socket
 import sqlite3
 import ssl
 import sys
@@ -21,13 +22,12 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
-from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
 import build_db
 import users_db
-from explain import explain
+from explain import NOBODY, explain
 from french import in_english
 
 PORT = int(os.environ.get("PORT", 8765))
@@ -40,7 +40,7 @@ FEW = 2  # a search with this many works or less may be a typo ("portait" is on 
 # words that say nothing about the art: "the cat" is a search for cat (alone, "a" still searches for a)
 LITTLE_WORDS = set("the a an of and in on to with by for from at s le la les l un une du des de d et en au aux avec dans sur".split())
 ALSO = {"african": "africa", "armour": "armor", "jewellery": "jewelry", "colour": "color", "grey": "gray"}  # as the Met says it
-MAX_WORDS = 10  # most words one search looks for
+MAX_WORDS = 10  # most words one search looks for: more than anyone types. 200 cost the server 3 s
 # the feed doesn't look at the department: a taste for "Prints" isn't one for all of Drawings and Prints
 ABOUT_THE_ART = "{title artist culture medium kind classification tags}"
 FEED_TERMS = 8  # how many of your favourite artists/tags/cultures the feed looks for
@@ -57,15 +57,19 @@ FILES = {
     "/icon.png": ("icon.png", "image/png"),
     "/manifest.json": ("manifest.json", "application/manifest+json"),
 }
-PUBLIC = r"/api/(search|images|suggest|departments|work/\d+|image/\d+)$"  # answers with nothing about you in them
+PUBLIC = r"/api/(search|images|suggest|departments|work/\d+)$"  # answers with nothing about you in them
 squeeze = functools.lru_cache(8)(functools.partial(gzip.compress, mtime=0))  # mtime=0: same file, same bytes, same ETag
-slots = threading.Semaphore(10)  # stay polite with the Met API
-pool = ThreadPoolExecutor(10)    # looks up the works of one /api/images request side by side
-fails = {}  # "ip:1.2.3.4" or "user:alice" -> times of recent failed logins
+pool = ThreadPoolExecutor(10)  # asks the Met about 10 works at once, not more: stay polite
+MAX_LOOKUPS = 100  # works one address may have waiting for the Met: the pool is everyone's (a page asks for ~40)
+lookups = Counter()  # "1.2.3.4" -> how many it has waiting now
+lookups_lock = threading.Lock()
+fails = {}  # "ip:1.2.3.4" or "user@*:alice" -> times of recent failed logins
 signups = {}  # "1.2.3.4" -> times of recent signup tries
 fails_lock = threading.Lock()  # guards both
 MAX_FAILS = 5  # per minute, per address AND per username (so many addresses can't hammer one account)
 MAX_SIGNUPS = 10  # per hour, per address: no account farms, no guessing usernames through "already taken"
+MAX_LINE = 4000  # characters of a request's first line; the page's longest is 2,000: a search of 200 Chinese letters
+MAX_FORM = 256 * 1024  # bytes of JSON; the longest honest one is the new order of 10,000 works, 140 KB. Unpacked, it can take 30 times that
 # What the page may load. Blocks injected scripts, and other sites framing us (clickjacking).
 # blob: = a picture you picked, previewed before it's uploaded; data: = the small SVG icons in style.css
 CSP = ("default-src 'self'; img-src 'self' blob: data: https://*.metmuseum.org; "
@@ -82,6 +86,8 @@ SENT = object()  # a route returns this when it already sent its own answer (fil
 def connect():
     con = sqlite3.connect(build_db.DB, timeout=10)
     con.row_factory = sqlite3.Row
+    # read the file as memory: without it, all threads wait for one lock inside SQLite (16 searches at once: 8 s, not 2)
+    con.execute("PRAGMA mmap_size = 268435456")
     return con
 
 
@@ -89,8 +95,8 @@ def param(p, k):
     return p.get(k, [""])[0]
 
 
-def num(p, k, default=0):
-    return int(param(p, k)) if re.fullmatch(r"-?\d{1,9}", param(p, k)) else default
+def num(p, k):
+    return int(param(p, k)) if re.fullmatch(r"-?\d{1,9}", param(p, k)) else 0
 
 
 CENTURY = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)[\s-]+century\b(\s*b\.?c\b\.?(?:e\b\.?)?)?")
@@ -128,7 +134,6 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     offset = instead of the page's."""
     get = lambda k: param(p, k)
     where, args, join = [], [], ""
-    # 10 different words is more than anyone types; 200 cost the server 3 s a search
     start, end, text = century_of(get("q").lower())
     words = words_of(text)
     # "cats" finds "cat" too, "armour" finds "armor", and "épée" finds swords
@@ -147,15 +152,20 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     if get("dept"):
         where.append("art.department = ?")  # the search index has one too
         args.append(get("dept"))
+
+    def since(year):  # a work that ended as the period began isn't in it: "1700–1800" isn't 19th century. Dated 1800 is
+        where.append("(y1 > ? OR y0 >= ?)")
+        args.extend([year, year or 1])  # there's no year 0: the Met writes it on undated works
+
     if get("from"):
-        where.append("y1 >= ?")
-        args.append(num(p, "from"))
+        since(num(p, "from"))
     if get("to"):
         where.append("y0 < ?")
         args.append(num(p, "to"))
     if end is not None:
-        where.append("y1 > ? AND y0 < ?")  # "1700–1800" isn't 19th century
-        args += [start, end]
+        since(start)
+        where.append("y0 < ?")
+        args.append(end)
     if get("hl") == "1":
         where.append("highlight = 1")
     cond = "WHERE " + " AND ".join(where) if where else ""
@@ -164,7 +174,7 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     if sort == "old":
         order = "y0 IS NULL, y0, art.id"
     elif sort == "new":
-        order = "y1 IS NULL, y1 DESC, art.id"
+        order = "min(y0, y1) DESC, art.id"  # when it was begun: "1800–1999" isn't newer than 1990 (no year: last)
     elif (sort == "best" and words) or match:
         # title and artist count most, the department least
         order = "bm25(fts, 8, 8, 3, 1, 3, 1, 2, .5, 2) - highlight * 4, art.id"
@@ -173,11 +183,10 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
             order = "art.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?), " + order
             order_args = [" AND ".join(f'("{w}" OR "{w}s"{also(w)})' for w in words)]
     else:  # shuffle: same seed = same order, so paging works
-        order, order_args = "(art.id * ?) % 999983, art.id", [max(1, num(p, "seed", 1))]
+        order, order_args = "(art.id * ?) % 999983, art.id", [max(1, num(p, "seed"))]
 
-    with_con = connect()
-    try:
-        total = with_con.execute(f"SELECT count(*) FROM art {join} {cond}", args).fetchone()[0]
+    with closing(connect()) as con:
+        total = con.execute(f"SELECT count(*) FROM art {join} {cond}", args).fetchone()[0]
         query = f"SELECT art.* FROM art {join} {cond} ORDER BY {order} LIMIT ? OFFSET ?"
         score_args = []
         if match:
@@ -194,9 +203,7 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
                                                      ORDER BY score, id) - 1) / 2, score, id
                         LIMIT ? OFFSET ?"""
         # placeholders in SELECT come before the ones in WHERE, so score_args go first
-        found = with_con.execute(query, [*score_args, *args, *order_args, limit, max(0, num(p, "offset") if offset is None else offset)]).fetchall()
-    finally:
-        with_con.close()
+        found = con.execute(query, [*score_args, *args, *order_args, limit, max(0, num(p, "offset") if offset is None else offset)]).fetchall()
     items = [as_work(r) for r in found]
     for item in items:
         item.pop("score", None)
@@ -213,12 +220,8 @@ def wider(p):
 
 
 def departments():
-    con = connect()
-    try:
-        return [list(r) for r in con.execute(
-            "SELECT department, count(*) FROM art GROUP BY 1 ORDER BY 1")]
-    finally:
-        con.close()
+    with closing(connect()) as con:
+        return [list(r) for r in con.execute("SELECT department, count(*) FROM art GROUP BY 1 ORDER BY 1")]
 
 
 def image(oid):
@@ -230,16 +233,15 @@ def image(oid):
                 # not a work here: don't ask the Met (a script could get us blocked) and don't store it
                 return {"small": "", "large": "", "extra": []}
             o = {}
-            with slots:
-                try:
-                    req = urllib.request.Request(API.format(oid), headers={"User-Agent": "art-viewer/1.0"})
-                    with urllib.request.urlopen(req, timeout=15) as r:
-                        o = json.load(r)
-                    if o.get("objectID") != oid:  # "try later" sent as a 200: stored, it would mean "no picture" for good
-                        raise ValueError("not an answer about this work")
-                except urllib.error.HTTPError as e:
-                    if e.code != 404:  # 404 = gone for good; anything else may work later
-                        raise
+            try:
+                req = urllib.request.Request(API.format(oid), headers={"User-Agent": "art-viewer/1.0"})
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    o = json.load(r)
+                if o.get("objectID") != oid:  # "try later" sent as a 200: stored, it would mean "no picture" for good
+                    raise ValueError("not an answer about this work")
+            except urllib.error.HTTPError as e:
+                if e.code != 404:  # 404 = gone for good; anything else may work later
+                    raise
             row = {"small": o.get("primaryImageSmall") or "", "large": o.get("primaryImage") or "",
                    "extra": json.dumps(o.get("additionalImages") or [])}
             try:
@@ -266,6 +268,8 @@ def as_work(row):
         original = " · ".join(p for p in parts if p != title)
         work["title"] = title.removesuffix(original).strip() or title  # some repeat the original at the end
         work["original"] = original
+    work["makers"] = [name for name in (work.get("artist") or "").split("|") if name]
+    work["artist"] = ", ".join(work["makers"])
     work["about"] = explain(work)
     return work
 
@@ -292,13 +296,23 @@ def denials_logged(uid, ip, path):
         raise
 
 
+@contextmanager
+def refusal_logged(event, name, ip, **extra):
+    """A wrong password or code inside goes to the audit log: maybe a stolen session, guessing."""
+    try:
+        yield
+    except users_db.Bad:
+        users_db.audit(event, name, ip, **extra)
+        raise
+
+
 def audited_upload(save, uid, ip, *args):
     """save(uid, *args), the picture last. A refused picture goes to the audit log with its first
     bytes, so a script dressed up as a picture shows up there (3c3f706870 = "<?php")."""
     try:
         return save(uid, *args)
     except users_db.Bad as e:
-        if e.code in (413, 415):
+        if e.code in (413, 415, 507):  # 507: the disk is nearly full, maybe someone is filling it
             users_db.audit("upload_rejected", users_db.username_of(uid), ip, reason=str(e), head=args[-1][:8].hex())
         raise
 
@@ -329,10 +343,10 @@ def suggest(text):
 
     names, seen = [], set()
     # from a joint credit ("Winslow Homer, Harper's Weekly") only the one you're typing
-    for artist in (name for credit, _ in rows for name in credit.split(", ") if is_meant(name)):
+    for artist in (name for credit, _ in rows for name in credit.split("|") if is_meant(name)):
         # "Teisai Hokuba 蹄斎北馬" -> "Teisai Hokuba": the name in another script at the end goes (search finds both)
         name = re.sub(r"\s+[^\u0000-\u024f\s]+$", "", artist) or artist
-        if re.match(r"(unknown|unidentified|anonymous)\b", name, re.I):
+        if NOBODY.match(name):
             continue  # "no name" isn't an artist to suggest (searching for it still works)
         if name.lower() not in seen:
             seen.add(name.lower())
@@ -411,14 +425,14 @@ def did_you_mean(text):
 def art_id_of(f):
     """The form's art_id, if it's a work in met.db."""
     art_id = f.get("art_id")
-    if type(art_id) is not int or not arts([art_id]):
+    if type(art_id) is not int or not 0 < art_id < 2**31 or not arts([art_id]):
         raise users_db.Bad(400, "No such artwork")
     return art_id
 
 
 def recent_times(store, key, window):
     """store[key]'s times from the last `window` seconds. Forgets keys with nothing that recent,
-    so the dict can't grow forever. Call it holding fails_lock."""
+    so the dict can't grow forever. Call it holding the store's lock."""
     cutoff = time.time() - window
     for k in [k for k, times in store.items() if times[-1] < cutoff]:
         del store[k]
@@ -445,14 +459,24 @@ def rarity(term):
     return math.log((art_count() + 1) / (n + 1)) if n > 1 else 0
 
 
+def inside(term, text):
+    """Is it there as whole words? "Men" isn't in "Women"."""
+    return re.search(rf"(?<!\w){re.escape(term)}(?!\w)", text, re.I)
+
+
+NEXT_PLACE = re.compile(r", (?![^(]*\)|[a-z\d])")  # "Greek, Attic" is two places, "India (Rajasthan, Sirohi)" one. Like app.js
+
+
 def taste(weighted):
     """Your favourite things, from [(work, weight)]: artists, cultures, tags and kinds
     that come back most in what you like, rare ones first. Disliked ones (weight < 0) drop out."""
     score = Counter()
     for work, weight in weighted:
         for field, field_weight in FEED_FIELDS:
-            for term in (work[field] or "").split(", "):
-                if re.search(r"\w", term):
+            text = work[field] or ""
+            for term in (work["makers"] if field == "artist" else NEXT_PLACE.split(text) if field == "culture"
+                         else text.split(", ")):
+                if re.search(r"\w", term) and not NOBODY.match(term):  # nobody likes "Unknown"
                     score[term.strip()] += weight * field_weight
     candidates = [t for t, s in score.most_common(30) if s > 0]  # only check rarity of the top ones
     ranked = sorted(candidates, key=lambda t: score[t] * rarity(t), reverse=True)
@@ -461,7 +485,7 @@ def taste(weighted):
         if rarity(term) <= 0:
             continue
         # name variants ("Katsushika Hokusai 葛飾北斎") take one slot: keep the shorter, it matches both
-        same = next((c for c in chosen if c.lower() in term.lower() or term.lower() in c.lower()), None)
+        same = next((c for c in chosen if inside(c, term) or inside(term, c)), None)
         if same is None:
             chosen.append(term)
         elif len(term) < len(same):
@@ -471,13 +495,14 @@ def taste(weighted):
 
 def try_keys(name, ip):
     """What a password try counts against: the address, and the username. From an address that user has
-    logged in from, the username's count is separate: strangers' tries can't lock the owner out."""
+    logged in from, the username's count is separate: strangers' tries can't lock the owner out.
+    The name goes last: it's whatever was typed, and must not read as someone else's key."""
     known = users_db.known_address(name, ip)
-    return ["ip:" + ip, "user:" + name.lower() + (" from " + ip if known else "")]
+    return ["ip:" + ip, f"user@{ip if known else '*'}:{name.lower()}"]
 
 
 def take_try(keys):
-    """Count one password try for each key ("ip:…", "user:…"). False when a key already had
+    """Count one password try for each key ("ip:…", "user@…"). False when a key already had
     MAX_FAILS this minute. Counted before the password is checked, in one locked step, so tries
     sent all at once can't slip in while the first ones are still hashing."""
     with fails_lock:
@@ -510,23 +535,24 @@ def same_work(w):
     return w["artist"], re.split(r"[(,;]", w["title"], maxsplit=1)[0].strip().lower()
 
 
-def favourite_departments(weighted, top=2):
+def favourite_departments(weighted):
     score = Counter()
     for work, weight in weighted:
         score[work["department"]] += weight
-    return [d for d, s in score.most_common(top) if d and s > 0]
+    return [d for d, s in score.most_common(2) if d and s > 0]
 
 
 def reason(work, terms):
     """Which of your taste terms this work matched (the first one), or None."""
-    text = " | ".join(str(work[f] or "") for f, _ in FEED_FIELDS).lower()
-    return next((t for t in terms if t.lower() in text), None)
+    text = " | ".join(str(work[f] or "") for f, _ in FEED_FIELDS)
+    return next((t for t in terms if inside(t, text)), None)
 
 
 def my_taste(uid):
     """(taste terms, [(work, weight)], art ids to skip) for a user: what the feed knows about them."""
     weights, skip = users_db.signals(uid) if uid else ({}, [])
-    weighted = [(w, weights[w["id"]]) for w in arts(list(weights))]
+    strongest = sorted(weights, key=lambda art: -abs(weights[art]))[:500]  # all 10,000 took a second per page
+    weighted = [(w, weights[w["id"]]) for w in arts(strongest)]
     return taste(weighted), weighted, skip
 
 
@@ -572,8 +598,9 @@ def feed(p, uid):
     return {"total": pages * PAGE + rest, "page": PAGE, "items": items, "taste": terms}
 
 
-def images(ids):
-    """Image links of many works: {"id": {...}}, or {"id": None} if that one failed."""
+def images(ids, ip=None):
+    """Image links of many works: {"id": {...}}, or {"id": None} if that one failed, or if this address
+    already has MAX_LOOKUPS waiting (the page asks again a few seconds later)."""
     def one(oid):
         try:
             return image(oid)
@@ -584,31 +611,46 @@ def images(ids):
         rows = con.execute(f"SELECT * FROM images WHERE id IN ({','.join('?' * len(ids))})", ids)
         found = {r["id"]: {"small": r["small"], "large": r["large"], "extra": json.loads(r["extra"])} for r in rows}
     # the pool is only for works to ask the Met about: when the Met hangs, saved ones still come at once.
-    # pool.map runs one() on every id at the same time, and gives the answers back in order
     new = [i for i in ids if i not in found]
-    found.update(zip(new, pool.map(one, new)))
-    return {str(i): found[i] for i in ids}
+    with lookups_lock:
+        new = new[:max(0, MAX_LOOKUPS - lookups[ip])]
+        lookups[ip] += len(new)
+    try:
+        # pool.map runs one() on every id at the same time, and gives the answers back in order
+        found.update(zip(new, pool.map(one, new)))
+    finally:
+        with lookups_lock:
+            lookups[ip] -= len(new)
+            if not lookups[ip]:
+                del lookups[ip]  # only addresses with something waiting
+    return {str(i): found.get(i) for i in ids}
 
 
 MAX_CONNECTIONS = 32  # open at once per address (a browser uses ~6): one slowloris can't take every thread
 connections = {}      # "1.2.3.4" -> connections open now
-refused_logged = {}   # "1.2.3.4" -> when its last refusal was logged
 connections_lock = threading.Lock()
 
 
+GONE = (ConnectionError, socket.timeout, ssl.SSLError)  # tab closed, phone asleep: normal, not our error
+
+
 class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # macOS lets 0.0.0.0 and 127.0.0.1 share a port: two servers, and which one answers depends on where you ask from
+        with socket.socket() as knock:
+            knock.settimeout(1)  # HOST may be another computer's address: bind says so
+            if knock.connect_ex(self.server_address) == 0:
+                raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
+        super().server_bind()
+
     def process_request(self, request, client_address):
         ip = client_address[0]
         with connections_lock:
             full = connections.get(ip, 0) >= MAX_CONNECTIONS
             if not full:
                 connections[ip] = connections.get(ip, 0) + 1
-            log_it = full and time.time() - refused_logged.get(ip, 0) > 10  # once per 10 s: no log flood
-            if log_it:
-                refused_logged[ip] = time.time()
         if full:
-            if log_it:
-                users_db.audit("too_many_connections", None, ip, open=MAX_CONNECTIONS)
+            users_db.audit("too_many_connections", None, ip, open=MAX_CONNECTIONS)
             self.shutdown_request(request)  # closed at once: no thread for it
             return
         super().process_request(request, client_address)
@@ -623,8 +665,7 @@ class Server(ThreadingHTTPServer):
                     del connections[client_address[0]]  # the dict only holds addresses connected now
 
     def handle_error(self, request, client_address):
-        # a browser dropping a connection (tab closed, phone asleep) is normal: no traceback for that
-        if not isinstance(sys.exc_info()[1], (ConnectionError, ssl.SSLError)):
+        if not isinstance(sys.exc_info()[1], GONE):  # no traceback for that
             super().handle_error(request, client_address)
 
 
@@ -645,7 +686,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(name, value)
         self.end_headers()
         if self.command != "HEAD":
-            self.wfile.write(body)
+            for i in range(0, len(body), 65536):  # the 30 s are for each piece: a big picture on a slow line arrives
+                self.wfile.write(body[i:i + 65536])
 
     def end_headers(self):
         # a request that may have a body we didn't read (a refused POST, a GET with a body): close after it,
@@ -688,6 +730,9 @@ class Handler(BaseHTTPRequestHandler):
         ok = super().parse_request()
         if ok:
             users_db.request.ua = (self.headers.get("User-Agent") or "")[:200] or None  # for the audit log
+        if ok and len(self.requestline) > MAX_LINE:  # its end isn't in access.log: refused, or an attack could hide there
+            self.send_error(414)
+            return False
         return ok
 
     def send_revalidated(self, body, kind, tag, headers=()):
@@ -738,8 +783,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, body, headers=headers)
         except users_db.Bad as e:
             self.send(e.code, json.dumps({"error": str(e), **e.extra}).encode())
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        except GONE:
+            self.close_connection = True
         except Exception as e:
             print("error:", u.path, e, file=sys.stderr)  # details stay in the terminal, not the browser
             users_db.audit("server_error", None, self.client_address[0], path=self.path[:200], error=type(e).__name__)
@@ -747,11 +792,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def token(self):
         """The session token from the browser's cookie, or None."""
-        try:
-            jar = SimpleCookie(self.headers.get("Cookie", ""))
-        except CookieError:
-            return None
-        return jar["sid"].value if "sid" in jar else None
+        # not SimpleCookie: one cookie it can't read (another program on localhost, any port) and it drops them all
+        found = re.search(r"(?:^|;\s*)sid=([\w-]+)", self.headers.get("Cookie", ""))
+        return found and found[1]
 
     def get(self, u, uid):
         if u.path in FILES:
@@ -778,44 +821,36 @@ class Handler(BaseHTTPRequestHandler):
             p = parse_qs(u.query)
             found = feed(p, uid) if p.get("sort") == ["foryou"] else search(p)
             if found["total"] <= FEW and param(p, "q"):
-                found["meant"] = did_you_mean(param(p, "q")[:200])
+                found["meant"] = did_you_mean(param(p, "q"))
             # (also with no words: a department and an era with nothing in common)
             if not found["total"] and not found.get("meant"):
                 found["wider"] = wider(p)
             return found
         if u.path == "/api/images":
-            text = parse_qs(u.query).get("ids", [""])[0]
-            ids = [int(x) for x in text.split(",") if re.fullmatch(r"\d{1,9}", x)]
-            return images(list(dict.fromkeys(ids))[:MAX_IDS])
+            ids = [int(x) for x in param(parse_qs(u.query), "ids").split(",") if re.fullmatch(r"\d{1,9}", x)]
+            return images(list(dict.fromkeys(ids))[:MAX_IDS], self.client_address[0])
         if u.path == "/api/suggest":
-            return suggest(parse_qs(u.query).get("q", [""])[0][:60])
+            return suggest(param(parse_qs(u.query), "q")[:60])
         if u.path == "/api/departments":
             return departments()
         if m := re.fullmatch(r"/api/work/(\d{1,9})", u.path):
             if found := arts([int(m[1])]):
                 return found[0]
             raise users_db.Bad(404, "No such artwork")
-        if m := re.fullmatch(r"/api/image/(\d{1,9})", u.path):
-            return image(int(m[1]))
         if u.path == "/api/me":
             return uid and users_db.me(uid)  # null when logged out
+        if u.path in ("/api/hidden", "/api/activity", "/api/sessions", "/api/export") and not uid:
+            raise users_db.Bad(401, "Log in first")
         if u.path == "/api/hidden":  # your "Not interested" works (only yours)
-            if not uid:
-                raise users_db.Bad(401, "Log in first")
             return arts(users_db.hidden_works(uid))
         if u.path == "/api/activity":  # your account's recent logins, failed tries, changes
-            if not uid:
-                raise users_db.Bad(401, "Log in first")
             return users_db.activity(uid)
         if u.path == "/api/sessions":  # your devices logged in now
-            if not uid:
-                raise users_db.Bad(401, "Log in first")
             return users_db.sessions(uid, self.token())
         if u.path == "/api/export":  # "Download my data": a file, not a page
-            if not uid:
-                raise users_db.Bad(401, "Log in first")
             name = users_db.username_of(uid)
-            users_db.audit("data_exported", name, self.client_address[0])  # a stolen session's first move, too
+            if self.command == "GET":  # a HEAD gets no data
+                users_db.audit("data_exported", name, self.client_address[0])  # a stolen session's first move, too
             self.send(200, json.dumps(users_db.export_data(uid), indent=1).encode(),
                       headers=[("Content-Disposition", f'attachment; filename="bleu-museum-{name}.json"')])
             return SENT
@@ -845,10 +880,12 @@ class Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[0-9]{1,15}", size):  # isdigit() says yes to "²", and int() then crashes
             raise users_db.Bad(400, "bad Content-Length")
         size = int(size)
-        if size > users_db.MAX_UPLOAD:
-            raise users_db.Bad(413, "Pictures must be under 5 MB" if u.path.endswith(("/pics", "/avatar"))
-                               else "Request too big")
+        picture = u.path.endswith(("/pics", "/avatar"))
+        if size > (users_db.MAX_UPLOAD if picture else MAX_FORM):
+            raise users_db.Bad(413, "Pictures must be under 5 MB" if picture else "Request too big")
         body = self.rfile.read(size)
+        if len(body) < size:  # the tab was closed halfway: not half a picture
+            raise users_db.Bad(400, "Only part of it arrived")
 
         def form():
             try:
@@ -887,8 +924,8 @@ class Handler(BaseHTTPRequestHandler):
             except users_db.Bad as e:
                 if e.extra.get("wrong_code"):  # the password was right: someone may have it
                     users_db.audit("mfa_failed", name, ip)
-                elif not e.extra.get("mfa"):  # (asking for the code isn't a failure)
-                    users_db.audit("login_failed", name, ip)
+                else:  # mfa_asked and no login after it: someone has the password, not the phone
+                    users_db.audit("mfa_asked" if e.extra.get("mfa") else "login_failed", name, ip)
                 raise
             self.log_in(token)
             forget_tries(keys)
@@ -904,6 +941,9 @@ class Handler(BaseHTTPRequestHandler):
                 users_db.audit("logout", users_db.username_of(uid), ip)
             return {"ok": True}
 
+        if not u.path.startswith("/api/"):  # /wp-login.php, /xmlrpc.php: a scanner, logged in or not
+            self.unknown_path(uid)
+            raise users_db.Bad(404, "not found")
         if not uid:  # everything below needs an account
             raise users_db.Bad(401, "Log in first")
         if m := re.fullmatch(r"/api/sessions/(\d{1,9})/end", u.path):  # log out one device
@@ -921,16 +961,12 @@ class Handler(BaseHTTPRequestHandler):
             users_db.update_profile(uid, f.get("display_name"), f.get("bio"))
             return {"ok": True}
         if u.path == "/api/avatar/remove":
-            users_db.remove_avatar(uid)
+            users_db.set_avatar(uid, None)
             return {"ok": True}
         if u.path == "/api/avatar":
             return {"avatar": audited_upload(users_db.set_avatar, uid, ip, body)}
-        if u.path == "/api/mfa/confirm":
-            codes = users_db.mfa_confirm(uid, form().get("code"))
-            users_db.audit("mfa_enabled", users_db.username_of(uid), ip)
-            return {"recovery": codes}
-        if u.path in ("/api/password", "/api/account/delete", "/api/mfa/start", "/api/mfa/disable", "/api/mfa/codes"):
-            # these check your password too: a stolen session mustn't be a way to guess it without limit
+        if u.path in ("/api/password", "/api/account/delete", "/api/mfa/start", "/api/mfa/confirm", "/api/mfa/disable", "/api/mfa/codes"):
+            # these check your password or a code too: a stolen session mustn't be a way to guess it without limit
             name = users_db.username_of(uid)
             if u.path == "/api/password":
                 users_db.check_new_password(form().get("new"), name)  # a too-easy new one isn't a guess: no try used
@@ -940,49 +976,39 @@ class Handler(BaseHTTPRequestHandler):
                 raise users_db.Bad(429, "Too many tries: wait a minute")
         if u.path == "/api/password":
             f = form()
-            try:
+            with refusal_logged("password_change_failed", name, ip):
                 self.log_in(users_db.change_password(uid, f.get("old"), f.get("new")))
-            except users_db.Bad:
-                users_db.audit("password_change_failed", name, ip)
-                raise
             forget_tries(tries)
             users_db.audit("password_changed", name, ip)
             return {"ok": True}
         if u.path == "/api/mfa/start":
-            f = form()
-            try:
-                secret = users_db.mfa_start(uid, f.get("password"))
-            except users_db.Bad:
-                users_db.audit("mfa_change_failed", name, ip, action="on")
-                raise
+            with refusal_logged("mfa_change_failed", name, ip, action="on"):
+                secret = users_db.mfa_start(uid, form().get("password"))
             forget_tries(tries)
             return {"secret": secret, "uri": f"otpauth://totp/{quote('Bleu Museum:' + name)}?secret={secret}&issuer=Bleu%20Museum"}
+        if u.path == "/api/mfa/confirm":
+            with refusal_logged("mfa_change_failed", name, ip, action="on"):
+                codes = users_db.mfa_confirm(uid, form().get("code"))
+            forget_tries(tries)
+            users_db.audit("mfa_enabled", name, ip)
+            return {"recovery": codes}
         if u.path == "/api/mfa/disable":
             f = form()
-            try:
+            with refusal_logged("mfa_change_failed", name, ip, action="off"):
                 users_db.mfa_disable(uid, f.get("password"), f.get("code"))
-            except users_db.Bad:  # a stolen session guessing the password, or trying to take the second step off
-                users_db.audit("mfa_change_failed", name, ip, action="off")
-                raise
             forget_tries(tries)
             users_db.audit("mfa_disabled", name, ip)
             return {"ok": True}
         if u.path == "/api/mfa/codes":
             f = form()
-            try:
+            with refusal_logged("recovery_codes_failed", name, ip):
                 codes = users_db.mfa_new_codes(uid, f.get("password"), f.get("code"))
-            except users_db.Bad:
-                users_db.audit("recovery_codes_failed", name, ip)  # the right session but not the right secrets
-                raise
             forget_tries(tries)
             users_db.audit("recovery_codes_renewed", name, ip)
             return {"recovery": codes}
         if u.path == "/api/account/delete":
-            try:
+            with refusal_logged("account_delete_failed", name, ip):
                 users_db.delete_account(uid, form().get("password"))
-            except users_db.Bad:
-                users_db.audit("account_delete_failed", name, ip)
-                raise
             users_db.audit("account_deleted", name, ip)
             self.cookie = LOGGED_OUT
             return {"ok": True}
@@ -1038,22 +1064,19 @@ class Handler(BaseHTTPRequestHandler):
         """Every answer, one line in Apache's "combined" format: Wazuh's built-in web rules (SQL injection,
         XSS, scanners, floods of 400s) read it as it is. Quotes and control characters come escaped (\\" and \\n),
         so a request can't fake a line. Next to auth.log, so the tests write theirs to a temp folder."""
-        esc = lambda text: json.dumps(text or "-")[1:-1]
+        # cut, or 21 requests of 1 MB push all the others out of the log. The end stays: Wazuh wants its " HTTP/1.1"
+        esc = lambda text, most=500: json.dumps(text[:most] + text[most:][-9:] if text else "-")[1:-1]
         headers = getattr(self, "headers", None) or {}  # a garbled request line has none
         when = datetime.now(timezone.utc).strftime("%d/%b/%Y:%H:%M:%S +0000")
         users_db.append_log(users_db.AUDIT_LOG.with_name("access.log"),
-                            f'{self.client_address[0]} - - [{when}] "{esc(self.requestline)}" {int(code)} - '
+                            f'{self.client_address[0]} - - [{when}] "{esc(self.requestline, MAX_LINE)}" {int(code)} - '
                             f'"{esc(headers.get("Referer"))}" "{esc(headers.get("User-Agent"))}"')
 
 
 if __name__ == "__main__":
-    if not build_db.DB.exists():
-        print("First run: building the database (about 30 s)...")
+    if not build_db.up_to_date():
+        print("Building the database (about 30 s, only once)...")
         build_db.build()
-    with closing(connect()) as con:
-        if "date" not in [column["name"] for column in con.execute("PRAGMA table_info(fts)")]:
-            print("Updating the search (a few seconds, only once)...")  # a met.db made before it had them
-            build_db.index(con)
     users_db.init()
     try:
         server = Server((HOST, PORT), Handler)

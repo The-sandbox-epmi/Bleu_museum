@@ -3,11 +3,13 @@ import csv
 import os
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CSV = ROOT / "openaccess" / "MetObjects.csv"
 DB = ROOT / "met.db"
+VERSION = 1  # of what build() makes. One more = server.py builds everyone's met.db again
 
 
 def to_int(s):
@@ -25,8 +27,8 @@ def rows():
             g = lambda k: (r[k] or "").strip()
             yield (
                 int(r["Object ID"]), g("Title") or g("Object Name") or "Untitled",
-                # several makers are separated by "|"
-                ", ".join(dict.fromkeys(a.strip() for a in g("Artist Display Name").split("|") if a.strip())),
+                # several makers stay separated by "|": a name can have a comma ("Hobbs, Brockunier and Company")
+                "|".join(dict.fromkeys(a.strip() for a in g("Artist Display Name").split("|") if a.strip())),
                 g("Object Date"), to_int(g("Object Begin Date")), to_int(g("Object End Date")),
                 g("Department"), g("Culture"), g("Medium"), g("Object Name"),
                 g("Classification").replace("|", ", "), g("Dimensions"), g("Credit Line"),
@@ -34,17 +36,12 @@ def rows():
             )
 
 
-def index(con):
-    """(Re)make the search index from the art table: a few seconds. All or nothing, if it's stopped halfway.
-    With the department: it's often the only place that says a work is Egyptian or Islamic. And the date: "van gogh 1889"."""
-    con.executescript("""
-        BEGIN;
-        DROP TABLE IF EXISTS fts;
-        CREATE VIRTUAL TABLE fts USING fts5(title, artist, culture, medium, kind, classification, tags, department, date,
-            content='art', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
-        INSERT INTO fts(fts) VALUES ('rebuild');
-        COMMIT;
-    """)
+def up_to_date():
+    """Is met.db there, and made by this version of build()?"""
+    if not DB.exists():  # connecting would make an empty one
+        return False
+    with closing(sqlite3.connect(DB)) as con:
+        return con.execute("PRAGMA user_version").fetchone()[0] == VERSION
 
 
 def build():
@@ -57,7 +54,8 @@ def build():
     tmp = DB.with_suffix(".tmp")
     tmp.unlink(missing_ok=True)
     con = sqlite3.connect(tmp)
-    con.executescript("""
+    con.executescript(f"""
+        PRAGMA user_version = {VERSION};
         CREATE TABLE art (id INTEGER PRIMARY KEY, title, artist, date, y0 INTEGER, y1 INTEGER,
             department, culture, medium, kind, classification, dimensions, credit, gallery,
             tags, highlight INTEGER);
@@ -68,9 +66,12 @@ def build():
     con.executescript("""
         CREATE INDEX art_dept ON art(department);
         CREATE INDEX art_hl ON art(highlight);
+        -- the search index. With the department: it's often the only place that says a work is Egyptian or Islamic.
+        -- And the date: "van gogh 1889"
+        CREATE VIRTUAL TABLE fts USING fts5(title, artist, culture, medium, kind, classification, tags, department, date,
+            content='art', content_rowid='id', tokenize='unicode61 remove_diacritics 2');
+        INSERT INTO fts(fts) VALUES ('rebuild');
     """)
-    con.commit()
-    index(con)
     if DB.exists():  # a rebuild (newer CSV): keep the image links already looked up, asking again takes hours
         try:
             con.execute("ATTACH ? AS old", (str(DB),))

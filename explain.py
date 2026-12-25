@@ -101,7 +101,7 @@ roundel: A roundel is a round panel or ornament.
 stomacher: A stomacher is the stiff front panel of a woman's dress.
 corset: A corset laces tight to shape the body to the fashion of its day.
 earflare: Earflares were worn through large holes in the ear lobes, as a sign of rank.
-architectural model: Small models of houses and gardens were put in tombs in China, for the dead to use.
+architectural model: A model shows a building small. Some helped to plan it, others were made for a tomb, for the dead to use.
 figurine|statuette: Small figures like this could be a gift to a god, a thing for a grave, or simply something nice to own.
 bust\\b: A bust shows the head and shoulders. It's the classic way to honor a person.
 head\\b: Heads often survive alone, because the neck is the weak point of a statue.
@@ -258,6 +258,7 @@ electrum: Electrum is a natural mix of gold and silver.
 electrotype: An electrotype is an exact metal copy, grown on a mold with electricity.
 pewter: Pewter is mostly tin. It was the everyday metal of the table, before cheap china.
 steel: Steel is iron with a little carbon in it, which makes it hard enough to keep an edge.
+cast iron: Cast iron is poured into a mold while it's liquid.
 iron: Iron is hammered into shape while it's red hot.
 silver: Silver is soft enough to hammer, bend and engrave. It was also money: a lot of old silver was melted down.
 gold: Gold never rusts, so it can look new after thousands of years.
@@ -287,12 +288,15 @@ bone\\b|horn\\b|antler: Bone and horn were easy to find, and easy to carve.
 mahogany|walnut|oak|maple|cherry|satinwood|rosewood|boxwood|ebony|poplar|limewood|pine|beech|birch|teak|(?:[a-z]+ )?wood\\b: Wood rots, burns and gets eaten by insects, so every old piece that survives is a bit lucky.
 ink on (?:paper|silk)|ink and|ink: With ink there's no going back: each stroke stays.
 bamboo: Bamboo grows fast, and is light, strong and easy to split.
-amber: Amber is the sap of ancient trees, turned to stone.
+amber: Amber is the resin of ancient trees, turned to stone.
 stone\\b|greenstone|serpentin|slate|andesite|quartz\\b|soapstone|chlorite|gabbro|beryl|turquoise|gypsum: Stone lasts, so it's often what's left when the rest is gone.
 """)
 
-# words that sound like a material but aren't one here: "iron-brown", "lead-glazed", "silvered", "marbled paper"
-NOT_MADE_OF = re.compile(r"\b(?:[a-z]+-(?:brown|oxide|red|rust|rich|green|white|colored|blue|flecked|glazed?|like|stained|plated|tooled|tin)|silver(?:ed|ing|y|point)"
+# words that sound like a material but aren't one here: "iron-brown", "lead-glazed", "silvered", "marbled paper",
+# "ivory laid paper", "purple marble glass", "copper red glaze"
+NOT_MADE_OF = re.compile(r"\b(?:(?:ivory|amber|turquoise|marble|lead|amethyst|garnet|iron|copper|silver|basalt|pine|tortoiseshell|lace|hematite)[ -]"
+                         r"(?=(?:(?:white|blue|green) )?(?:glazes?|glass|ware|paper|stain|soot|splash|gall|laid|wove|wash|red|green|brown|oxide|white|colou?red)\b)"
+                         r"|[a-z]+-(?:brown|oxide|red|rust|rich|green|white|colored|blue|flecked|glazed?|like|stained|plated|tooled|tin)|silver(?:ed|ing|y|point)"
                          r"|goldpoint|bronzed|marble(?:d|ized)|shellac|shell gold|plastered|cottonwood|agateware|pineapple|ironstone|oil-spot|oil-gilt|temperature"
                          r"|(?:lead|copper|iron)(?:-| )(?:glazed?|underglaze)|coconut shell|leatherette|amber(?:ina|ine|gris))\b(?! chalk)", re.I)
 
@@ -504,7 +508,6 @@ Crowd Working Military Baseball Painting Sculpture Furniture Bamboo Winter Sun M
 Singing Riding Swimming Cloth Work Money War Wine Water Night Chess Goddess Putti""".split()) | {"Human Figures", "Coat of Arms", "Female Nudes", "Male Nudes",
     "Mythical Creatures", "Musical Instruments", "Playing Cards", "Bow and Arrow", "Stage Design", "Still Life"}
 
-NEXT_MAKER = re.compile(r", (?![^(]*\)|Sons\b|Jr|Inc|King of|Queen of|[a-zà-ÿ]|(?:(?!Anonymous)[^\W\d_]+, )*(?:late |early |mid-)?\d+(?:st|nd|rd|th) )")
 NOBODY = re.compile("anonym|unknown|unidentified|various|artist unknown|unrecorded", re.I)
 
 
@@ -591,7 +594,7 @@ def explain(work):
     words = f"{before} {name}".strip()
     article = "" if several or NO_ARTICLE.fullmatch(name) else \
         "an " if re.match(r"[aeiouéāō]|x-ray|heir|hour", words, re.I) and not re.match("eu|ew|uni|us|one|ute", words, re.I) else "a "
-    makers = [re.sub(r"\s*[(\[][^)\]]*[)\]]", "", m.split("\u3000")[0]).strip(" .") for m in NEXT_MAKER.split(get("artist"))]
+    makers = [re.sub(r"\s*[(\[][^)\]]*[)\]]", "", m.split("\u3000")[0]).strip(" .") for m in work["makers"]]
     makers = [m for m in makers if m and not NOBODY.match(m) and "century" not in m]
     credit = "credited to " + (and_list(makers) if len(makers) < 4 else f"{makers[0]} and {len(makers) - 1} others") if makers else ""
     made = " and ".join(filter(None, [when(get("date")), credit]))
@@ -604,10 +607,8 @@ def explain(work):
         age = round((date.today().year - (y0 + y1) / 2) / 100) * 100
         out.append(f"That's about {age:,} years ago.")
 
-    def note(notes, subject):
-        return next((n for pattern, n in notes if pattern.match(subject)), "")
-
-    out.append(what := note(KINDS, re.sub(r"</?i>", "", get("kind"))))
+    kind = re.sub(r"</?i>", "", get("kind"))
+    out.append(what := next((n for pattern, n in KINDS if pattern.match(kind)), ""))
     if makers and "cigarette packs" not in what:  # the whole name: Hiroshige II and Raphael Sadeler are other people
         out.append(next((n for pattern, n in ARTISTS if pattern.fullmatch(makers[0])), ""))
     if "aience" in medium and not re.search("Egypt|Ancient West|Greek", department):

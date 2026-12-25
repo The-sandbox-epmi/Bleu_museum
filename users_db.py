@@ -5,12 +5,14 @@ import json
 import os
 import re
 import secrets
+import shutil
 import sqlite3
 import struct
 import sys
 import threading
 import time
 import unicodedata
+from collections import Counter
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,7 +26,9 @@ DB_PATH = ROOT / "users.db"
 UPLOADS = ROOT / "uploads"
 AUDIT_LOG = ROOT / "logs" / "auth.log"  # one JSON object per line: easy to feed to Wazuh / any SIEM
 AUDIT_MAX = 10 * 1024 * 1024  # then auth.log becomes auth.log.1 (one old file kept): a flood can't fill the disk
-audit_lock = threading.Lock()
+MAX_SAME = 60  # lines a minute in auth.log about one event, address and account: the 61st says nothing new
+same_lines = {}  # this minute -> how many of each
+audit_lock = threading.Lock()  # guards the logs and same_lines
 upload_lock = threading.Lock()  # one upload (or delete of files) at a time: see add_pic, set_avatar
 request = threading.local()  # the HTTP request this thread is answering: server.py puts its ip and User-Agent here
 SESSION_DAYS = 30
@@ -32,8 +36,9 @@ MAX_SESSIONS = 20  # devices logged in at once, per account: the oldest is logge
 MAX_UPLOAD = 5 * 1024 * 1024  # 5 MB
 MAX_PIXELS = 25_000_000  # per picture; the page shrinks uploads to 2400 px a side (5.8 million)
 MAX_PICS = 500         # per account: with 5 MB each, one account can't fill the disk
+MIN_FREE = 5 * 1024**3  # bytes: ten accounts can (25 GB). Under 5 GB free, no more pictures: the computer needs the rest
 MAX_COLLECTIONS = 200  # per account
-MAX_SAVES = 10_000     # saved works per account (200 collections x every work would be 52 million rows)
+MAX_SAVES = 10_000     # saved works per account (200 collections x every work would be 52 million rows); and hidden ones
 # feed: how much each signal says about your taste
 SAVE_WEIGHT = 3     # you saved it in a collection
 VIEW_WEIGHT = 1     # you opened it (counted up to 3 times)
@@ -156,35 +161,35 @@ def init():
         side = DB_PATH.with_name(DB_PATH.name + extra)
         if side.exists():
             side.chmod(0o600)
-    con = connect()
-    con.execute("PRAGMA journal_mode = WAL")  # reads don't wait for writes (every opened work is a write); kept in the file
-    con.executescript(schema)
-    # IF NOT EXISTS never changes an old table, so new columns are added by hand
-    columns = lambda table: {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
-    if "public" not in columns("collections"):
-        con.execute("ALTER TABLE collections ADD COLUMN public INTEGER NOT NULL DEFAULT 1")
-    if "last_login" not in columns("users"):
-        for column in ("last_login", "last_ip", "last_ua"):
-            con.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
-    if "totp_secret" not in columns("users"):
-        for column, kind in (("totp_secret", "TEXT"), ("totp_pending", "TEXT"), ("totp_last", "INTEGER")):
-            con.execute(f"ALTER TABLE users ADD COLUMN {column} {kind}")
-    if "ip" not in columns("sessions"):
-        con.execute("ALTER TABLE sessions ADD COLUMN ip TEXT")
-        con.execute("ALTER TABLE sessions ADD COLUMN ua TEXT")
-    if "seen" not in columns("sessions"):
-        con.execute("ALTER TABLE sessions ADD COLUMN seen TEXT")
-        con.execute("ALTER TABLE sessions ADD COLUMN seen_ip TEXT")
-    pics = columns("pics")
-    if "title" not in pics:
-        con.execute("ALTER TABLE pics ADD COLUMN title TEXT")  # a caption for an uploaded picture
-    if "position" not in pics:
-        con.execute("ALTER TABLE collection_items ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
-        con.execute("ALTER TABLE pics ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
-        for (cid,) in con.execute("SELECT id FROM collections").fetchall():
-            renumber(con, cid, "created")  # old collections keep the order they were made in
-    con.commit()
-    con.close()
+    with closing(connect()) as con, con:
+        con.execute("PRAGMA journal_mode = WAL")  # reads don't wait for writes (every opened work is a write); kept in the file
+        con.executescript(schema)
+        con.execute("BEGIN IMMEDIATE")  # all the changes below or none: stopped halfway, the next start does them
+        # IF NOT EXISTS never changes an old table, so new columns are added by hand
+        columns = lambda table: {r["name"] for r in con.execute(f"PRAGMA table_info({table})")}
+        if "public" not in columns("collections"):
+            con.execute("ALTER TABLE collections ADD COLUMN public INTEGER NOT NULL DEFAULT 1")
+        if "last_login" not in columns("users"):
+            for column in ("last_login", "last_ip", "last_ua"):
+                con.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
+        if "totp_secret" not in columns("users"):
+            for column, kind in (("totp_secret", "TEXT"), ("totp_pending", "TEXT"), ("totp_last", "INTEGER")):
+                con.execute(f"ALTER TABLE users ADD COLUMN {column} {kind}")
+        if "ip" not in columns("sessions"):
+            con.execute("ALTER TABLE sessions ADD COLUMN ip TEXT")
+            con.execute("ALTER TABLE sessions ADD COLUMN ua TEXT")
+        if "seen" not in columns("sessions"):
+            con.execute("ALTER TABLE sessions ADD COLUMN seen TEXT")
+            con.execute("ALTER TABLE sessions ADD COLUMN seen_ip TEXT")
+        pics = columns("pics")
+        if "title" not in pics:
+            con.execute("ALTER TABLE pics ADD COLUMN title TEXT")  # a caption for an uploaded picture
+        if "position" not in pics:
+            con.execute("ALTER TABLE collection_items ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
+            con.execute("ALTER TABLE pics ADD COLUMN position INTEGER NOT NULL DEFAULT 0")
+            for (cid,) in con.execute("SELECT id FROM collections").fetchall():  # old ones keep the order they were made in
+                for place, (kind, key, *_) in enumerate(ordered(con, cid, "created"), 1):
+                    set_position(con, cid, kind, key, place)
 
 
 def ordered(con, cid, by="position"):
@@ -193,12 +198,6 @@ def ordered(con, cid, by="position"):
                            UNION ALL
                            SELECT 'pic', id, position, created, id FROM pics WHERE collection_id = ?
                            ORDER BY {by}, 5""", (cid, cid)).fetchall()
-
-
-def renumber(con, cid, by="position"):
-    """Give a collection's items the places 1, 2, 3... (no gaps, no ties)."""
-    for place, (kind, key, *_) in enumerate(ordered(con, cid, by), 1):
-        set_position(con, cid, kind, key, place)
 
 
 def set_position(con, cid, kind, key, place):
@@ -256,6 +255,17 @@ def append_log(path, line):
 
 def audit(event, username, ip, **extra):
     """Write one security event to logs/auth.log (who, what, from where, when)."""
+    # a scan must show, not push everyone's logins out of the log (access.log still has each of its requests).
+    # "…_throttled" has any name a script types: a new one each time isn't a new thing
+    same = event, ip, None if event.endswith("_throttled") else (username or "").lower()
+    minute = int(time.time()) // 60
+    with audit_lock:
+        if minute not in same_lines:
+            same_lines.clear()
+            same_lines[minute] = Counter()
+        same_lines[minute][same] += 1
+        if same_lines[minute][same] > MAX_SAME:
+            return
     line = {"time": datetime.now(timezone.utc).isoformat(timespec="seconds"),
             "event": event, "user": username, "ip": ip, **extra}
     if ua := getattr(request, "ua", None):
@@ -268,15 +278,15 @@ ACTIVITY = {"signup", "login", "login_failed", "mfa_failed", "login_throttled", 
             "password_change_failed", "account_delete_failed", "mfa_enabled", "mfa_disabled", "mfa_change_failed", "session_ended", "logout_everywhere",
             "data_exported", "admin_reset_2fa", "admin_reset_password", "admin_reset_sessions", "recovery_codes_renewed",
             "recovery_codes_failed", "session_new_ip"}
-ACTIVITY_READ = 1024 * 1024  # bytes from the end of auth.log: "recent", and a page load stays cheap
 
 
-def log_tail(path):
-    """The last ACTIVITY_READ bytes of a log, newest line first ([] if there's no such file)."""
+def lines_about(username, path):
+    """The lines of a log with this username, newest first ([] if there's no such file). The whole file:
+    a scan writes 1 MB in a second, and would hide the login before it. Read line by line, 20 MB take 20 ms."""
+    name = f'"user": "{username}"'.lower().encode()  # login_failed logs the name as typed: "ALICE" is a try at alice too
     try:
         with open(path, "rb") as f:
-            f.seek(max(0, f.seek(0, 2) - ACTIVITY_READ))
-            return f.read().decode(errors="replace").splitlines()[::-1]
+            return [line for line in f if name in line.lower()][::-1]
     except FileNotFoundError:
         return []
 
@@ -287,13 +297,12 @@ def activity(uid, limit=20):
         username, created = con.execute("SELECT username, created FROM users WHERE id = ?", (uid,)).fetchone()
     found = []
     # auth.log.1 too: a flood (a scan) can rotate the log, and your history mustn't vanish with it
-    for line in log_tail(AUDIT_LOG) + log_tail(AUDIT_LOG.with_name(AUDIT_LOG.name + ".1")):
+    for line in lines_about(username, AUDIT_LOG) + lines_about(username, AUDIT_LOG.with_name(AUDIT_LOG.name + ".1")):
         try:
             e = json.loads(line)
         except ValueError:
-            continue  # the first line may be cut in half by the seek
-        # login_failed logs the name as typed: "ALICE" is a try at alice too
-        if e.get("event") not in ACTIVITY or str(e.get("user") or "").lower() != username.lower():  # None: no name, not "none"
+            continue  # cut in half: the disk was full
+        if e.get("event") not in ACTIVITY:
             continue
         time = e["time"][:19].replace("T", " ")  # SQLite's form: the page reads it, and it compares with created
         if time < created:
@@ -324,7 +333,7 @@ COMMON_PASSWORDS = {
 }
 
 
-def check_new_password(password, username=""):
+def check_new_password(password, username):
     if not isinstance(password, str) or not 8 <= len(password) <= 200:
         raise Bad(400, "Password: 8 to 200 characters")
     if password.lower() in COMMON_PASSWORDS:
@@ -400,7 +409,7 @@ def totp_ok(con, uid, secret, code):
         return False
     code, now = code.replace(" ", ""), int(time.time()) // TOTP_STEP
     for step in (now - 1, now, now + 1):
-        # check and mark as used in one step: the same code sent 8 times at once got in up to 4 times before
+        # check and mark as used in one step, or the same code sent 8 times at once gets in several times
         if hmac.compare_digest(totp_code(secret, step), code) and con.execute(
                 "UPDATE users SET totp_last = ? WHERE id = ? AND coalesce(totp_last, 0) < ?", (step, uid, step)).rowcount:
             return True
@@ -477,6 +486,11 @@ def mfa_new_codes(uid, password, code):
         return fresh_recovery_codes(con, uid)
 
 
+def mfa_off(con, uid):
+    con.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", (uid,))
+    con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (uid,))
+
+
 def mfa_disable(uid, password, code):
     """Off again. Needs the password AND a code: a stolen session alone can't turn it off."""
     with closing(connect()) as con, con:
@@ -485,8 +499,7 @@ def mfa_disable(uid, password, code):
             raise Bad(403, "Password is wrong")
         if row["totp_secret"] and not (totp_ok(con, uid, row["totp_secret"], code) or recovery_ok(con, uid, code)):
             raise Bad(403, "Wrong code")
-        con.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", (uid,))
-        con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (uid,))
+        mfa_off(con, uid)
 
 
 # ---------- 3. Sessions ----------
@@ -590,15 +603,19 @@ def username_of(uid):
     return row["username"] if row else None
 
 
+def set_password(con, uid, password):
+    salt = os.urandom(16)
+    con.execute("UPDATE users SET pw_hash = ?, salt = ? WHERE id = ?", (hash_pw(password, salt), salt, uid))
+
+
 def change_password(uid, old, new):
     """New password. Logs out every other device. Returns a fresh session token for this one."""
     check_new_password(new, username_of(uid))
-    salt = os.urandom(16)
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")  # two changes at once: the second one must see the first one's password
         if not password_ok(con, uid, old):
             raise Bad(403, "Current password is wrong")
-        con.execute("UPDATE users SET pw_hash = ?, salt = ? WHERE id = ?", (hash_pw(new, salt), salt, uid))
+        set_password(con, uid, new)
         con.execute("DELETE FROM sessions WHERE user_id = ?", (uid,))
         return new_session(con, uid)
 
@@ -712,6 +729,8 @@ def save_upload(data):
         raise Bad(413, f"That picture is too big: at most {MAX_PIXELS // 1_000_000} million pixels")
     data = (strip_jpeg if ext == ".jpg" else strip_png)(data)
     UPLOADS.mkdir(exist_ok=True)
+    if shutil.disk_usage(UPLOADS).free < MIN_FREE:
+        raise Bad(507, "The server has no room for more pictures")
     name = secrets.token_hex(16) + ext  # random: users never choose a path on our disk
     try:
         (UPLOADS / name).write_bytes(data)
@@ -782,22 +801,14 @@ def remove_file(name):
 
 
 def set_avatar(uid, data):
+    """A new picture, or none (data is None). The old file goes from the disk too."""
     with upload_lock:  # two at once would both read the same "old" and leave a file nobody deletes
-        name = save_upload(data)
+        name = None if data is None else save_upload(data)
         with closing(connect()) as con, con:
             old = con.execute("SELECT avatar FROM profiles WHERE user_id = ?", (uid,)).fetchone()["avatar"]
             con.execute("UPDATE profiles SET avatar = ? WHERE user_id = ?", (name, uid))
         remove_file(old)
     return name
-
-
-def remove_avatar(uid):
-    """Back to no picture: the file goes from the disk too."""
-    with upload_lock:
-        with closing(connect()) as con, con:
-            old = con.execute("SELECT avatar FROM profiles WHERE user_id = ?", (uid,)).fetchone()["avatar"]
-            con.execute("UPDATE profiles SET avatar = NULL WHERE user_id = ?", (uid,))
-        remove_file(old)
 
 
 # ---------- 5. Collections ----------
@@ -847,7 +858,7 @@ def delete_collection(uid, cid):
 def collection(cid, viewer):
     """One collection: its art ids (server.py looks them up in met.db) and pictures."""
     with closing(connect()) as con:
-        con.execute("BEGIN")  # every read below sees the same moment: a picture added between two of them was a crash
+        con.execute("BEGIN")  # every read below sees the same moment, or a picture added between two of them is a crash
         c = con.execute("""SELECT c.id, c.name, c.description, c.public, c.user_id, u.username,
                                   p.display_name, p.avatar
                            FROM collections c JOIN users u ON u.id = c.user_id
@@ -877,7 +888,7 @@ def add_art(uid, cid, art_id, position=None):
         if not there and con.execute("""SELECT count(*) FROM collection_items i JOIN collections c
                                         ON c.id = i.collection_id WHERE c.user_id = ?""", (uid,)).fetchone()[0] >= MAX_SAVES:
             raise Bad(403, f"You have {MAX_SAVES:,} saved works, the most there can be: remove some first")
-        if type(position) is not int or position < 1:
+        if type(position) is not int or not 0 < position < 2**31:
             position = next_position(con, cid)
         con.execute("INSERT OR IGNORE INTO collection_items (collection_id, art_id, position) VALUES (?, ?, ?)",
                     (cid, art_id, position))
@@ -907,16 +918,18 @@ def record_view(uid, art_id):
                         (uid, uid, MAX_VIEWS))
 
 
-def recent_views(uid, limit=12):
-    """The works you opened last, newest first (your profile shows them; only you)."""
+def recent_views(uid):
+    """The 12 works you opened last, newest first (your profile shows them; only you)."""
     with closing(connect()) as con:
-        return [r[0] for r in con.execute("SELECT art_id FROM views WHERE user_id = ? ORDER BY seen DESC LIMIT ?",
-                                          (uid, limit))]
+        return [r[0] for r in con.execute("SELECT art_id FROM views WHERE user_id = ? ORDER BY seen DESC LIMIT 12", (uid,))]
 
 
 def hide(uid, art_id):
     with closing(connect()) as con, con:
         con.execute("INSERT OR IGNORE INTO hidden (user_id, art_id) VALUES (?, ?)", (uid, art_id))
+        con.execute("""DELETE FROM hidden WHERE user_id = ? AND rowid NOT IN
+                       (SELECT rowid FROM hidden WHERE user_id = ? ORDER BY added DESC, rowid DESC LIMIT ?)""",
+                    (uid, uid, MAX_SAVES))
 
 
 def hidden_works(uid):
@@ -1032,12 +1045,10 @@ def admin_reset(username, what, new_password=None):
         if not row:
             raise Bad(404, f"No user called {username}")
         if what == "2fa":
-            con.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", (row["id"],))
-            con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (row["id"],))
+            mfa_off(con, row["id"])
         elif what == "password":
             check_new_password(new_password, username)
-            salt = os.urandom(16)
-            con.execute("UPDATE users SET pw_hash = ?, salt = ? WHERE id = ?", (hash_pw(new_password, salt), salt, row["id"]))
+            set_password(con, row["id"], new_password)
         con.execute("DELETE FROM sessions WHERE user_id = ?", (row["id"],))
     audit(f"admin_reset_{what}", username, "console")
 

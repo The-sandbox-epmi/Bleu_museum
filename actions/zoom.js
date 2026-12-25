@@ -126,7 +126,7 @@ stage.addEventListener('gesturechange', event => {
   pinchTo(zoomBeforePinch * event.scale, pointOf(event));
 });
 // touchcancel: a phone call or a notification took over, and no gestureend comes
-for (const end of ['gestureend', 'touchcancel']) stage.addEventListener(end, () => { pinchAt = null; });
+for (const end of ['gestureend', 'touchcancel']) stage.addEventListener(end, () => { pinchAt = drag = null; });
 
 function pinchTo(newZoom, middle) {
   pinchAt ??= middle;          // the slideshow changed the picture under your fingers
@@ -192,7 +192,7 @@ stage.addEventListener('pointerdown', event => {
 });
 
 stage.addEventListener('pointermove', event => {
-  if (!drag || pinch) return;
+  if (!drag || pinchAt) return;  // two fingers: they zoom, on every phone
   const byX = event.clientX - drag.x;
   const byY = event.clientY - drag.y;
   const time = Math.max(1, event.timeStamp - drag.time);

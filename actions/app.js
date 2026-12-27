@@ -50,6 +50,11 @@ function $(id) {
   return document.getElementById(id);
 }
 
+// a copy of the icon in one of the page's buttons
+function iconOf(id) {
+  return $(id).querySelector('svg').cloneNode(true);
+}
+
 $('title-font').media = 'all';  // see index.html: the page is there already, now the titles get their font
 
 function newSeed() {
@@ -229,7 +234,7 @@ function makeWall(grid) {
     add(cards) {
       const width = countColumns();
       for (const card of cards) {
-        const height = width * (shapes.get(card.work.id) || 1.25) + LABEL_HEIGHT;
+        const height = width * (shapeOf(card.work) || 1.25) + LABEL_HEIGHT;
         card.style.containIntrinsicHeight = `auto ${height}px`;  // while the browser skips it (style.css)
         setHeight(card, height);
       }
@@ -305,6 +310,16 @@ function rememberShape(work, image) {
   shapesTimer = setTimeout(() => keep('shapes', [...shapes].slice(-MAX_SHAPES)), 1000);
 }
 
+// A picture not seen yet: a flat work's size, "(73.2 × 93.4 cm)", height first, is its shape too. Not a thing with
+// three measures: its photo has air around it, and the usual 4:5 is closer (measured on 966 works).
+// -> height / width, or undefined
+function shapeOf(work) {
+  if (shapes.has(work.id)) return shapes.get(work.id);
+  const flat = work.dimensions?.match(/\(([\d.]+)(?: cm)? ?[x×] ?([\d.]+) ?(?:cm)?(?! ?(?:cm)? ?[x×\d.])/);
+  const shape = flat && flat[1] / flat[2];
+  return shape > 0 && shape < Infinity ? Math.min(Math.max(shape, .4), 2.2) : undefined;  // a long scroll is often shown in part
+}
+
 function makeCard(work) {
   const card = make('button', 'work');
   const frame = make('span', 'frame');
@@ -317,7 +332,8 @@ function makeCard(work) {
   );
   if (work.reason) label.append(make('span', 'reason', work.reason));  // feed: why it's here
   card.append(frame, label);
-  if (shapes.has(work.id)) frame.style.aspectRatio = 1 / shapes.get(work.id);
+  const shape = shapeOf(work);
+  if (shape) frame.style.aspectRatio = 1 / shape;
 
   card.work = work;
   card.onclick = () => openWork(works.indexOf(work), card.querySelector('img'));
@@ -431,7 +447,7 @@ async function loadMore() {
     const learning = $('sort').value === 'foryou' && !page.taste && !$('search').value.trim();  // nothing to learn from yet
     $('count').textContent = page.taste ? 'For you · because you like ' + page.taste.slice(0, 5).join(', ')
       : learning ? ''  // explainFeed() says it, where everyone sees it
-        : total.toLocaleString() + (total === 1 ? ' work' : ' works');
+        : total.toLocaleString('en') + (total === 1 ? ' work' : ' works');
     if (learning && offset === page.page) explainFeed();
     showEnd(page.meant, page.wider);
   } catch {
@@ -487,7 +503,7 @@ function showEnd(meant, wider = {}) {
     box.append(widenButton(`Did you mean “${meant}”?`, () => { $('search').value = meant; }));
     if (total === 0) return;  // the right spelling first; other filters are the next step, if it needs one
   }
-  const see = count => `See ${count.toLocaleString()} ${count === 1 ? 'work' : 'works'} `;
+  const see = count => `See ${count.toLocaleString('en')} ${count === 1 ? 'work' : 'works'} `;
   if (total > 0) {
     if (highlights) box.append(widenButton('Search the whole collection', () => { $('highlights').ariaPressed = 'false'; }));
   } else if (wider.hl) {
@@ -1110,7 +1126,10 @@ $('viewer').onkeydown = event => {
   if (event.key.toLowerCase() === 'l') $('lights').click();
   // S = save (not on your own pictures: nothing to save)
   if (event.key.toLowerCase() === 's' && !$('save-box').hidden &&
-      !$('viewer-layout').classList.contains('picture')) $('save').click();
+      !$('viewer-layout').classList.contains('picture')) {
+    event.preventDefault();  // the first save asks for a name: the "s" would be typed into it
+    $('save').click();
+  }
 };
 
 // lights off: a dark room around the art. Your choice stays for the next visit.
@@ -1165,6 +1184,11 @@ $('stage').addEventListener('pointercancel', () => {
   swipe = null;
 });
 
+// Safari doesn't focus a button you click, so it takes the focus we move next for a keyboard's, and draws its ring
+// (on the X of a page that opens, on the work you come back to). While you point, style.css hides it.
+document.addEventListener('pointerdown', () => document.documentElement.classList.add('pointing'), true);
+document.addEventListener('keydown', () => document.documentElement.classList.remove('pointing'), true);
+
 // iPhones only show :active (a pressed button) on a page that listens to touches
 document.addEventListener('touchstart', () => {}, { passive: true });
 
@@ -1186,6 +1210,11 @@ $('grid').addEventListener('keydown', event => {
     while (next && next.column !== card.column) next = next[side];
   }
   next?.focus();
+});
+
+// Firefox leaves a work half under the sticky bar when the keyboard moves up to it
+$('grid').addEventListener('focusin', event => {
+  if (!document.documentElement.classList.contains('pointing')) event.target.scrollIntoView({ block: 'nearest' });
 });
 
 // "/" anywhere on the gallery: jump to the search box
@@ -1291,7 +1320,8 @@ async function firstLoad() {
 
 if (new URLSearchParams(location.search).has('dept')) departmentsReady.then(() => { readSearch(); firstLoad(); });
 else firstLoad();
-untilItWorks(refreshMe).then(() => $('account').open || route());  // open already: you're logging in, stay there
+const allScripts = new Promise(done => document.addEventListener('DOMContentLoaded', done));  // a work needs zoom.js, which comes after this file
+Promise.all([untilItWorks(refreshMe), allScripts]).then(() => $('account').open || route());  // open already: you're logging in, stay there
 
 
 // ========== 9. ACCOUNTS ==========
@@ -1714,6 +1744,7 @@ function showLogin(then = () => showProfile(me.username)) {
   form.append(lostPhone, other, forgot);
   show();
   openAccount(form);
+  if (!matchMedia('(hover: none)').matches) name.input.focus();  // not on a phone: its keyboard would cover the page
 }
 
 // --- profile page ---
@@ -1743,14 +1774,14 @@ function fromSqlite(sqliteTime) {
   return new Date(sqliteTime.replace(' ', 'T') + 'Z');
 }
 
-// -> "December 2026"
+// -> "December 2026" (in English like the rest of the page, whatever the browser speaks)
 function monthYear(sqliteTime) {
-  return fromSqlite(sqliteTime).toLocaleDateString(undefined, { month: 'long', year: 'numeric' });
+  return fromSqlite(sqliteTime).toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
 }
 
 // -> "22 Dec, 18:35" (your time zone)
 function shortDate(sqliteTime) {
-  return fromSqlite(sqliteTime).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+  return fromSqlite(sqliteTime).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
     .replaceAll(' ', '\u00a0');  // never "23" on one line and "Dec" on the next
 }
 
@@ -1856,7 +1887,7 @@ function collectionList(profile) {
 
 // "+ New collection": the form only opens when you want it
 function newCollectionButton() {
-  const button = make('button', 'quiet add', '+ New collection');
+  const button = make('button', 'quiet row add', '+ New collection…');
   button.onclick = () => {
     const form = newCollectionForm();
     button.replaceWith(form);
@@ -1867,7 +1898,8 @@ function newCollectionButton() {
 
 // Settings: your own account. Edit profile, password, feed, log out, delete.
 function showSettings() {
-  const back = make('button', 'quiet', '← Your profile');
+  const back = make('button', 'quiet back', 'Your profile');
+  back.prepend(iconOf('previous'));
   back.onclick = () => showProfile(me.username);
   // you first, then keeping the account safe, then the feed, then your data (and leaving)
   showPage('#settings', 'Settings', back, make('h2', '', 'Settings'),
@@ -2007,7 +2039,7 @@ function hiddenList() {
 }
 
 function resetFeedButton() {
-  const button = make('button', 'quiet', 'Reset my feed: forget what I opened and hid');
+  const button = make('button', 'quiet row', 'Reset my feed: forget what I opened and hid');
   button.onclick = async () => {
     if (!confirm('Forget every work you opened and every "Not interested"? Your collections stay.')) return;
     if (!await postOrToast('/api/feed/reset')) return;
@@ -2019,7 +2051,7 @@ function resetFeedButton() {
 
 // your copy of everything stored about you, as a JSON file (the server sends it as a download)
 function exportButton() {
-  const button = make('button', 'quiet', 'Download my data (JSON)');
+  const button = make('button', 'quiet row', 'Download my data (JSON)');
   // a download, not a step to another address: with your session over, the answer is an error, and would replace the page
   button.onclick = () => Object.assign(make('a'), { href: '/api/export', download: '' }).click();
   return button;
@@ -2201,7 +2233,7 @@ function deviceName(ua) {
 }
 
 function logoutButton() {
-  const button = make('button', 'quiet', 'Log out');
+  const button = make('button', 'quiet row', 'Log out');
   button.onclick = async () => {
     try {
       await post('/api/logout');
@@ -2213,7 +2245,7 @@ function logoutButton() {
     toast('Logged out');
   };
   // someone else may be logged in as you (a shared computer, a stolen cookie): end every session
-  const everywhere = make('button', 'quiet', 'Log out everywhere');
+  const everywhere = make('button', 'quiet row', 'Log out everywhere');
   everywhere.onclick = async () => {
     if (!confirm('Log out on every device, this one too?')) return;
     if (!await postOrToast('/api/logout/all')) return;
@@ -2272,7 +2304,8 @@ async function showCollection(id) {
 
   const actions = make('div', 'collection-actions');
   if (everything.length) {
-    const play = make('button', '', '▶ Play');
+    const play = make('button', '', 'Play');
+    play.prepend(iconOf('play'));
     play.onclick = () => {
       openAt(everything[0]);
       startSlideshow();
@@ -2305,7 +2338,7 @@ async function showCollection(id) {
     event.stopPropagation();
     move.dispatchEvent(new MouseEvent('click', { detail: 1, clientX: x, clientY: y }));
   }, true);
-  const hint = make('p', 'hint', (touch ? 'Use ← → on a work to change the order.' : 'Drag works to change their order.') +  // touch screens can't drag
+  const hint = make('p', 'hint', (touch ? 'Use the arrows on a work to change the order.' : 'Drag works to change their order.') +  // touch screens can't drag
     ' The first one is the cover.');
 
   // a mouse shows a work's tools as it passes over; a finger can't, and always there they'd hide the art
@@ -2348,7 +2381,8 @@ async function showCollection(id) {
     card.work = work;
     const image = make('img');
     image.alt = work.isPicture ? (work.picture.title || `Uploaded picture ${work.position}`) : work.title;  // a number: several have no caption
-    if (shapes.has(work.id)) image.style.aspectRatio = 1 / shapes.get(work.id);
+    const shape = shapeOf(work);
+    if (shape) image.style.aspectRatio = 1 / shape;
     image.draggable = false;  // drag the whole card, not just the picture
     miniWatcher.observe(card);  // its picture, when it's near the screen
 
@@ -2366,8 +2400,9 @@ async function showCollection(id) {
       const tools = make('div', 'mini-tools');
       if (everything.length > 1) {
         // keyboard and touch can't drag: these move the card one step
-        for (const [label, glyph, step] of [['Move earlier', '←', -1], ['Move later', '→', 1]]) {
-          const move = make('button', 'quiet', glyph);
+        for (const [label, icon, step] of [['Move earlier', 'previous', -1], ['Move later', 'next', 1]]) {
+          const move = make('button', 'quiet');
+          move.append(iconOf(icon));
           move.setAttribute('aria-label', `${label}: ${image.alt}`);  // every card has these: say which work
           move.title = label;
           move.onclick = event => {
@@ -2391,7 +2426,7 @@ async function showCollection(id) {
         await removeItem(work);
         if (!byKeyboard || remove.isConnected) return;
         const others = $('account-body').querySelectorAll('.mini-tools .danger');
-        (others[place] || others[place - 1])?.focus();  // the one that took its place: not back to the top
+        (others[place] || others[place - 1] || $('account-body').querySelector('.owner'))?.focus();  // the one that took its place: not back to the top
       };
       tools.append(remove);
       card.append(tools);

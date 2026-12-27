@@ -145,9 +145,16 @@ async function play() {
   await until('a link with other capitals opens it too', () => $('account').open && location.hash === '#user/' + visit);
   await back('the profile');
 
+  // a card's shape before its picture is here: from the size of a flat work only
+  const guesses = ['28 13/16 × 36 3/4 in. (73.2 × 93.4 cm)', '5 x 9 in. (12 cm x 24 cm)', '(28.4 x 36.7 x 28.9 cm)', '(28 cm × 36 cm × 9 cm)',
+    'Diam. 9 in. (23.8 cm)', '(5 × 0 cm)', ''].map(dimensions => shapeOf({ id: -1, dimensions })?.toFixed(2));
+  check('shapes: ' + guesses, guesses.join() === '0.78,0.50,,,,,');
+
   // the first save makes a collection
   await open('Sleeping cat');
-  $('save').click();
+  const key = new KeyboardEvent('keydown', { key: 's', bubbles: true, cancelable: true });
+  $('next').dispatchEvent(key);
+  check('the S that saves isn’t typed into the name', key.defaultPrevented);
   check('a name is ready', $('new-name').value === 'Favorites');
   $('new-collection').requestSubmit();
   await until('the work is saved', () => $('save').textContent === 'Saved ✓');

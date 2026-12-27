@@ -41,7 +41,7 @@ body {
   margin: 0;
   background: var(--wall);
   color: var(--text);
-  font: 1.0625rem/1.5 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+  font: 1.0625rem/1.5 -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;  /* Apple's own font on Apple, its look-alike elsewhere */
   -webkit-font-smoothing: antialiased;
   overflow-x: clip;
 }
@@ -65,7 +65,7 @@ a {
 
 /* ========== 0. NAME OF THE GALLERY ========== */
 #brand {
-  padding: clamp(16px, 2.5vw, 28px) var(--side) 4px;
+  padding: clamp(14px, 1.75vw, 22px) var(--side);
   background: var(--blue);
   color: #fff;
 }
@@ -91,7 +91,7 @@ button {
   background: var(--fill);
   border: 0;
   border-radius: 999px;
-  transition: background-color .3s var(--ease);
+  transition: background-color .3s var(--ease), scale .2s var(--ease);
 }
 
 ::placeholder {
@@ -120,6 +120,11 @@ button svg {
   margin: auto;
 }
 
+/* every button gives a little under the finger (not the works: their picture does, nor the rows of a list: they tint) */
+button:active:not(:disabled, [aria-disabled=true], .work, .open-work, .row, .collections button) {
+  scale: .97;
+}
+
 [hidden] {
   display: none !important;  /* else a rule that makes it a grid or a flex box shows it */
 }
@@ -143,6 +148,16 @@ button[aria-pressed=true],
 :focus-visible {
   outline: 3px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* you're using a mouse or a finger (app.js): the ring is for the keyboard */
+.pointing :is(a, button):focus-visible {
+  outline: none;
+}
+
+/* Cormorant's own digits hang like small letters: "1280" read "I28o". !important: each title's "font:" resets it */
+h2, h3, .label b, figcaption, .caption {
+  font-variant-numeric: lining-nums !important;
 }
 
 /* ========== 1. TOP BAR ========== */
@@ -221,7 +236,6 @@ header button {
   gap: 8px;
   padding-inline: 14px;
   font-weight: 500;
-  transition: background-color .3s var(--ease), transform .2s var(--ease);
 }
 
 header button svg {
@@ -231,10 +245,6 @@ header button svg {
 
 #highlights[aria-pressed=true] svg {
   fill: currentColor;
-}
-
-header button:active {
-  transform: scale(.97);
 }
 
 #filters {
@@ -284,8 +294,20 @@ header option {
   color: var(--text);
 }
 
+/* a very wide screen: a search box, not a runway. The rest stays on the right.
+   em, here and below: with bigger letters in the browser's settings, the bar folds sooner (1em = 16px, or your choice) */
+@media (min-width: 76.3125em) {
+  #search {
+    max-width: 480px;
+  }
+
+  #filters {
+    margin-left: auto;
+  }
+}
+
 /* less room: Shuffle and Slideshow keep only their icon (the words stay for screen readers) */
-@media (min-width: 801px) and (max-width: 1360px) {
+@media (min-width: 801px) and (max-width: 85em) {
   :is(#shuffle, #start-slideshow) span {
     position: absolute;
     clip-path: inset(50%);
@@ -293,7 +315,7 @@ header option {
 }
 
 /* even less: two rows. Search and your account, then the filters: one line that slides sideways */
-@media (max-width: 1220px) {
+@media (max-width: 76.25em) {
   #search {
     flex-basis: calc(100% - 200px);
   }
@@ -438,7 +460,7 @@ header option {
 }
 
 .work:hover img,
-.work:focus-visible img {
+:root:not(.pointing) .work:focus-visible img {
   box-shadow: 0 14px 32px #1d1d1f33;
   transform: translateY(-4px);
 }
@@ -449,7 +471,7 @@ header option {
 
 @media (hover: none) {
   /* a phone keeps :hover on what you tapped last: that work would stay lifted */
-  .work:hover:not(:active, :focus-visible) img {
+  .work:hover:not(:active) img {
     transform: none;
   }
 
@@ -798,6 +820,7 @@ aside {
   margin: -20px calc(-1 * var(--edge)) 8px;
   padding: 20px var(--edge) 12px;
   background: var(--wall-dark);
+  box-shadow: inherit;  /* the hairline of aside goes on beside it */
 }
 
 .buttons button {
@@ -828,7 +851,13 @@ aside {
   box-shadow: none;
 }
 
+/* one capsule cut in two: a straight line between them */
+.pair button:first-child {
+  border-radius: 999px 0 0 999px;
+}
+
 .pair button + button {
+  border-radius: 0 999px 999px 0;
   box-shadow: inset .5px 0 var(--hair);
 }
 
@@ -837,7 +866,7 @@ aside {
   display: none;
 }
 
-#play .when-off {
+.when-off {  /* the ▶: solid */
   fill: currentColor;
 }
 
@@ -846,10 +875,6 @@ aside {
   margin-left: auto;
   padding: 0;
   justify-content: center;
-}
-
-.buttons button:active {
-  transform: scale(.97);
 }
 
 aside h2 {
@@ -901,7 +926,7 @@ dd {
   border-radius: 10px;
   overflow: hidden;
   box-shadow: inset 0 0 0 .5px var(--hair);
-  transition: transform .3s var(--ease);
+  transition: transform .3s var(--ease), scale .2s var(--ease);
 }
 
 #other-views button[aria-current=true] {
@@ -920,6 +945,7 @@ dd {
   object-fit: cover;
 }
 
+#share-work,
 #met-link,
 #full-image {
   display: inline-flex;
@@ -938,10 +964,36 @@ dd {
   text-decoration: underline;
 }
 
+/* what folds open: a chevron that turns, like the rows of a list */
+summary {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  list-style: none;
+}
+
+summary::-webkit-details-marker {
+  display: none;  /* older Safari's triangle */
+}
+
+summary::before {
+  content: "";
+  width: 7px;
+  height: 7px;
+  margin-right: 2px;
+  border: solid;
+  border-width: 2px 2px 0 0;
+  transform: rotate(45deg);
+  transition: transform .3s var(--ease);
+}
+
+[open] > summary::before {
+  transform: rotate(135deg);
+}
+
 /* settings: the "Not interested" list, folded away */
 .hidden-works summary {
-  width: fit-content;
-  padding: 8px 0;
+  min-height: 52px;
   color: var(--accent-text);
   cursor: pointer;
 }
@@ -978,7 +1030,7 @@ dd {
   border-bottom: 0;
 }
 
-#account-body:not(:has(.mini-grid)) > :is(.session-buttons, .hidden-works, h3 ~ .quiet:not(.add)),
+.hidden-works,
 .mfa > p {
   padding-inline: 16px;
   text-align: left;  /* a button on two lines would centre them */
@@ -1002,16 +1054,57 @@ dd {
 }
 
 .session-buttons {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 24px;
+  margin-top: 12px;
 }
 
-#share-work,
+/* what you can press sits in a white card too, one row each */
+.row,
+.hidden-works {
+  display: block;
+  width: 100%;
+  background: #fff;
+}
+
+button.quiet.row {
+  min-height: 52px;
+  padding: 12px 16px;
+  text-align: left;
+  background: #fff;
+  border-radius: 0;
+}
+
+button.quiet.row:hover {
+  background: #fafafa;
+  text-decoration: none;
+}
+
+button.quiet.row:active {
+  background: var(--wall-light);
+}
+
+.row + .row {
+  box-shadow: inset 0 .5px var(--hair);
+}
+
+/* the first and last of a card are round */
+:is(button.quiet.row, .hidden-works):not(.row + .row, .hidden-works + .row) {
+  border-start-start-radius: 14px;
+  border-start-end-radius: 14px;
+}
+
+:is(button.quiet.row, .hidden-works):not(:has(+ .row)) {
+  border-end-start-radius: 14px;
+  border-end-end-radius: 14px;
+}
+
+.hidden-works + .row {
+  box-shadow: inset 0 .5px var(--hair);
+}
+
 #login-to-save {
   flex: none;
   align-self: flex-start;
-  min-height: 32px;
+  min-height: 44px;
   font-size: .9375rem;
   font-weight: 500;
 }
@@ -1039,6 +1132,7 @@ dd {
   margin: 0;
   padding: 0;
   background: none;
+  box-shadow: none;
 }
 
 .slideshow #work-title {
@@ -1127,6 +1221,10 @@ dd {
     grid-template-rows: 55% 45%;
   }
 
+  #viewer-layout:not(.slideshow) aside {
+    box-shadow: none;  /* its hairline is for beside the picture, not under it */
+  }
+
   #viewer-layout.slideshow {
     grid-template-rows: 100%;
   }
@@ -1135,6 +1233,13 @@ dd {
 @media (min-width: 501px) and (max-width: 800px) and (orientation: landscape) {
   #viewer-layout:not(.slideshow) {
     grid-template-columns: minmax(0, 1fr) max(336px, min(21rem, 50vw));  /* the buttons on one line */
+  }
+}
+
+/* a small picture: the pill leaves more of it free */
+@media (max-width: 1024px) and (orientation: portrait), (max-width: 500px), (max-height: 500px) {
+  #zoom-level {
+    display: none;
   }
 }
 
@@ -1150,6 +1255,37 @@ dd {
   *, ::before, ::after {
     transition: none !important;
     animation: none !important;
+  }
+}
+
+/* ========== MORE CONTRAST, LESS GLASS (settings of the phone or computer) ========== */
+@media (prefers-contrast: more) {
+  :root {
+    --text-soft: #3a3a3c;
+    --accent-text: #0040a0;
+    --hair: #00000080;
+    --fill: #78788040;
+    --fill-hover: #78788060;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --glass: #fff;
+  }
+
+  header,
+  #viewer #zoom-buttons,
+  #detail-status,
+  .slideshow aside,
+  #account:has(.stack:only-child) {
+    animation: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+
+  #account:has(.stack:only-child) {
+    background: var(--blue);
   }
 }
 
@@ -1209,7 +1345,7 @@ dd {
 
 /* log in: the whole page is petrol, the gallery name above the card */
 #account:has(.stack:only-child) {
-  background: #0e4c6ee6;
+  background: #0e4c6ef0;  /* solid enough for a computer that can't blur */
   backdrop-filter: blur(24px) saturate(1.3);
   -webkit-backdrop-filter: blur(24px) saturate(1.3);
 }
@@ -1250,6 +1386,13 @@ dd {
   color: #fff;
   font: 600 clamp(2.5rem, 6vw, 3.5rem)/1.05 var(--serif);
   text-align: center;
+}
+
+/* a very small phone: the name stays under the X */
+@media (max-width: 350px) {
+  #account-body:has(> .stack:only-child) {
+    padding-top: 72px;
+  }
 }
 
 /* pages slide in, one part after the other */
@@ -1360,9 +1503,26 @@ button.quiet {
   color: var(--accent-text);
 }
 
+/* "‹ Your profile" */
+button.back {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+button.back svg {
+  margin: 0 0 0 -6px;  /* the arrow itself lines up with the title, not the air in its picture */
+}
+
 button.quiet:hover {
   text-decoration: underline;
   text-underline-offset: 3px;
+}
+
+@media (hover: none) {
+  button.quiet:hover {
+    text-decoration: none;  /* a phone would keep the line after a tap */
+  }
 }
 
 button.danger {
@@ -1474,7 +1634,7 @@ button.danger {
   grid-template-columns: minmax(0, 1fr);  /* fields may get narrower than the browser's default: small phones, 400% zoom */
   gap: 14px;
   margin-top: 32px;
-  padding: 20px;
+  padding: 20px 16px;  /* 16px at the sides, like the rows and the section titles */
   background: #fff;
   border-radius: 14px;
 }
@@ -1550,6 +1710,7 @@ button.danger {
 
 .mfa .stack {
   width: 100%;
+  margin-top: 0;
 }
 
 .field {
@@ -1615,6 +1776,26 @@ button.danger {
 .stack > button:not(.quiet) {
   justify-self: start;
   padding-inline: 22px;
+}
+
+/* the gap of the form is enough */
+.stack > p {
+  margin: 0;
+}
+
+/* one main button a page: the forms after the first one get a grey button */
+:is(.stack ~ .stack, .mfa .stack) > button:not(.quiet) {
+  color: var(--text);
+  background: var(--fill);
+}
+
+:is(.stack ~ .stack, .mfa .stack) > button:not(.quiet):hover {
+  background: var(--fill-hover);
+}
+
+/* a text button under it: at the same edge */
+.stack > button.quiet {
+  justify-self: start;
 }
 
 /* log in: the form alone, centred */
@@ -1755,7 +1936,7 @@ button.danger {
 #new-collection {
   display: flex;
   gap: 8px;
-  margin: 16px 0;
+  margin: 4px 0 16px;
 }
 
 :is(#save-box select, #new-name) {
@@ -1795,13 +1976,9 @@ button.open-work:hover img {
   filter: brightness(.92);
 }
 
-.stack > button.danger:not(.quiet) {
-  color: #fff;
-  background: #c00;
-}
-
-.stack > button.danger:not(.quiet):hover {
-  background: #a00000;
+/* red words, never the main button: it's the one you must not press by habit */
+#account .stack > button.danger:not(.quiet) {
+  color: var(--red);
 }
 
 /* feed: why a work is in your feed */
@@ -1832,12 +2009,6 @@ dd.chips {
   margin-block: 8px 14px;
 }
 
-dd .chip {
-  font-size: .8125rem;
-  min-height: 32px;
-  padding: 4px 12px;
-}
-
 /* the sentence being read out loud */
 ::highlight(spoken) {
   background: #cfe6ff;
@@ -1855,8 +2026,8 @@ dd .chip {
 #work-about {
   margin: 0;
   color: var(--text);
-  font-size: 1rem;
-  line-height: 1.6;
+  font-size: 1.0625rem;
+  line-height: 1.55;
   text-wrap: pretty;
 }
 
@@ -1924,7 +2095,7 @@ dd .chip {
 /* what the feed thinks you like: a white card of chips */
 .taste {
   margin-top: 28px;
-  padding: 16px 20px 20px;
+  padding: 16px;
   background: #fff;
   border-radius: 14px;
 }
@@ -1939,7 +2110,8 @@ dd .chip {
   display: flex;
   gap: 8px;
   overflow-x: auto;
-  padding-bottom: 4px;
+  margin-inline: -16px;  /* slides under the edge of the card, not cut before it */
+  padding: 0 16px 4px;
 }
 
 .recent-work {
@@ -2007,9 +2179,7 @@ dd .chip {
 }
 
 button.quiet.add {
-  margin-top: 24px;
-  padding-inline: 16px;
-  font-weight: 600;
+  margin-top: 12px;
 }
 
 /* settings: the avatar preview sits in its field */
@@ -2061,6 +2231,9 @@ button.quiet.add {
 }
 
 .collection-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   padding-inline: 18px;
   color: #fff;
   font-weight: 600;
@@ -2123,7 +2296,7 @@ button.quiet.add {
   place-items: center;
   color: var(--blue);
   font: 600 2rem/1.1 var(--serif);
-  background: #ffffffd9;
+  background: #fffffff2;
   border: 3px dashed var(--accent);
   border-radius: 22px;
   pointer-events: none;
@@ -2155,7 +2328,6 @@ button.quiet.add {
   width: fit-content;
   padding: 10px 0;
   color: var(--accent-text);
-  font-weight: 600;
   cursor: pointer;
 }
 
@@ -2169,7 +2341,8 @@ button.quiet.add {
 }
 
 /* already in this collection */
-#save[aria-pressed=true] {
+#save[aria-pressed=true],
+#save[aria-pressed=true]:hover {  /* else the hover of Save: blue on blue, just after you click it */
   color: var(--blue);
   background: #fff;
   box-shadow: inset 0 0 0 1px var(--blue);
@@ -2189,7 +2362,7 @@ button.quiet.add {
   padding: 10px 10px 10px 20px;
   color: #fff;
   font-size: .9375rem;
-  background: #1d1d1fe6;
+  background: #1d1d1ff7;
   border-radius: 28px;
   box-shadow: 0 12px 32px -12px #00000080;
   transform: translateX(-50%);

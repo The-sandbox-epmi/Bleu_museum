@@ -1957,6 +1957,7 @@ button.danger {
 }
 
 .field.check input {
+  flex: none;  /* a long text beside it doesn't squash it */
   width: 20px;
   min-height: 20px;
   margin: 0;
@@ -2015,11 +2016,12 @@ dd.chips {
   color: #1d1d1f;
 }
 
-#listen {
+#listen,
+#write {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: -8px;  /* it belongs to the paragraph above */
+  margin-top: -8px;  /* they belong to the paragraph above */
 }
 
 /* the paragraph that explains the work: darker and airier than the facts, it's there to be read */
@@ -2041,7 +2043,8 @@ dd.chips {
 }
 
 #hide,
-#listen {
+#listen,
+#write {
   flex: none;
   align-self: flex-start;
 }
@@ -2146,6 +2149,508 @@ dd.chips {
   min-height: 36px;
   padding: 6px 14px;
   font-size: .9375rem;
+}
+
+@media (pointer: coarse) {
+  .chip {
+    min-height: 44px;
+  }
+}
+
+/* favorite artists: round pictures, like people in an address book */
+.artists {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(6.6rem, 1fr));  /* rem: bigger letters get wider tiles */
+  gap: 20px 8px;
+  margin: 0;
+  padding: 8px 0 4px;
+  list-style: none;
+}
+
+.artists li {
+  position: relative;
+}
+
+.artist {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  width: 100%;
+  min-height: 0;
+  padding: 0;
+  text-align: center;
+  white-space: normal;
+  background: none;
+  border-radius: 14px;
+}
+
+button.artist:hover {
+  background: none;
+}
+
+.artist b {
+  margin-top: 10px;
+  font-size: .9375rem;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
+}
+
+.artist .soft {
+  font-size: .8125rem;
+  font-weight: 400;
+}
+
+.artist-face {
+  display: grid;
+  place-items: center;
+  position: relative;
+  width: 96px;
+  height: 96px;
+  overflow: hidden;
+  color: var(--blue);
+  font: 600 2.25rem/1 var(--serif);
+  background: var(--wall-light);
+  border-radius: 50%;
+}
+
+/* a hairline inside: a pale picture keeps its round edge */
+.artist-face::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1px var(--hair);
+}
+
+.artist-face img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transition: transform .3s var(--ease);
+}
+
+.artist:hover img {
+  transform: scale(1.06);
+}
+
+/* small to see, 44px to touch */
+.remove-artist {
+  position: absolute;
+  top: -10px;
+  left: calc(50% + 18px);
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  min-height: 0;
+  padding: 0;
+  color: var(--text-soft);
+  background: none;
+}
+
+.remove-artist::before {
+  content: "";
+  position: absolute;
+  width: 26px;
+  height: 26px;
+  background: #fff;
+  border-radius: 50%;
+  box-shadow: 0 1px 4px #0003;
+}
+
+.remove-artist:hover {
+  color: var(--text);
+  background: none;
+}
+
+.remove-artist svg {
+  position: relative;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+
+/* with a mouse or a keyboard: only on the artist you're at */
+@media (hover: hover) {
+  .artists:not(.editing) li:not(:hover, :focus-within) .remove-artist {
+    opacity: 0;
+  }
+
+  .remove-artist {
+    transition: opacity .2s;
+  }
+}
+
+/* a finger: behind Edit, the pictures first */
+@media (hover: none) {
+  .artists:not(.editing) .remove-artist {
+    display: none;
+  }
+}
+
+.artists.editing li {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+.move-artist {
+  display: flex;
+  margin-top: auto;  /* in one row, under names of one line or two */
+}
+
+.artists:not(.editing) .move-artist {
+  display: none;
+}
+
+.move-artist button {
+  width: 44px;
+  min-height: 44px;
+  padding: 0;
+}
+
+.artists li:first-child .move-artist > :first-child,
+.artists li:last-child .move-artist > :last-child {
+  opacity: .3;
+}
+
+.artists li[draggable=true] {
+  cursor: grab;
+}
+
+.artists li.dragging {
+  opacity: .35;
+}
+
+.section-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+/* Edit / Done: words, not a filled button */
+.section-title button,
+.section-title button[aria-pressed=true] {
+  min-height: 0;
+  padding: 0 16px;
+  color: var(--accent-text);
+  font-size: .9375rem;
+  background: none;
+}
+
+/* the star next to a maker's name: as big as a line to see, 44px to touch */
+#work-maker .star {
+  position: relative;
+  width: 28px;
+  min-height: 24px;
+  height: 24px;
+  margin-left: 2px;
+  padding: 0;
+  vertical-align: middle;
+  color: var(--text-soft);
+  background: none;
+}
+
+#work-maker .star::after {
+  content: "";
+  position: absolute;
+  inset: -10px -8px;
+}
+
+#work-maker .star svg {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+}
+
+#work-maker .star[aria-pressed=true] {
+  color: var(--blue);
+}
+
+#work-maker .star[aria-pressed=true] svg {
+  fill: currentColor;
+}
+
+section > .taste {
+  margin-top: 0;
+}
+
+section > .taste p {
+  margin: 0;
+}
+
+section > .stack {
+  margin-top: 12px;
+}
+
+/* ---------- POEMS: the same letters everywhere, set like a page of a book ---------- */
+.verses {
+  color: var(--text);
+  font: 500 1.25rem/1.5 var(--serif);
+  overflow-wrap: anywhere;
+}
+
+.verses > span {
+  display: block;
+  padding-left: 1.4em;  /* a line too long for the page goes on a little to the right */
+  text-indent: -1.4em;
+  white-space: pre-wrap;  /* its spaces as you typed them */
+}
+
+.verses > .gap {
+  height: .75em;
+  overflow: hidden;
+}
+
+/* a limerick's short lines, and the last two of a sonnet, stand in from the others */
+.limerick > .verse:nth-child(5n + 3 of .verse),
+.limerick > .verse:nth-child(5n + 4 of .verse),
+:is(.poem, .poem-page) .sonnet > .verse:nth-last-child(-n + 2 of .verse) {
+  margin-left: 1.4em;
+}
+
+/* the word an acrostic spells, down its left side */
+.acrostic > .verse::first-letter {
+  color: var(--blue);
+  font-weight: 700;
+}
+
+/* on a profile: a white card each. The lines start under their title, not under its chevron */
+.poem {
+  --indent: 21px;
+  margin-top: 12px;
+  padding: 16px 20px;
+  background: #fff;
+  border-radius: 14px;
+}
+
+#account h3 + :is(.poem, .quiet.add) {
+  margin-top: 0;
+}
+
+.poem summary {
+  min-height: 44px;
+  font: 600 1.625rem/1.2 var(--serif);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.poem summary .soft {
+  flex: none;
+  margin-left: auto;
+  font: 400 .8125rem/1 -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
+}
+
+.poem p {
+  max-width: 60ch;
+  margin: 4px 0 20px var(--indent);
+}
+
+.poem .about-work {
+  margin: 0 0 16px var(--indent);
+}
+
+.poem-tools {
+  display: flex;
+  gap: 20px;
+}
+
+.poem .poem-tools {
+  margin-left: var(--indent);
+  padding-top: 4px;
+  font-size: .9375rem;
+  box-shadow: inset 0 .5px var(--hair);
+}
+
+.poem-tools .quiet {
+  font-size: inherit;
+}
+
+/* you write in the letters it will have */
+#account .poem-form textarea {
+  min-height: 180px;
+  max-height: 60vh;
+  font: 500 1.25rem/1.5 var(--serif);
+  field-sizing: content;  /* grows with the poem, where the browser can */
+}
+
+.poem-form input:not([type=checkbox]) {
+  font: 600 1.375rem/1.2 var(--serif);
+}
+
+/* the main button, and Cancel beside it */
+.poem-form {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
+.poem-form > :not(button) {
+  grid-column: 1 / -1;
+}
+
+/* the work a poem is about */
+.about-work {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  min-height: 56px;
+  padding: 0;
+  color: var(--text);
+  font-size: .9375rem;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.about-work img {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  object-fit: cover;
+  background: var(--wall-light);
+  border-radius: 8px;
+}
+
+.poem-about {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.poem-form {
+  text-align: left;  /* the page "New poem" centres its title */
+}
+
+/* a poem alone on its page, under the work it's about */
+.poem-page {
+  overflow: hidden;
+  padding: clamp(24px, 6vw, 56px) clamp(20px, 8vw, 72px);
+  background: #fff;
+  border-radius: 14px;
+}
+
+.poem-page :is(h2, .soft, .about-work) {
+  text-align: center;
+}
+
+/* a short line between the name and the poem */
+.poem-page h2 + .soft::after {
+  content: "";
+  display: block;
+  width: 40px;
+  margin: 28px auto 0;
+  border-top: 1px solid var(--blue);
+  opacity: .4;
+}
+
+/* in the middle of the page, its lines still starting under each other */
+.poem-page .verses {
+  width: fit-content;
+  max-width: 100%;
+  margin: 28px auto 40px;
+  font-size: 1.5rem;
+}
+
+/* the smallest poems: each line in the middle */
+.poem-page :is(.haiku, .tanka, .cinquain) {
+  font-size: 1.75rem;
+  text-align: center;
+}
+
+.poem-page :is(.haiku, .tanka, .cinquain) > span {
+  padding-left: 0;
+  text-indent: 0;
+  white-space: pre-line;
+}
+
+.poem-page .about-work {
+  --out: clamp(20px, 8vw, 72px);
+  display: grid;
+  gap: 0;
+  width: calc(100% + 2 * var(--out));
+  margin: calc(-1 * clamp(24px, 6vw, 56px)) calc(-1 * var(--out)) 32px;
+  color: var(--text-soft);
+  font-size: .8125rem;
+  border-radius: 0;
+}
+
+.poem-page .about-work img {
+  width: 100%;
+  height: min(420px, 50vh);
+  padding: 24px;
+  object-fit: contain;  /* the whole work, never cut */
+  background: var(--wall-light);
+  border-radius: 0;
+}
+
+.poem-page .about-work span {
+  padding: 12px var(--out) 0;
+}
+
+/* on to the writer's other poems */
+.other-poems {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.other-poems button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px 16px;
+  text-align: left;
+  background: #fff;
+  border-radius: 14px;
+}
+
+.other-poems .next {
+  grid-column: 2;
+  justify-content: flex-end;
+  text-align: right;
+}
+
+.other-poems button > span {
+  display: grid;
+  min-width: 0;
+}
+
+.other-poems b {
+  overflow: hidden;
+  color: var(--blue);
+  font: 600 1.25rem/1.3 var(--serif);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.other-poems .soft {
+  font-size: .8125rem;
+}
+
+.other-poems svg {
+  flex: none;
+  margin: auto 0;
+  width: 18px;
+  height: 18px;
+}
+
+.poem-page .listen {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.poem-page .poem-tools {
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  align-items: center;
+  justify-content: center;
+  margin-top: 20px;
 }
 
 /* collection rows: real cover picture instead of the generic icon */
@@ -2521,9 +3026,9 @@ button.quiet.add {
   body:has(dialog[open]) > :not(dialog[open]),
   body:has(#viewer[open]) > #account,
   #account::before, #account::after,
-  header, #skip, #message, #zoom-buttons, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen,
+  header, #skip, #message, #zoom-buttons, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, .star,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
-  .collection-actions, .profile-actions, .quiet.add, .hint, #account-close {
+  .collection-actions, .profile-actions, .poem-tools, .remove-artist, .quiet.add, .poem-form, #account .back, .hint, #account-close {
     display: none !important;
   }
 
@@ -2596,4 +3101,168 @@ button.quiet.add {
   .mini {
     content-visibility: visible;
   }
+}
+
+/* ========== POEMS BESIDE THE ART ========== */
+/* on the wall: under its work, a page of a book with a thin blue spine */
+/* beside its work, on the wall and in the viewer: a card of paper */
+.card-poem,
+#work-poems article {
+  display: grid;
+  gap: 8px;
+  padding: 16px 18px;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  border-radius: 12px;
+}
+
+.card-poem {
+  margin-top: 14px;
+  background: var(--wall-dark);
+}
+
+#work-poems article {
+  background: #fff;
+}
+
+.card-poem b,
+#work-poems article > .quiet {
+  color: var(--blue);
+  font: 600 1.375rem/1.2 var(--serif);
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+:is(.card-poem, #work-poems) .verses {
+  display: -webkit-box;
+  margin: 0;
+  overflow: hidden;
+  font-size: 1.125rem;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 14;  /* a whole sonnet */
+}
+
+:is(.card-poem, #work-poems) .by {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: .8125rem;
+}
+
+#work-poems h3 {
+  margin: 0 0 12px;
+  font-size: .9375rem;
+}
+
+#work-poems article + article {
+  margin-top: 12px;
+}
+
+#work-poems .by .quiet {
+  font-size: inherit;
+}
+
+.field select {
+  color: var(--text);
+  font-size: 1.0625rem;
+  font-weight: 400;
+  border-radius: 10px;
+}
+
+.poem-form .field > span {
+  min-height: 1.4em;  /* the count appears without moving the form */
+  line-height: 1.4;
+}
+
+/* ========== PEOPLE, above the art ========== */
+#people {
+  display: grid;
+  gap: 24px;
+  padding: clamp(28px, 4vw, 48px) var(--side) 0;
+}
+
+#people[hidden] {
+  display: none;
+}
+
+.person {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  text-align: left;
+}
+
+.person .avatar {
+  flex: none;
+  width: 56px;
+  height: 56px;
+  margin: 0;
+  border-width: 0;
+}
+
+.person > span {
+  display: grid;
+  color: var(--blue);
+  font: 600 1.5rem/1.2 var(--serif);
+  overflow-wrap: anywhere;
+}
+
+#people .soft {
+  color: var(--text-soft);
+  font: 400 .8125rem/1.4 -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
+}
+
+.things {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.things button {
+  height: 96px;
+  border-radius: 10px;
+}
+
+.things .pic {
+  padding: 0;
+  overflow: hidden;
+}
+
+.things .pic img {
+  display: block;
+  width: auto;
+  max-width: 200px;
+  height: 100%;
+  object-fit: cover;
+}
+
+.poem-link {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  gap: 2px;
+  max-width: 260px;
+  padding: 8px 18px;
+  color: var(--blue);
+  font: 600 1.25rem/1.2 var(--serif);
+  text-align: left;
+  white-space: nowrap;
+  background: var(--wall-dark);
+}
+
+.poem-link > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.poem-link .first-line {
+  color: var(--text);
+  font-size: 1.0625rem;
+  font-weight: 500;
+}
+
+.poem-link .soft {
+  margin-top: 4px;
 }

@@ -46,6 +46,7 @@ ABOUT_THE_ART = "{title artist culture medium kind classification tags}"
 FEED_TERMS = 8  # how many of your favourite artists/tags/cultures the feed looks for
 FEED_FIELDS = (("artist", 3), ("culture", 2), ("tags", 2), ("classification", 1))  # an artist says most
 TASTE_PER_PAGE = 32  # feed page = 32 works matching your taste...
+POEMS_PER_PAGE = 3  # works someone wrote a poem about, put into each feed page on top of those
 EXPLORE_PER_PAGE = 8  # ...+ 8 random highlights outside it, so you don't get stuck in a bubble
 API = "https://collectionapi.metmuseum.org/public/collection/v1/objects/{}"
 # the only files the browser may ask for
@@ -128,8 +129,8 @@ def words_of(text):
     return ([w for w in typed if w not in LITTLE_WORDS] or typed)[:MAX_WORDS]
 
 
-def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
-    """match = extra FTS query (the feed's taste), skip = art ids to leave out,
+def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None):
+    """match = extra FTS query (the feed's taste), skip = art ids to leave out, only = art ids to choose from,
     boost = departments to push up (feed only), limit = works per page,
     offset = instead of the page's."""
     get = lambda k: param(p, k)
@@ -149,6 +150,9 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None):
     if skip:
         where.append(f"art.id NOT IN ({','.join('?' * len(skip))})")
         args.extend(skip)
+    if only is not None:
+        where.append(f"art.id IN ({','.join('?' * len(only))})")
+        args.extend(only)
     if get("dept"):
         where.append("art.department = ?")  # the search index has one too
         args.append(get("dept"))
@@ -286,7 +290,7 @@ def arts(ids):
 
 @contextmanager
 def denials_logged(uid, ip, path):
-    """A 404 inside: the collection or picture is missing or someone else's (the answer doesn't say
+    """A 404 inside: the collection, picture or poem is missing or someone else's (the answer doesn't say
     which). Logged, because many in a row means someone is trying other people's ids (IDOR)."""
     try:
         yield
@@ -345,13 +349,52 @@ def suggest(text):
     # from a joint credit ("Winslow Homer, Harper's Weekly") only the one you're typing
     for artist in (name for credit, _ in rows for name in credit.split("|") if is_meant(name)):
         # "Teisai Hokuba 蹄斎北馬" -> "Teisai Hokuba": the name in another script at the end goes (search finds both)
-        name = re.sub(r"\s+[^\u0000-\u024f\s]+$", "", artist) or artist
+        name = re.sub(r"\s+[^\u0000-\u024f\s]+$", "", artist) or artist  # like plainName() in app.js
         if NOBODY.match(name):
             continue  # "no name" isn't an artist to suggest (searching for it still works)
         if name.lower() not in seen:
             seen.add(name.lower())
             names.append(name)
     return names[:8]
+
+
+def museum_spelling(name):
+    """ "eugene delacroix" -> "Eugène Delacroix": the same name as the museum writes it, if it has it."""
+    if not isinstance(name, str) or len(name) > 100:
+        return name  # add_artist() refuses it
+    return next((known for known in suggest(name) if plain(known) == plain(name.strip())), name)
+
+
+def people(text):
+    """Up to 5 accounts whose username or name has all these words (each may be half typed), with their public things."""
+    typed = WORD.findall(plain(text))[:5]
+    if len("".join(typed)) < 2:
+        return []
+
+    def is_meant(*names):
+        parts = [part for name in map(plain, names) for part in [name, *re.findall(r"[^\W_]+", name)]]
+        return all(any(part.startswith(word) for part in parts) for word in typed)
+
+    # shortcut: reads every name at each search, fine up to some 10,000 accounts; then an FTS table like met.db's
+    found = [uid for uid, *names in users_db.names() if is_meant(*names)]
+    return [users_db.person(uid) for uid in found[:5]]
+
+
+@functools.lru_cache(maxsize=2048)  # met.db doesn't change while we run
+def artist_card(name):
+    """A favorite artist on a profile: how many works are here, and one to show (a highlight, by them alone if possible)."""
+    match = (f"artist : {phrase(name)}",)
+    with closing(connect()) as con:
+        works = con.execute("SELECT count(*) FROM fts WHERE fts MATCH ?", match).fetchone()[0]
+        cover = con.execute("""SELECT a.id FROM fts JOIN art a ON a.id = fts.rowid WHERE fts MATCH ?
+                               ORDER BY a.highlight DESC, length(a.artist), a.id LIMIT 1""", match).fetchone()
+    return {"name": name, "works": works, "cover": cover and cover[0]}
+
+
+def with_art(poems):
+    """Each poem with the work it's about: {"id", "title"}, or None."""
+    found = {w["id"]: {"id": w["id"], "title": w["title"]} for w in arts([p["art_id"] for p in poems if p["art_id"]])}
+    return [{**p, "art": found.get(p["art_id"])} for p in poems]
 
 
 @functools.lru_cache(maxsize=1)
@@ -422,6 +465,24 @@ def did_you_mean(text):
     return " ".join(best) if best and count(best) else ""
 
 
+def poem_form(f):
+    return (f.get("title"), f.get("body"), f.get("public", True),
+            art_id_of(f) if f.get("art_id") is not None else None, f.get("kind", "free"))
+
+
+POEM_START = 800  # characters of a poem on the wall: a whole sonnet. The rest is one click away
+
+
+def with_poems(works):
+    """Each work someone wrote about, with its newest public poem (its start) and how many there are."""
+    about = users_db.poems_about([w["id"] for w in works])
+    for w in works:
+        if found := about.get(w["id"]):
+            newest = found["poems"][0]
+            w["poem"] = {**newest, "body": newest["body"][:POEM_START], "count": found["count"]}
+    return works
+
+
 def art_id_of(f):
     """The form's art_id, if it's a work in met.db."""
     art_id = f.get("art_id")
@@ -467,10 +528,10 @@ def inside(term, text):
 NEXT_PLACE = re.compile(r", (?![^(]*\)|[a-z\d])")  # "Greek, Attic" is two places, "India (Rajasthan, Sirohi)" one. Like app.js
 
 
-def taste(weighted):
-    """Your favourite things, from [(work, weight)]: artists, cultures, tags and kinds
+def taste(weighted, artists=()):
+    """Your favourite things, from [(work, weight)] and your favorite artists: artists, cultures, tags and kinds
     that come back most in what you like, rare ones first. Disliked ones (weight < 0) drop out."""
-    score = Counter()
+    score = Counter(dict.fromkeys(artists, users_db.SAVE_WEIGHT * dict(FEED_FIELDS)["artist"]))  # like one saved work each
     for work, weight in weighted:
         for field, field_weight in FEED_FIELDS:
             text = work[field] or ""
@@ -553,11 +614,25 @@ def my_taste(uid):
     weights, skip = users_db.signals(uid) if uid else ({}, [])
     strongest = sorted(weights, key=lambda art: -abs(weights[art]))[:500]  # all 10,000 took a second per page
     weighted = [(w, weights[w["id"]]) for w in arts(strongest)]
-    return taste(weighted), weighted, skip
+    return taste(weighted, users_db.favorite_artists(uid) if uid else ()), weighted, skip
 
 
 def feed(p, uid):
-    """For you: works like the ones you save and open, 1 in 5 a surprise outside your taste."""
+    """For you: the feed below, with a few works that have a poem spread over each page."""
+    out = taste_feed(p, uid)
+    page = max(0, num(p, "offset")) // PAGE
+    written = search({**p, "sort": ["best"]}, None, users_db.hidden_works(uid) if uid else (), limit=POEMS_PER_PAGE,
+                     offset=page * POEMS_PER_PAGE, only=users_db.works_with_poems())["items"]
+    here = {w["id"] for w in written}
+    out["items"] = [w for w in out["items"] if w["id"] not in here]
+    for i, w in enumerate(written):
+        w["reason"] = "It inspired a poem"
+        out["items"].insert(2 + i * (PAGE // POEMS_PER_PAGE), w)
+    return out
+
+
+def taste_feed(p, uid):
+    """Works like the ones you save and open, 1 in 5 a surprise outside your taste."""
     terms, weighted, skip = my_taste(uid)
     if not terms:  # logged out or nothing saved/opened yet: a shuffle, or the best matches for the typed words
         return search({**p, "sort": ["best"]})
@@ -825,12 +900,15 @@ class Handler(BaseHTTPRequestHandler):
             # (also with no words: a department and an era with nothing in common)
             if not found["total"] and not found.get("meant"):
                 found["wider"] = wider(p)
+            with_poems(found["items"])
             return found
         if u.path == "/api/images":
             ids = [int(x) for x in param(parse_qs(u.query), "ids").split(",") if re.fullmatch(r"\d{1,9}", x)]
             return images(list(dict.fromkeys(ids))[:MAX_IDS], self.client_address[0])
         if u.path == "/api/suggest":
             return suggest(param(parse_qs(u.query), "q")[:60])
+        if u.path == "/api/people":
+            return people(param(parse_qs(u.query), "q")[:60])
         if u.path == "/api/departments":
             return departments()
         if m := re.fullmatch(r"/api/work/(\d{1,9})", u.path):
@@ -856,10 +934,16 @@ class Handler(BaseHTTPRequestHandler):
             return SENT
         if m := re.fullmatch(r"/api/profile/(\w{3,20})", u.path):
             out = users_db.profile(m[1], uid)
+            out["artists"] = [artist_card(name) for name in out["artists"]]
+            out["poems"] = with_art(out["poems"])
             if out["mine"]:  # only you see what the feed thinks you like, and what you opened
                 out["taste"] = my_taste(uid)[0]
                 out["recent"] = arts(users_db.recent_views(uid))
             return out
+        if m := re.fullmatch(r"/api/work/(\d{1,9})/poems", u.path):  # everyone's public ones, the newest first
+            return users_db.poems_about([int(m[1])], 20).get(int(m[1]), {"poems": [], "count": 0})
+        if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
+            return with_art([users_db.poem(int(m[1]), uid)])[0]
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
             c = users_db.collection(int(m[1]), uid)
             found = {w["id"]: w for w in arts([i["art_id"] for i in c["items"] if i["type"] == "art"])}
@@ -1024,7 +1108,24 @@ class Handler(BaseHTTPRequestHandler):
             f = form()
             return {"id": users_db.create_collection(uid, f.get("name"), f.get("description"),
                                                      f.get("public", True))}
-        with denials_logged(uid, ip, u.path):  # someone else's collection or picture answers 404
+        if u.path == "/api/artists":
+            return artist_card(users_db.add_artist(uid, museum_spelling(form().get("name"))))
+        if u.path == "/api/artists/order":
+            users_db.reorder_artists(uid, form().get("names"))
+            return {"ok": True}
+        if u.path == "/api/artists/remove":
+            users_db.remove_artist(uid, form().get("name"))
+            return {"ok": True}
+        if u.path == "/api/poems":
+            f = form()
+            return {"id": users_db.add_poem(uid, *poem_form(f))}
+        with denials_logged(uid, ip, u.path):  # someone else's collection, picture or poem answers 404
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(edit|delete)", u.path):
+                if m[2] == "delete":
+                    users_db.delete_poem(uid, int(m[1]))
+                    return {"ok": True}
+                users_db.edit_poem(uid, int(m[1]), *poem_form(form()))
+                return {"ok": True}
             if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|order)", u.path):
                 cid, action = int(m[1]), m[2]
                 if action == "delete":

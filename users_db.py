@@ -39,6 +39,9 @@ MAX_PICS = 500         # per account: with 5 MB each, one account can't fill the
 MIN_FREE = 5 * 1024**3  # bytes: ten accounts can (25 GB). Under 5 GB free, no more pictures: the computer needs the rest
 MAX_COLLECTIONS = 200  # per account
 MAX_SAVES = 10_000     # saved works per account (200 collections x every work would be 52 million rows); and hidden ones
+MAX_ARTISTS = 50       # favorite artists on a profile
+MAX_POEMS = 100        # per account: a profile sends them all, 5,000 characters each
+POEM_KINDS = ("free", "haiku", "tanka", "quatrain", "cinquain", "limerick", "sonnet", "acrostic")  # like KINDS in app.js
 # feed: how much each signal says about your taste
 SAVE_WEIGHT = 3     # you saved it in a collection
 VIEW_WEIGHT = 1     # you opened it (counted up to 3 times)
@@ -129,11 +132,24 @@ CREATE TABLE IF NOT EXISTS hidden (
     added   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (user_id, art_id)
 );
-
-
-
-
-
+-- on your profile, for everyone: the artists you like, and your own poems
+CREATE TABLE IF NOT EXISTS favorite_artists (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name    TEXT NOT NULL COLLATE NOCASE,
+    added   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, name)
+);
+CREATE TABLE IF NOT EXISTS poems (
+    id      INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title   TEXT NOT NULL,
+    body    TEXT NOT NULL,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    public  INTEGER NOT NULL DEFAULT 1,
+    art_id  INTEGER,  -- the work it's about, if any
+    kind    TEXT NOT NULL DEFAULT 'free'  -- one of POEM_KINDS
+);
+CREATE INDEX IF NOT EXISTS poems_user ON poems(user_id);
 """
 
 def connect():
@@ -181,6 +197,12 @@ def init():
         if "seen" not in columns("sessions"):
             con.execute("ALTER TABLE sessions ADD COLUMN seen TEXT")
             con.execute("ALTER TABLE sessions ADD COLUMN seen_ip TEXT")
+        if "public" not in columns("poems"):
+            con.execute("ALTER TABLE poems ADD COLUMN public INTEGER NOT NULL DEFAULT 1")
+            con.execute("ALTER TABLE poems ADD COLUMN art_id INTEGER")
+        if "kind" not in columns("poems"):
+            con.execute("ALTER TABLE poems ADD COLUMN kind TEXT NOT NULL DEFAULT 'free'")
+        con.execute("CREATE INDEX IF NOT EXISTS poems_art ON poems(art_id)")  # here: an old table has no art_id before
         pics = columns("pics")
         if "title" not in pics:
             con.execute("ALTER TABLE pics ADD COLUMN title TEXT")  # a caption for an uploaded picture
@@ -664,6 +686,10 @@ def profile(username, viewer):
             kind, _, value = (c.pop("cover") or ":").partition(":")
             c["cover_art"] = int(value) if kind == "art" else None
             c["cover_pic"] = value if kind == "pic" else None
+        out["artists"] = artists_of(con, p["id"])
+        out["poems"] = [dict(r) for r in con.execute(
+            "SELECT id, title, body, public, art_id, kind FROM poems WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC",
+            (p["id"], mine))]
     del out["id"]
     out["mine"] = mine
     return out
@@ -680,6 +706,7 @@ def me(uid):
             out["recovery_left"] = con.execute("SELECT count(*) FROM recovery_codes WHERE user_id = ?", (uid,)).fetchone()[0]
         out["collections"] = [dict(c) for c in con.execute(
             "SELECT id, name FROM collections WHERE user_id = ? ORDER BY created, id", (uid,))]
+        out["artists"] = artists_of(con, uid)  # the star next to a maker's name
         out["saved"] = {}
         for art, cid in con.execute("""SELECT i.art_id, i.collection_id FROM collection_items i
                                        JOIN collections c ON c.id = i.collection_id WHERE c.user_id = ?""", (uid,)):
@@ -702,10 +729,32 @@ def export_data(uid):
             "profile": rows("SELECT display_name, bio, avatar, created FROM profiles WHERE user_id = ?")[0],
             "sessions": rows("SELECT created, expires, ip, ua FROM sessions WHERE user_id = ? ORDER BY id"),
             "collections": collections,
+            "favorite_artists": rows("SELECT name, added FROM favorite_artists WHERE user_id = ? ORDER BY rowid"),
+            "poems": rows("SELECT title, body, kind, public, art_id, created FROM poems WHERE user_id = ? ORDER BY id"),
             "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
             "not_interested": rows("SELECT art_id, added FROM hidden WHERE user_id = ? ORDER BY added DESC"),
             "security_events": activity(uid, limit=1000),  # the audit log keeps your IPs too: that's your data
         }
+
+
+def names():
+    """[(user id, username, display name)] of everyone: what a search for people looks through."""
+    with closing(connect()) as con:
+        return [tuple(r) for r in con.execute("""SELECT u.id, u.username, p.display_name FROM users u
+                                                 JOIN profiles p ON p.user_id = u.id ORDER BY u.id""")]
+
+
+def person(uid):
+    """Someone found by name: only what is public, whoever asks. Their last pictures and poems."""
+    with closing(connect()) as con:
+        out = dict(con.execute("""SELECT u.username, p.display_name, p.avatar FROM users u
+                                  JOIN profiles p ON p.user_id = u.id WHERE u.id = ?""", (uid,)).fetchone())
+        out["pics"] = [dict(r) for r in con.execute("""SELECT p.filename, p.title, c.id AS collection, c.name FROM pics p
+                                                       JOIN collections c ON c.id = p.collection_id
+                                                       WHERE c.user_id = ? AND c.public = 1 ORDER BY p.id DESC LIMIT 6""", (uid,))]
+        out["poems"] = [dict(r) for r in con.execute("""SELECT id, title, kind, substr(body, 1, 100) AS start FROM poems WHERE user_id = ? AND public = 1
+                                                        ORDER BY id DESC LIMIT 4""", (uid,))]
+    return out
 
 
 def update_profile(uid, display_name, bio):
@@ -713,6 +762,115 @@ def update_profile(uid, display_name, bio):
     bio = text(bio or "", "Bio", 0, 500)
     with closing(connect()) as con, con:
         con.execute("UPDATE profiles SET display_name = ?, bio = ? WHERE user_id = ?", (display_name, bio, uid))
+
+
+def artists_of(con, uid):
+    return [r["name"] for r in con.execute("SELECT name FROM favorite_artists WHERE user_id = ? ORDER BY rowid", (uid,))]
+
+
+def favorite_artists(uid):
+    with closing(connect()) as con:
+        return artists_of(con, uid)
+
+
+def add_artist(uid, name):
+    name = text(name, "Artist", 1, 100)
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # like create_collection
+        if con.execute("SELECT count(*) FROM favorite_artists WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_ARTISTS:
+            raise Bad(403, f"You have {MAX_ARTISTS} favorite artists, the most there can be: remove one first")
+        try:
+            con.execute("INSERT INTO favorite_artists (user_id, name) VALUES (?, ?)", (uid, name))
+        except sqlite3.IntegrityError:
+            raise Bad(409, "Already in your favorite artists")
+    return name
+
+
+def remove_artist(uid, name):
+    with closing(connect()) as con, con:
+        con.execute("DELETE FROM favorite_artists WHERE user_id = ? AND name = ?", (uid, text(name, "Artist", 1, 100)))
+
+
+def reorder_artists(uid, names):
+    """Every favorite exactly once, in the new order. The rows are written again: rowid is their order."""
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # nothing added or removed in between
+        added = dict(con.execute("SELECT name, added FROM favorite_artists WHERE user_id = ?", (uid,)).fetchall())
+        if not isinstance(names, list) or sorted(map(str, names)) != sorted(added):
+            raise Bad(409, "Your favorite artists changed: reload the page and try again")
+        con.execute("DELETE FROM favorite_artists WHERE user_id = ?", (uid,))
+        con.executemany("INSERT INTO favorite_artists (user_id, name, added) VALUES (?, ?, ?)",
+                        [(uid, name, added[name]) for name in names])
+
+
+def poem_fields(title, body, public, art_id, kind):
+    if kind not in POEM_KINDS:
+        raise Bad(400, "No such type of poem")
+    return text(title, "Title", 1, 100), text(body, "Poem", 1, 5000), int(bool(public)), art_id, kind
+
+
+def poem(poem_id, viewer):
+    """One poem and who wrote it. A private one is only for its writer."""
+    with closing(connect()) as con:
+        row = con.execute("""SELECT m.id, m.title, m.body, m.public, m.art_id, m.kind, m.user_id = ? AS mine, u.username, p.display_name
+                             FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
+                             WHERE m.id = ? AND (m.public = 1 OR m.user_id = ?)""", (viewer or 0, poem_id, viewer or 0)).fetchone()
+        if not row:
+            raise Bad(404, "No such poem")
+        out = dict(row)
+        for name, side in (("newer", "> ? ORDER BY id"), ("older", "< ? ORDER BY id DESC")):  # the same writer's, that this viewer may see
+            near = con.execute(f"""SELECT id, title FROM poems WHERE user_id = (SELECT user_id FROM poems WHERE id = ?)
+                                   AND (public = 1 OR ?) AND id {side} LIMIT 1""", (poem_id, out["mine"], poem_id)).fetchone()
+            out[name] = near and dict(near)
+    return out
+
+
+def poems_about(art_ids, each=1):
+    """{art id: {"poems": its newest public poems, "count": how many it has}}, for the works that have one."""
+    with closing(connect()) as con:
+        rows = con.execute(f"""SELECT * FROM (
+                                 SELECT m.id, m.title, m.body, m.kind, m.art_id, u.username, p.display_name,
+                                        count(*) OVER (PARTITION BY m.art_id) AS n,
+                                        row_number() OVER (PARTITION BY m.art_id ORDER BY m.id DESC) AS place
+                                 FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
+                                 WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))}))
+                               WHERE place <= ? ORDER BY place""", (*art_ids, each)).fetchall()
+    out = {}
+    for row in map(dict, rows):
+        del row["place"]
+        out.setdefault(row.pop("art_id"), {"poems": [], "count": row["n"]})["poems"].append(row)
+        del row["n"]
+    return out
+
+
+def works_with_poems(limit=500):
+    """Art ids with a public poem, the last written about first."""
+    with closing(connect()) as con:
+        return [r[0] for r in con.execute("""SELECT art_id FROM poems WHERE public = 1 AND art_id IS NOT NULL
+                                             GROUP BY art_id ORDER BY max(id) DESC LIMIT ?""", (limit,))]
+
+
+def add_poem(uid, title, body, public=True, art_id=None, kind="free"):
+    fields = poem_fields(title, body, public, art_id, kind)
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # like create_collection
+        if con.execute("SELECT count(*) FROM poems WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_POEMS:
+            raise Bad(403, f"You have {MAX_POEMS} poems, the most there can be: delete one first")
+        return con.execute("INSERT INTO poems (title, body, public, art_id, kind, user_id) VALUES (?, ?, ?, ?, ?, ?)", (*fields, uid)).lastrowid
+
+
+def edit_poem(uid, poem_id, title, body, public, art_id, kind="free"):
+    fields = poem_fields(title, body, public, art_id, kind)
+    with closing(connect()) as con, con:
+        if not con.execute("UPDATE poems SET title = ?, body = ?, public = ?, art_id = ?, kind = ? WHERE id = ? AND user_id = ?",
+                           (*fields, poem_id, uid)).rowcount:
+            raise Bad(404, "No such poem")
+
+
+def delete_poem(uid, poem_id):
+    with closing(connect()) as con, con:
+        if not con.execute("DELETE FROM poems WHERE id = ? AND user_id = ?", (poem_id, uid)).rowcount:
+            raise Bad(404, "No such poem")
 
 
 def save_upload(data):

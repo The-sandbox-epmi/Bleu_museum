@@ -76,6 +76,7 @@
 
   <!-- 2. GRID: app.js fills it with art -->
   <div id="count" role="status"></div>
+  <section id="people" aria-label="People" hidden></section>  <!-- a search for someone's name -->
   <main id="grid" tabindex="-1"></main>
   <div id="message" role="status"></div>
 
@@ -106,6 +107,7 @@
           <button id="close" aria-label="Close" title="Close (Esc)"><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
         </div>
 
+        <span id="star" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z"/></svg></span>
         <h2 id="work-title"></h2>
         <p id="work-original"></p>
         <p id="work-maker"></p>
@@ -125,6 +127,8 @@
         <button id="hide" class="quiet" hidden>Not interested</button>
         <p id="work-about"></p>
         <button id="listen" class="quiet" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 10v4h4l5 4V6L8 10zM16.5 9a4 4 0 0 1 0 6M19 6.5a8 8 0 0 1 0 11"/></svg><span>Listen</span></button>
+        <button id="write" class="quiet" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19zM14 7l3 3"/></svg><span>Write a poem about it</span></button>
+        <section id="work-poems" aria-label="Poems about it" hidden></section>
         <dl id="work-facts"></dl>
         <div id="other-views"></div>
         <a id="full-image" target="_blank" rel="noopener">Full-size image (public domain) <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg></a>

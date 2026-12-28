@@ -13,6 +13,7 @@ import io
 import itertools
 import http.client
 import json
+import re
 import shutil
 import socket
 import sqlite3
@@ -418,6 +419,8 @@ class Auth(Base):
         users_db.set_avatar(self.alice, PNG)
         users_db.record_view(self.alice, 1)
         users_db.hide(self.alice, 2)
+        users_db.add_artist(self.alice, "Hokusai")
+        users_db.add_poem(self.alice, "Blue", "The sea")
         users_db.mfa_confirm(self.alice, users_db.totp_code(users_db.mfa_start(self.alice, "alicepassword"), int(time.time()) // 30))
         self.assertRefused(403, users_db.delete_account, self.alice, "wrong")
         users_db.delete_account(self.alice, "alicepassword")
@@ -1015,21 +1018,23 @@ class Ownership(Base):
         def everything():
             with contextlib.closing(users_db.connect()) as con:
                 return [[tuple(r) for r in con.execute(f"SELECT * FROM {table}")]
-                        for table in ("collections", "collection_items", "pics", "sessions")]
-        before = everything()
+                        for table in ("collections", "collection_items", "pics", "sessions", "poems")]
         session = users_db.sessions(self.alice, None)[0]["id"]
         filename = next(users_db.UPLOADS.iterdir()).name
+        poem = users_db.add_poem(self.alice, "SECRET", "SECRET", public=False)
+        before = everything()
         # a new route on someone's things? add it here
         posts = [(f"/api/collections/{cid}/{action}", {"name": "x", "order": [], "public": True})
                  for action in ("delete", "edit", "order")]
         posts += [(f"/api/pics/{pic}/delete", {}), (f"/api/pics/{pic}/caption", {"title": "x"}),
-                  (f"/api/sessions/{session}/end", {})]
+                  (f"/api/sessions/{session}/end", {}), (f"/api/poems/{poem}/delete", {}),
+                  (f"/api/poems/{poem}/edit", {"title": "x", "body": "x"})]
         for uid, refused in ((self.bob, 404), (None, 401)):
             for path, form in posts:
                 r = FakeRequest(path, "POST", json.dumps(form).encode())
                 r.answer(lambda u, _: r.post(u, uid))
                 self.assertEqual(r.status(), refused, path)
-            for path in (f"/api/collections/{cid}", f"/uploads/{filename}"):
+            for path in (f"/api/collections/{cid}", f"/uploads/{filename}", f"/api/poems/{poem}"):
                 r = FakeRequest(path)
                 r.answer(lambda u, _: r.get(u, uid))
                 self.assertEqual(r.status(), 404, path)
@@ -1041,6 +1046,160 @@ class Ownership(Base):
             r.answer(lambda u, _: r.get(u, uid))
             self.assertNotIn(b"SECRET", r.wfile.getvalue())
         self.assertEqual(everything(), before)
+
+
+class ArtistsAndPoems(Base):
+    def ask(self, path, form):
+        r = FakeRequest(path, "POST", json.dumps(form).encode())
+        r.answer(lambda u, _: r.post(u, self.alice))
+        self.assertEqual(r.status(), 200, path)
+
+    def test_everyone_sees_them_on_the_profile(self):
+        for name in ("Hokusai", "Vincent van Gogh", "Monet"):
+            self.ask("/api/artists", {"name": name})
+        self.ask("/api/artists/remove", {"name": "Hokusai"})
+        self.ask("/api/poems", {"title": "First", "body": "a\n\n  b"})
+        self.ask("/api/poems", {"title": "Second", "body": "c"})
+        first = users_db.profile("alice", None)["poems"][1]
+        self.assertEqual(first["body"], "a\n\n  b")  # its lines and indents stay
+        self.ask(f"/api/poems/{first['id']}/edit", {"title": "Third", "body": "d", "public": True})
+        seen = users_db.profile("alice", self.bob)
+        self.assertEqual(seen["artists"], ["Vincent van Gogh", "Monet"])
+        self.assertEqual([p["title"] for p in seen["poems"]], ["Second", "Third"])
+        self.ask(f"/api/poems/{first['id']}/delete", {})
+        self.assertEqual(len(users_db.profile("alice", None)["poems"]), 1)
+        self.assertEqual((users_db.profile("bob", None)["artists"], users_db.profile("bob", None)["poems"]), ([], []))
+
+    def test_a_private_poem_is_yours_alone(self):
+        poem = users_db.add_poem(self.alice, "Diary", "x", public=False)
+        self.assertEqual(users_db.profile("alice", self.bob)["poems"], [])
+        self.assertEqual(len(users_db.profile("alice", self.alice)["poems"]), 1)
+        self.assertRefused(404, users_db.poem, poem, self.bob)
+        self.assertRefused(404, users_db.poem, poem, None)
+        self.assertEqual(users_db.poem(poem, self.alice)["mine"], 1)
+        users_db.edit_poem(self.alice, poem, "Diary", "x", True, None)
+        self.assertEqual(users_db.poem(poem, None)["mine"], 0)
+
+    def test_poems_from_before_get_the_new_columns(self):
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("DROP TABLE poems")
+            con.execute("CREATE TABLE poems (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT, body TEXT, created TEXT)")
+            con.execute("INSERT INTO poems (user_id, title, body) VALUES (1, 'Old', 'x')")
+        users_db.init()
+        poem = users_db.poem(1, None)
+        self.assertEqual((poem["title"], poem["public"], poem["art_id"], poem["kind"]), ("Old", 1, None, "free"))
+
+    def test_the_type_of_a_poem(self):
+        self.ask("/api/poems", {"title": "Pond", "body": "a", "kind": "haiku"})
+        poem = users_db.profile("alice", None)["poems"][0]
+        self.assertEqual(poem["kind"], "haiku")
+        self.ask(f"/api/poems/{poem['id']}/edit", {"title": "Pond", "body": "a", "kind": "tanka"})
+        self.assertEqual(users_db.poem(poem["id"], None)["kind"], "tanka")
+        for kind in ("epic", "", None, ["haiku"], {}):
+            self.assertRefused(400, users_db.add_poem, self.alice, "x", "x", True, None, kind)
+        page = (server.build_db.ROOT / "actions" / "app.js").read_text(encoding="utf-8")
+        kinds = page.split("const KINDS = {")[1].split("\n};")[0]
+        self.assertEqual(tuple(re.findall(r"^  (\w+): ", kinds, re.M)), users_db.POEM_KINDS)  # the page offers the same ones
+
+    def test_only_public_poems_are_beside_the_art(self):
+        users_db.add_poem(self.alice, "SECRET", "SECRET", False, 7)
+        self.assertEqual((users_db.poems_about([7]), users_db.works_with_poems()), ({}, []))
+        users_db.add_poem(self.alice, "Old", "x", True, 7)
+        users_db.add_poem(self.bob, "New", "x" * 5000, True, 7)
+        users_db.add_poem(self.bob, "Other", "x", True, 8)
+        about = users_db.poems_about([7])
+        self.assertEqual((list(about), about[7]["count"], [p["title"] for p in about[7]["poems"]]), ([7], 2, ["New"]))
+        self.assertEqual([p["title"] for p in users_db.poems_about([7], 20)[7]["poems"]], ["New", "Old"])
+        self.assertEqual(users_db.works_with_poems(), [8, 7])
+        self.assertEqual(len(server.with_poems([{"id": 7}])[0]["poem"]["body"]), server.POEM_START)
+        for uid in (None, self.bob, self.alice):
+            r = FakeRequest("/api/work/7/poems")
+            r.answer(lambda u, _: r.get(u, uid))
+            self.assertEqual(r.status(), 200)
+            self.assertNotIn(b"SECRET", r.wfile.getvalue())
+
+    def test_a_typed_name_gets_the_museum_spelling(self):
+        with mock.patch.object(server, "suggest", lambda text: ["Eugène Delacroix"]):
+            self.assertEqual(server.museum_spelling(" eugene delacroix"), "Eugène Delacroix")
+            self.assertEqual(server.museum_spelling("Banksy"), "Banksy")
+        self.assertIsNone(server.museum_spelling(None))
+
+    def test_the_poems_before_and_after(self):
+        first, secret, last = (users_db.add_poem(self.alice, title, "Words", public)
+                               for title, public in (("First", True), ("Secret", False), ("Last", True)))
+        users_db.add_poem(self.bob, "Of Bob", "Words", True)
+        near = lambda poem, viewer: [other and other["title"] for other in map(users_db.poem(poem, viewer).get, ("newer", "older"))]
+        self.assertEqual(near(first, self.alice), ["Secret", None])
+        self.assertEqual(near(secret, self.alice), ["Last", "First"])
+        for viewer in (None, self.bob):  # a private title never shows, not even as the next one
+            self.assertEqual(near(first, viewer), ["Last", None])
+            self.assertEqual(near(last, viewer), [None, "First"])
+
+    def test_artists_in_your_order(self):
+        for name in ("Monet", "Hokusai", "Degas"):
+            users_db.add_artist(self.alice, name)
+        users_db.add_artist(self.bob, "Hokusai")
+        self.ask("/api/artists/order", {"names": ["Degas", "Monet", "Hokusai"]})
+        self.assertEqual(users_db.favorite_artists(self.alice), ["Degas", "Monet", "Hokusai"])
+        for wrong in (["Degas", "Monet"], ["Degas", "Monet", "Hokusai", "Hokusai"], ["Degas", "Monet", "Banksy"], "Degas", None, [1, {}, []]):
+            self.assertRefused(409, users_db.reorder_artists, self.alice, wrong)
+        users_db.add_artist(self.alice, "Banksy")
+        self.assertEqual(users_db.favorite_artists(self.alice), ["Degas", "Monet", "Hokusai", "Banksy"])
+        self.assertEqual(users_db.favorite_artists(self.bob), ["Hokusai"])
+
+    def test_favorite_artists_teach_the_feed(self):
+        with mock.patch.object(server, "rarity", lambda term: 1), mock.patch.object(server, "arts", lambda ids: []):
+            self.assertEqual(server.my_taste(self.alice)[0], [])
+            users_db.add_artist(self.alice, "Katsushika Hokusai")
+            self.assertEqual(server.my_taste(self.alice)[0], ["Katsushika Hokusai"])
+
+    def test_limits(self):
+        users_db.add_artist(self.alice, "Monet")
+        self.assertRefused(409, users_db.add_artist, self.alice, "monet")
+        for name in ("", "x" * 101, None):
+            self.assertRefused(400, users_db.add_artist, self.alice, name)
+        for title, body in (("", "x"), ("x", " "), ("x" * 101, "x"), ("x", "x" * 5001), ("x", None)):
+            self.assertRefused(400, users_db.add_poem, self.alice, title, body)
+        with mock.patch.object(users_db, "MAX_ARTISTS", 1), mock.patch.object(users_db, "MAX_POEMS", 1):
+            self.assertRefused(403, users_db.add_artist, self.alice, "Hokusai")
+            users_db.add_poem(self.alice, "One", "x")
+            self.assertRefused(403, users_db.add_poem, self.alice, "Two", "x")
+
+
+class People(Base):
+    def test_a_name_finds_someone_and_only_their_public_things(self):
+        users_db.update_profile(self.alice, "Zoé Martin", "")
+        for name, public in (("Open", True), ("SECRET", False)):
+            users_db.add_pic(self.alice, users_db.create_collection(self.alice, name, "", public), PNG)
+            users_db.add_poem(self.alice, name, "x", public)
+        for typed in ("alice", "ALI", "zoe", "Zoé mar", "martin alice"):
+            self.assertEqual([p["username"] for p in server.people(typed)], ["alice"], typed)
+        for typed in ("", "a", "lice", "zoe bob", "%", "__", "SECRET"):
+            self.assertEqual(server.people(typed), [], typed)
+        for uid in (None, self.bob, self.alice):
+            r = FakeRequest("/api/people?q=alice")
+            r.answer(lambda u, _: r.get(u, uid))
+            self.assertEqual(r.status(), 200)
+            self.assertNotIn(b"SECRET", r.wfile.getvalue())
+        found = server.people("alice")[0]
+        self.assertEqual(([p["name"] for p in found["pics"]], [p["title"] for p in found["poems"]]), (["Open"], ["Open"]))
+
+
+class PoemsInTheFeed(TinyMuseum, Base):
+    def test_works_with_a_poem_come_into_the_feed(self):
+        self.build(*({"Object ID": i, "Title": f"Work {i}", "Is Highlight": "True" if i != 200 else "False"} for i in range(1, 201)))
+        for art in (150, 160, 170, 180, 200):
+            users_db.add_poem(self.bob, "Blue", "The sea", True, art)
+        page = lambda uid, offset=0, hl="1": server.feed({"sort": ["foryou"], "hl": [hl], "seed": ["1"], "offset": [str(offset)]}, uid)["items"]
+        written = lambda items: {w["id"] for w in items if w.get("reason") == "It inspired a poem"}
+        for uid in (None, self.alice):
+            first, second = page(uid), page(uid, server.PAGE)
+            self.assertEqual(len(written(first)), 3)
+            self.assertEqual(written(first) | written(second), {150, 160, 170, 180})  # 200 isn't a highlight
+            self.assertEqual(len({w["id"] for w in first}), len(first))  # none twice
+        self.assertIn(200, written(page(None, 0, "0")) | written(page(None, server.PAGE, "0")))
+        users_db.hide(self.alice, 150)
+        self.assertNotIn(150, written(page(self.alice)) | written(page(self.alice, server.PAGE)))
 
 
 class Collections(Base):
@@ -1075,7 +1234,7 @@ class Collections(Base):
         users_db.add_art(self.alice, b, 7)
         mine = users_db.me(self.alice)
         self.assertEqual(sorted(mine["saved"]["7"]), [a, b])
-        self.assertEqual({"username", "display_name", "bio", "avatar", "mfa", "collections", "saved"}, set(mine))
+        self.assertEqual({"username", "display_name", "bio", "avatar", "mfa", "collections", "artists", "saved"}, set(mine))
 
     def order_of(self, cid):
         return [f'{i["type"]}:{i.get("art_id") or i["id"]}' for i in users_db.collection(cid, self.alice)["items"]]
@@ -1813,6 +1972,8 @@ class Feed(Base):
         cid = users_db.create_collection(self.alice, "Blues", "")
         users_db.add_art(self.alice, cid, 42)
         users_db.hide(self.alice, 7)
+        users_db.add_artist(self.alice, "Hokusai")
+        users_db.add_poem(self.alice, "Blue", "The sea")
         users_db.add_art(self.bob, users_db.create_collection(self.bob, "Bob's", ""), 99)
         users_db.audit("login", "alice", "10.0.0.1")
         users_db.audit("login", "bob", "10.0.0.2")
@@ -1821,6 +1982,7 @@ class Feed(Base):
         self.assertEqual(data["account"]["username"], "alice")
         self.assertEqual([(c["name"], [w["art_id"] for w in c["works"]]) for c in data["collections"]], [("Blues", [42])])
         self.assertEqual([h["art_id"] for h in data["not_interested"]], [7])
+        self.assertEqual((data["favorite_artists"][0]["name"], data["poems"][0]["body"]), ("Hokusai", "The sea"))
         text = json.dumps(data)
         self.assertNotIn("pw_hash", text)
         self.assertEqual(data["account"]["two_step_login"], 0)

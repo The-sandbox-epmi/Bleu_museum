@@ -10,7 +10,7 @@ function check(what, ok) {
 // a slow computer gets its time; what never comes ends the visit
 async function until(what, test) {
   for (const end = Date.now() + 15000; Date.now() < end; await wait(20)) {
-    if (test()) return;
+    if (await test()) return;
   }
   throw new Error('never happened: ' + what);
 }
@@ -188,6 +188,79 @@ async function play() {
   check(`a wide profile picture is small, and fills its circle: ${face?.naturalWidth} x ${face?.naturalHeight}`, face?.naturalWidth === 683 && face.naturalHeight === FACE_SIDE);
   await back('the collection');
 
+  // the profile: a favorite artist and a poem, without a reload
+  location.hash = '#user/' + visit;
+  await until('the profile has its forms', () => $('account-body').querySelectorAll('.add').length === 3);
+  const adds = [...$('account-body').querySelectorAll('.add')];
+  adds.find(button => button.textContent.includes('artist')).click();
+  const artist = $('account-body').querySelector('input[list=artist-names]');
+  artist.value = 'Hokusai';
+  artist.form.requestSubmit();
+  await until('the artist is there', () => $('account-body').querySelector('.artist b')?.textContent === 'Hokusai');
+  // a second one: moved to the first place, removed, and Undo puts it back there
+  artist.value = 'Rodin';
+  artist.form.requestSubmit();
+  const artists = () => [...$('account-body').querySelectorAll('.artist b')].map(name => name.textContent).join();
+  await until('two artists', () => artists() === 'Hokusai,Rodin');
+  $('account-body').querySelectorAll('.move-artist')[1].firstChild.click();
+  check('it moved to the first place', artists() === 'Rodin,Hokusai');
+  $('account-body').querySelector('.remove-artist').click();
+  await until('it is removed', () => artists() === 'Hokusai');
+  [...document.querySelectorAll('.toast button')].find(button => button.textContent === 'Undo').click();
+  await until('Undo puts it back in its place', () => artists() === 'Rodin,Hokusai');
+  await until('the server has that order', async () => (await getJSON('/api/profile/' + visit)).artists?.map(({ name }) => name).join() === 'Rodin,Hokusai');
+  adds.find(button => button.textContent.includes('poem')).click();
+  const poem = $('account-body').querySelector('.poem-form');
+  poem.querySelector('.field input').value = '<b>Blue</b>';
+  poem.querySelector('textarea').value = 'The sea\n  the sky';
+  // a work opened over it, and something saved there: the poem you're writing stays
+  $('account-body').querySelector('.recent-work').click();
+  await until('a work over the profile', () => $('viewer').open);
+  saveCount++;
+  $('close').click();  // not Back: that one never asked for the profile again
+  await until('the viewer is gone', () => !$('viewer').open && location.hash === '#user/' + visit);
+  await new Promise(done => setTimeout(done, 300));  // a profile asked for again would be here by now
+  check('the poem you were writing is still there', poem.isConnected);
+  poem.requestSubmit();
+  await until('the poem is there', () => $('account-body').querySelector('.poem p')?.textContent === 'The sea\n  the sky');
+  check('its title is text, not HTML', $('account-body').querySelector('.poem summary').firstChild.textContent === '<b>Blue</b>');
+  await back('the profile, with a poem');
+
+  // a haiku about a work: beside it on the wall at once, and in the viewer
+  await until('the page is closed for good', () => document.title === 'Bleu Museum');  // its close event comes a moment later
+  location.hash = '#write/3';
+  await until('the poem form', () => $('account-body').querySelector('.poem-form select'));
+  const haiku = $('account-body').querySelector('.poem-form');
+  haiku.querySelector('select').value = 'haiku';
+  haiku.querySelector('select').dispatchEvent(new Event('change'));
+  haiku.querySelector('input').value = 'Pond of ' + visit;
+  haiku.querySelector('textarea').value = 'An old silent pond\nA frog jumps into the pond\nSplash! Silence again';
+  haiku.querySelector('textarea').dispatchEvent(new Event('input'));
+  check('the form counts: ' + haiku.textContent, haiku.textContent.includes('3 of 3 lines · about 5, 7, 5 syllables'));
+  haiku.requestSubmit();
+  await until('the haiku has its page', () => $('account-body').querySelector('.poem-page')?.textContent.includes('Haiku by'));
+  await until('it is beside its work on the wall', () => card('Vase')?.querySelector('.card-poem'));
+  await back('the haiku');
+  await until('the haiku is closed for good', () => document.title === 'Bleu Museum');
+  await open('Vase');
+  await until('it is in the viewer', () => $('work-poems').textContent.includes('Pond of ' + visit));
+  [...$('work-poems').querySelectorAll('article > button')].find(button => button.textContent === 'Pond of ' + visit).click();
+  await until('its page opens', () => $('account').open && location.hash.startsWith('#poem/') && $('account-body').querySelector('.poem-page') && document.title.startsWith('Pond'));
+  check('a French poem gets a French voice', voiceOf('La mer s’endort\nsous le ciel d’hiver') === 'fr-FR' && voiceOf('A frog jumps into the pond') === 'en-US');
+  const verses = $('account-body').querySelector('.poem-page .verses');
+  const poster = await createImageBitmap(await posterOf({ title: 'Pond', kind: 'haiku', display_name: 'V' }, verses));
+  check(`its picture is a portrait: ${poster.width} x ${poster.height}`, poster.width === 1080 && poster.height === 1350);
+  const long = await posterOf({ title: 'Long', kind: 'free', display_name: 'V' }, versesOf({ kind: 'free', body: 'la\n'.repeat(400) })).catch(problem => problem.message);
+  check('a very long one says so', long === 'This poem is too long for one picture');
+  $('account-body').querySelector('.other-poems .next').click();
+  await until('on to the poem before it', () => $('account-body').querySelector('.poem-page h2')?.textContent === '<b>Blue</b>');
+  $('account-body').querySelector('.other-poems .previous').click();
+  await until('and back to the haiku', () => $('account-body').querySelector('.poem-page h2')?.textContent === 'Pond of ' + visit);
+  history.go(-3);  // each poem was a step
+  await until('Back to the work', () => $('viewer').open && location.hash === '#work/3');
+  $('viewer').close();
+  await until('the gallery', () => !document.querySelector('dialog[open]') && location.hash === '');
+
   // Settings: a change you didn't save, a page that isn't there, and "Go back"
   showSettings();
   const senders = [...document.querySelectorAll('form')].map(form => [...form.elements].filter(box => box.type === 'submit').length);
@@ -203,10 +276,22 @@ async function play() {
   document.querySelector('.toast')?.remove();
   $('account').close();
 
+  // a search for a name: the person and their poem, above the art
+  set('search', visit, 'input');
+  await until('the person is found', () => $('people').querySelector('.person')?.textContent.includes('@' + visit));
+  check('with their poem', [...$('people').querySelectorAll('.poem-link')].some(poem => poem.textContent === 'Pond of ' + visit + 'An old silent pondHaiku'));
+  $('people').querySelector('.person').click();
+  await until('their profile opens', () => location.hash === '#user/' + visit && $('account').open);
+  await back('the profile found by name');
+  await until('it is closed for good', () => document.title === 'Bleu Museum');
+  set('search', '', 'input');
+  await until('nobody is left above the art', () => $('people').hidden && !loading && works.length);
+
   // the feed: from everything, not only the highlights
   set('sort', 'foryou', 'change');
   await until('the feed has the cat outside the highlights', () => wall().includes('Cat in the snow') && !loading);
   check('it says why', card('Cat in the snow').querySelector('.reason')?.textContent.startsWith('Because you like'));
+  check('a poem is beside its work', card('Vase').querySelector('.card-poem .verses').textContent.startsWith('An old silent pond\nA frog'));
   check('its end says that is everything', $('message').textContent === 'That’s everything.');
   $('highlights').click();
   await until('only its highlights', () => !loading && !wall().includes('Cat in the snow'));

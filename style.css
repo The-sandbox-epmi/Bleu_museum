@@ -1530,7 +1530,7 @@ button.quiet.row:active {
   top: 24px;
   left: var(--side);
   color: #fff;
-  font: 600 1.5rem/1 var(--serif);
+  font: 600 min(1.5rem, 8vw)/1 var(--serif);  /* very big text: it stops before the X */
   pointer-events: none;
 }
 
@@ -1718,10 +1718,10 @@ button.danger {
   margin: 2px 0 0;
 }
 
-.profile-head + p {
+.profile-head .bio {
   max-width: 50ch;
   margin: 12px auto 0;
-  text-align: center;
+  overflow-wrap: anywhere;
 }
 
 /* collections: an inset list, one row each, hairline between */
@@ -2326,6 +2326,42 @@ dd.chips {
   font-size: .8125rem;
 }
 
+.bio.folded {
+  display: -webkit-box;
+  -webkit-line-clamp: 5;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.bio:focus {
+  outline: none;  /* only there so a screen reader goes on from here */
+}
+
+#account h3 + .taste {
+  margin-top: 0;
+}
+
+.no-poems p {
+  margin: 0;
+}
+
+/* hidden first: an iPhone without :has() must not say "No poems yet" above your poems */
+.no-poems {
+  display: none;
+}
+
+#account .no-poems + .quiet.add {
+  margin-top: 0;
+}
+
+section:not(:has(.poem, .poem-form, .draft)) > .no-poems {
+  display: block;
+}
+
+#account section:not(:has(.poem, .poem-form, .draft)) > .no-poems + .quiet.add {
+  margin-top: 12px;
+}
+
 /* recently opened: one row of small squares, scrolls sideways when there are many */
 .recent-row {
   display: flex;
@@ -2644,6 +2680,7 @@ section > .stack {
 /* on a profile: a white card each. The lines start under their title, not under its chevron */
 .poem {
   --indent: 21px;
+  scroll-margin-top: 72px;  /* not under the ✕ */
   margin-top: 12px;
   padding: 16px 20px;
   background: #fff;
@@ -2666,6 +2703,16 @@ section > .stack {
   flex: none;
   margin-left: auto;
   font: 400 .8125rem/1 -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
+}
+
+/* a poem you left half written */
+#account .draft {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  align-items: baseline;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
 }
 
 /* a folded poem shows how it starts */
@@ -2704,7 +2751,7 @@ section > .stack {
 .poem-tools {
   display: flex;
   flex-wrap: wrap;  /* very big text */
-  gap: 20px;
+  gap: 0 clamp(8px, 8vw - 21px, 14px);  /* four words fit on a phone */
 }
 
 .poem .poem-tools {
@@ -2726,7 +2773,7 @@ section > .stack {
   field-sizing: content;  /* grows with the poem, where the browser can */
 }
 
-.poem-form input:not([type=checkbox]) {
+.poem-form input:not([type=checkbox], [type=search]) {
   font: 600 1.375rem/1.2 var(--serif);
 }
 
@@ -3340,7 +3387,7 @@ button.quiet.add,
   #account::before, #account::after,
   header, #skip, #message, #zoom-buttons, #work-actions, #work-details summary, #work-poems > button, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, .star,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
-  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .poem-form, #account .back, .hint, #account-close {
+  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .draft, .no-poems, .poem-form, #account .back, .hint, #account-close {
     display: none !important;
   }
 
@@ -3405,7 +3452,11 @@ button.quiet.add,
     padding: 0 8px 0 0;
   }
 
-  .work, .mini, dd {
+  #account h3 {
+    break-after: avoid;  /* never alone at the bottom of a page */
+  }
+
+  .work, .mini, dd, .poem, .artists li, .collections li {
     break-inside: avoid;
   }
 

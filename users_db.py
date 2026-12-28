@@ -151,7 +151,8 @@ CREATE TABLE IF NOT EXISTS poems (
     created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     public  INTEGER NOT NULL DEFAULT 1,
     art_id  INTEGER,  -- the work it's about, if any
-    kind    TEXT NOT NULL DEFAULT 'free'  -- one of POEM_KINDS
+    kind    TEXT NOT NULL DEFAULT 'free',  -- one of POEM_KINDS
+    pinned  INTEGER NOT NULL DEFAULT 0  -- 1 = first on the profile, one per person
 );
 CREATE INDEX IF NOT EXISTS poems_user ON poems(user_id);
 CREATE TABLE IF NOT EXISTS poem_likes (
@@ -213,6 +214,8 @@ def init():
             con.execute("ALTER TABLE poems ADD COLUMN art_id INTEGER")
         if "kind" not in columns("poems"):
             con.execute("ALTER TABLE poems ADD COLUMN kind TEXT NOT NULL DEFAULT 'free'")
+        if "pinned" not in columns("poems"):
+            con.execute("ALTER TABLE poems ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
         con.execute("CREATE INDEX IF NOT EXISTS poems_art ON poems(art_id)")  # here: an old table has no art_id before
         pics = columns("pics")
         if "title" not in pics:
@@ -706,7 +709,7 @@ def profile(username, viewer):
             c["cover_pic"] = value if kind == "pic" else None
         out["artists"] = artists_of(con, p["id"])
         out["poems"] = [dict(r) for r in con.execute(
-            f"SELECT id, title, body, public, art_id, kind, {LIKES} FROM poems m WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC",
+            f"SELECT id, title, body, public, art_id, kind, pinned, {LIKES} FROM poems m WHERE user_id = ? AND (public = 1 OR ?) ORDER BY pinned DESC, id DESC",
             (viewer, p["id"], mine))]
         if mine:  # only you see what you like
             out["liked"] = [dict(r) for r in con.execute("""SELECT m.id, m.title, m.kind, w.display_name
@@ -752,7 +755,7 @@ def export_data(uid):
             "sessions": rows("SELECT created, expires, ip, ua FROM sessions WHERE user_id = ? ORDER BY id"),
             "collections": collections,
             "favorite_artists": rows("SELECT name, added FROM favorite_artists WHERE user_id = ? ORDER BY rowid"),
-            "poems": rows("SELECT title, body, kind, public, art_id, created FROM poems WHERE user_id = ? ORDER BY id"),
+            "poems": rows("SELECT title, body, kind, public, pinned, art_id, created FROM poems WHERE user_id = ? ORDER BY id"),
             "liked_poems": rows("""SELECT l.poem_id, CASE WHEN m.public THEN m.title END AS title, l.added  -- private now: its title too
                                    FROM poem_likes l JOIN poems m ON m.id = l.poem_id WHERE l.user_id = ? ORDER BY l.rowid"""),
             "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
@@ -905,6 +908,18 @@ def edit_poem(uid, poem_id, title, body, public, art_id, kind="free"):
         if not con.execute("UPDATE poems SET title = ?, body = ?, public = ?, art_id = ?, kind = ? WHERE id = ? AND user_id = ?",
                            (*fields, poem_id, uid)).rowcount:
             raise Bad(404, "No such poem")
+
+
+def pin_poem(uid, poem_id, on):
+    """Put one of your poems first on your profile (the one pinned before isn't any more), or not."""
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        if not con.execute("SELECT 1 FROM poems WHERE id = ? AND user_id = ?", (poem_id, uid)).fetchone():
+            raise Bad(404, "No such poem")
+        if on:
+            con.execute("UPDATE poems SET pinned = id = ? WHERE user_id = ?", (poem_id, uid))
+        else:
+            con.execute("UPDATE poems SET pinned = 0 WHERE id = ?", (poem_id,))
 
 
 def delete_poem(uid, poem_id):

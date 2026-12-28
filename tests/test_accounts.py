@@ -1082,7 +1082,7 @@ class Ownership(Base):
         posts = [(f"/api/collections/{cid}/{action}", {"name": "x", "order": [], "public": True})
                  for action in ("delete", "edit", "order")]
         posts += [(f"/api/pics/{pic}/delete", {}), (f"/api/pics/{pic}/caption", {"title": "x"}),
-                  (f"/api/sessions/{session}/end", {}), (f"/api/poems/{poem}/delete", {}),
+                  (f"/api/sessions/{session}/end", {}), (f"/api/poems/{poem}/delete", {}), (f"/api/poems/{poem}/pin", {}), (f"/api/poems/{poem}/unpin", {}),
                   (f"/api/poems/{poem}/edit", {"title": "x", "body": "x"})]
         for uid, refused in ((self.bob, 404), (None, 401)):
             for path, form in posts:
@@ -1101,6 +1101,15 @@ class Ownership(Base):
             r.answer(lambda u, _: r.get(u, uid))
             self.assertNotIn(b"SECRET", r.wfile.getvalue())
         self.assertEqual(everything(), before)
+
+    def test_a_tab_left_on_another_account_writes_nothing(self):
+        for name, status in (("alice", 409), ("bob", 200), (None, 200)):  # None: a page from before this check
+            r = FakeRequest("/api/poems", "POST", b'{"title": "x", "body": "x"}')
+            if name:
+                r.headers["X-Account"] = name
+            r.answer(lambda u, _: r.post(u, self.bob))
+            self.assertEqual(r.status(), status, name)
+        self.assertEqual(len(users_db.profile("bob", self.bob)["poems"]), 2)
 
 
 class ArtistsAndPoems(Base):
@@ -1127,6 +1136,17 @@ class ArtistsAndPoems(Base):
         users_db.init()
         poem = users_db.poem(1, None)
         self.assertEqual((poem["title"], poem["public"], poem["art_id"], poem["kind"]), ("Old", 1, None, "free"))
+
+    def test_a_pinned_poem_is_first(self):
+        ids = [users_db.add_poem(self.alice, title, "x", public) for title, public in (("Old", True), ("Mid", False), ("New", True))]
+        order = lambda viewer: [p["title"] for p in users_db.profile("alice", viewer)["poems"]]
+        users_db.pin_poem(self.alice, ids[0], True)
+        self.assertEqual((order(self.alice), order(None)), (["Old", "New", "Mid"], ["Old", "New"]))
+        self.ask(f"/api/poems/{ids[1]}/pin", {})  # one at a time; a private one is first only for you
+        self.assertEqual((order(self.alice), order(None)), (["Mid", "New", "Old"], ["New", "Old"]))
+        self.ask(f"/api/poems/{ids[1]}/unpin", {})
+        self.assertEqual(order(self.alice), ["New", "Mid", "Old"])
+        self.assertRefused(404, users_db.pin_poem, self.bob, ids[0], True)
 
     def test_the_type_of_a_poem(self):
         self.ask("/api/poems", {"title": "Pond", "body": "a", "kind": "haiku"})

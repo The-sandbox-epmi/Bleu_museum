@@ -1060,6 +1060,9 @@ class Handler(BaseHTTPRequestHandler):
             raise users_db.Bad(404, "not found")
         if not uid:  # everything below needs an account
             raise users_db.Bad(401, "Log in first")
+        # a tab left open while another account logged in from a second one: it must not write to that account
+        if self.headers.get("X-Account") not in (None, users_db.username_of(uid)):
+            raise users_db.Bad(409, "Another account logged in from another tab: reload this page")
         if m := re.fullmatch(r"/api/sessions/(\d{1,9})/end", u.path):  # log out one device
             with denials_logged(uid, ip, u.path):  # trying other people's session ids: IDOR
                 users_db.end_session(uid, int(m[1]))
@@ -1152,6 +1155,9 @@ class Handler(BaseHTTPRequestHandler):
         with denials_logged(uid, ip, u.path):  # someone else's collection, picture or poem answers 404
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(like|unlike)", u.path):
                 return {"likes": users_db.like_poem(uid, int(m[1]), m[2] == "like")}
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(pin|unpin)", u.path):
+                users_db.pin_poem(uid, int(m[1]), m[2] == "pin")
+                return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(edit|delete)", u.path):
                 if m[2] == "delete":
                     users_db.delete_poem(uid, int(m[1]))

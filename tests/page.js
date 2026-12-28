@@ -215,7 +215,7 @@ async function play() {
     jump.click();
     check('a count takes you to its part: ' + document.activeElement.textContent, document.activeElement.matches('h3'));
   }
-  check('the count follows: ' + stats(), stats().endsWith('2 favorite artists') && !/(^|\D)0 /.test(stats()));
+  check('the count follows: ' + stats(), stats().endsWith('2 artists') && !/(^|\D)0 /.test(stats()));
   await until('the server has that order', async () => (await getJSON('/api/profile/' + visit)).artists?.map(({ name }) => name).join() === 'Rodin,Hokusai');
   adds.find(button => button.textContent.includes('poem')).click();
   const poem = $('account-body').querySelector('.poem-form');
@@ -421,8 +421,15 @@ async function play() {
   };
   check('a star on the artists of others', stars(false, { artists: ['Rodin'] }) === 'true,false' && !stars(true, { artists: [] }) && !stars(false, null));
 
-  // a long list of poems starts with ten
-  const many = poemSection({ mine: false, username: 'many', poems: Array.from({ length: 30 }, (_, id) => ({ id, title: 'Poem ' + id, likes: 0, body: 'x', kind: 'free', public: 1 })) });
+  // a draft shows on the profile of who wrote it, never on another account's (the tablet blocks storage: no drafts)
+  const linesOn = username => poemSection({ mine: true, username, poems: [] }).querySelectorAll('.draft').length;
+  keepDraft(visit, 'profile', { title: 'Half', body: 'x', kind: 'free', public: true, art: null });
+  if (kept('drafts')) check('your draft shows', linesOn(visit) === 1);
+  check('not on the profile of another account', linesOn('someone_else') === 0);
+  keepDraft(visit, 'profile', null);
+
+  // a long list of poems (the newest first, as the server sends them) starts with ten
+  const many = poemSection({ mine: false, username: 'many', poems: Array.from({ length: 30 }, (_, i) => ({ id: 30 - i, title: 'Poem ' + i, likes: 0, body: 'x', kind: 'free', public: 1 })) });
   check('ten poems first', many.querySelectorAll('.poem').length === 10);
   many.lastChild.click();
   check('then all of them, in order', [...many.querySelectorAll('.poem summary')].map(title => title.firstChild.textContent).join() === Array.from({ length: 30 }, (_, id) => 'Poem ' + id).join());

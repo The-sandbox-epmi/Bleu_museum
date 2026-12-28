@@ -1519,13 +1519,15 @@ const FACE_SIDE = 384;                 // the short side of your profile picture
 let me = null;                 // your profile when logged in, else null
 
 const LOGGED_OUT = t('You were logged out');
+const OTHER_ACCOUNT = t('Another account logged in from another tab: reload this page');
 
 // POST to the server. body = an object (sent as JSON) or a picture file (sent as it is).
 async function post(url, body = {}) {
   const isFile = body instanceof Blob;
   const response = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': isFile ? body.type : 'application/json' },
+    // who this page thinks you are: the server refuses if another tab changed the account
+    headers: { 'Content-Type': isFile ? body.type : 'application/json', ...me && { 'X-Account': me.username } },
     body: isFile ? body : JSON.stringify(body),
   }).catch(() => { throw new Error(SERVER_DOWN); });  // not the browser's "Failed to fetch"
   const answer = await response.json().catch(() => ({}));
@@ -1836,6 +1838,7 @@ function addRule(field, text) {
 // A form that runs action() on submit and shows its error, if any.
 function makeForm(title, fields, buttonText, action) {
   const form = make('form', 'stack');
+  const owner = me?.username;
   const error = make('p', 'error');
   error.setAttribute('role', 'alert');
   const button = make('button', '', buttonText);
@@ -1846,6 +1849,7 @@ function makeForm(title, fields, buttonText, action) {
     error.textContent = '';
     button.disabled = true;
     try {
+      if (owner && me && me.username !== owner) throw Error(OTHER_ACCOUNT);  // what you typed is not for that account
       await action();
     } catch (problem) {
       error.textContent = problem.message;
@@ -1949,19 +1953,35 @@ async function showProfile(username) {
   const profile = await fetchPage('/api/profile/' + encodeURIComponent(username), '#user/' + username,
     () => showProfile(username), [t('Nobody here'), t`There is no “${username}” in this museum.`]);
   if (!profile) return;
-  if (me?.username === profile.username && !profile.mine) {  // your own, seen as a visitor: this device was logged out from another one
+  if ((me?.username === profile.username) !== profile.mine) {  // logged out from another device, or another account in another tab
+    const was = me;
     await refreshMe();
-    if (!me) toast(LOGGED_OUT);
+    if (was && !me) toast(LOGGED_OUT);
   }
 
   const head = make('div', 'profile-head');
   const names = make('div');
   names.append(make('h2', '', profile.display_name),
                make('p', 'soft', t`@${profile.username} · joined ${monthYear(profile.joined)}`));
+  if (profile.bio) {
+    const bio = make('p', 'bio', profile.bio);
+    names.append(bio);
+    if (profile.bio.length > 330 || profile.bio.split('\n').length > 6) {  // the page is about what they made: a long one starts folded
+      bio.classList.add('folded');
+      const more = make('button', 'quiet more', t('Read the whole bio'));  // "more": opened on paper too
+      more.onclick = () => {
+        bio.classList.remove('folded');
+        more.remove();
+        bio.tabIndex = -1;
+        bio.focus({ preventScroll: true });
+      };
+      names.append(more);
+    }
+  }
   head.append(makeAvatar('avatar', profile.avatar), names, statsLine(profile));
   head.append(profileActions(profile));
 
-  const parts = [head, make('p', 'bio', profile.bio || '')];
+  const parts = [head];
   const named = (id, part) => Object.assign(part, { id });  // where the counts at the top take you
   // what you made first, then what you like, then what only you see
   if (profile.mine || profile.poems.length) parts.push(named('part-poems', poemSection(profile)));
@@ -1971,8 +1991,8 @@ async function showProfile(username) {
   if (profile.mine) parts.push(newCollectionButton());
   if (profile.mine || profile.artists.length) parts.push(named('part-artists', artistSection(profile)));
   if (profile.liked?.length) parts.push(likedPoems(profile.liked));
-  if (profile.mine && profile.recent?.length) parts.push(recentCard(profile.recent));
-  if (profile.mine && profile.taste?.length) parts.push(tasteCard(profile.taste));
+  if (profile.mine && profile.recent?.length) parts.push(make('h3', '', t('Recently opened')), recentCard(profile.recent));
+  if (profile.mine && profile.taste?.length) parts.push(make('h3', '', t('Your taste')), tasteCard(profile.taste));
   showPage('#user/' + profile.username, profile.display_name, ...parts);
 }
 
@@ -2006,7 +2026,7 @@ function plural(n, word) {
 function statsLine({ collections, poems, artists }) {
   const sum = key => collections.reduce((total, c) => total + c[key], 0);
   const counts = [[poems.length, 'poem', 'part-poems'], [collections.length, 'collection', 'part-collections'],
-    [sum('art_count'), 'work', 'part-collections'], [sum('pic_count'), 'picture', 'part-collections'], [artists.length, 'favorite artist', 'part-artists']];
+    [sum('art_count'), 'work', 'part-collections'], [sum('pic_count'), 'picture', 'part-collections'], [artists.length, 'artist', 'part-artists']];
   const line = make('p', 'stats');
   for (const [count, what, part] of counts.filter(([count]) => count)) {
     const jump = make('button', 'quiet', plural(count, what));
@@ -2040,7 +2060,6 @@ function profileActions(profile) {
 // Only you: the works you opened last. Click one: the viewer, with Back to your profile.
 function recentCard(works) {
   const card = make('div', 'taste');
-  card.append(make('p', 'soft', t('Recently opened')));
   const row = make('div', 'recent-row');
   for (const work of works) {
     const button = make('button', 'recent-work');
@@ -2665,13 +2684,61 @@ const unfolded = new Set();  // the profiles where you pressed "Show more": stil
 function poemSection(profile) {
   const { mine, poems, username } = profile;
   const section = make('section');
+  const cards = new Map();  // poem id -> its card
+  const forms = new Map();  // poem id -> the form in its place, while you edit it
+  const pin = async (poem, on) => {
+    if (!await postOrToast(`/api/poems/${poem.id}/${on ? 'pin' : 'unpin'}`)) return;
+    for (const other of poems) other.pinned = on && other.id === poem.id ? 1 : 0;
+    arrange();
+    cards.get(poem.id).querySelector('.pin').focus({ preventScroll: true });
+    cards.get(poem.id).scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+    toast(on ? t('First on your profile now') : t('Not pinned any more'));
+  };
+  const arrange = () => {  // the pinned one, then the newest first
+    poems.sort((a, b) => b.pinned - a.pinned || b.id - a.id);
+    const end = section.querySelector(':scope > .more');
+    for (const { id } of poems) {
+      const card = cards.get(id);
+      if (!card) continue;  // still behind "Show more"
+      card.sayPinned();
+      section.insertBefore(forms.get(id) || card, end);
+    }
+  };
+  // a poem you left half written: easy to forget, so it says so. One press, and you go on
+  const draftRows = () => Object.entries(draftsOf(username)).map(([about, draft]) => {
+    const edited = about.startsWith('poem') && poems.find(({ id }) => 'poem' + id === about);
+    if (about.startsWith('poem') && !edited) return '';  // that poem is gone
+    const name = draft.title.trim() || draft.body.trim().split('\n')[0] || t('Untitled');
+    const row = make('button', 'quiet row draft', t`Finish “${short(name)}”`);
+    row.append(make('span', 'soft', edited ? t('Changes not saved') : t('Draft, only on this device')));
+    row.onclick = async () => {
+      if (about === 'profile') section.querySelector('.add')?.click();  // none: that form is open already
+      else if (!edited) {
+        const left = await getJSON('/api/work/' + about).then(() => false, problem => problem.message === '404');
+        if (!left) return showWriting(Number(about));
+        // the work is not in the museum any more: your words stay, as a poem about nothing in particular
+        keepDraft(me?.username, about, { ...draft, art: null });
+        return row.replaceWith(newPoem({ art: { id: Number(about) } }, []));
+      }
+      else if (!forms.has(edited.id)) {
+        if (!cards.has(edited.id)) section.querySelector(':scope > .more').click();
+        cards.get(edited.id).querySelector('.edit').click();
+      }
+      row.remove();
+      (forms.get(edited?.id) || section.querySelector('.poem-form')).scrollIntoView({ block: 'nearest' });
+    };
+    return row;
+  });
   const isShort = poem => poem.body.length < 800 && poem.body.split('\n').length < 20;
   const poemCard = (poem, open = isShort(poem)) => {
     const card = make('details', 'poem');
     card.open = openPoems.get(poem.id) ?? open;
     const summary = make('summary');
     summary.onclick = () => openPoems.set(poem.id, !card.open);
-    summary.append(make('span', 'title', poem.title), make('span', 'soft', kindName(poem) + (poem.public ? '' : t(' · Private'))));
+    const about = make('span', 'soft');
+    const pinned = () => Boolean(poems.find(({ id }) => id === poem.id)?.pinned);  // an edit makes a new object
+    cards.set(poem.id, card);
+    summary.append(make('span', 'title', poem.title), about);
     const firstLine = make('span', 'first-line', poem.body.trim().split('\n')[0]);  // folded: enough to know which one it is
     firstLine.dir = 'auto';
     summary.append(firstLine);
@@ -2685,20 +2752,33 @@ function poemSection(profile) {
     const heart = likeOf(poem, mine);
     if (heart) tools.append(heart);
     card.append(tools);
+    const pinButton = make('button', 'quiet pin');
+    card.sayPinned = () => {
+      about.textContent = kindName(poem) + (poem.public ? '' : t(' · Private')) + (pinned() ? t(' · Pinned') : '');
+      pinButton.textContent = pinned() ? t('Unpin') : t('Pin');
+      pinButton.setAttribute('aria-label', (pinned() ? t('Unpin ') : t('Pin ')) + poem.title);
+    };
+    card.sayPinned();
     if (!mine) return card;
-    const edit = make('button', 'quiet', t('Edit'));
+    pinButton.onclick = () => pin(poem, !pinned());
+    const edit = make('button', 'quiet edit', t('Edit'));
     edit.setAttribute('aria-label', t('Edit ') + poem.title);
     edit.onclick = () => {
       const form = poemForm(poem, t('Save changes'), saved => {
+        forms.delete(poem.id);
         const fresh = poemCard(saved, true);
         form.replaceWith(fresh);
         fresh.querySelector('summary').focus();
         toast(t('Saved'));
-      }, putBack(card));
+      }, () => {
+        forms.delete(poem.id);
+        putBack(card)(form);
+      });
+      forms.set(poem.id, form);
       card.replaceWith(form);
       form.querySelector('textarea').focus();
     };
-    tools.append(edit, deletePoemButton(poem, () => {
+    tools.append(edit, pinButton, deletePoemButton(poem, () => {
       card.remove();
       poems.splice(poems.findIndex(({ id }) => id === poem.id), 1);
       countAgain(profile);
@@ -2707,17 +2787,25 @@ function poemSection(profile) {
     return card;
   };
   section.append(make('h3', '', mine ? t('Your poems') : t('Poems')));
-  if (mine) section.append(addButton(t('+ New poem…'), button => {  // it comes back when the form is done
-    const form = poemForm(null, t('Add poem'), saved => {
-      const fresh = poemCard(saved, true);
-      form.replaceWith(button, fresh);
+  // back = what comes back when the form is done
+  const newPoem = (about, back) => {
+    const form = poemForm(about, t('Add poem'), saved => {
       poems.unshift(saved);
+      const fresh = poemCard(saved, true);
+      form.replaceWith(...back, fresh);
       countAgain(profile);
       fresh.querySelector('summary').focus();
       toast(t('Poem added to your profile'));
-    }, putBack(button));
+    }, back.length ? putBack(...back) : form => form.remove());
     return form;
-  }));
+  };
+  if (mine) {  // it shows while there is no poem, draft or form: see style.css
+    const hint = make('div', 'taste no-poems');
+    hint.append(make('p', 'soft', t('No poems yet. Write your first one: a haiku is only 3 lines.')));
+    section.append(hint);
+  }
+  if (mine) section.append(addButton(t('+ New poem…'), button => newPoem(null, [button])));
+  if (mine) section.append(...draftRows());
   const first = poems.length > 12 && !unfolded.has(username) ? 10 : poems.length;  // never a button for one or two
   // up to 4 poems are all open. More: the 2 newest, and the others as a list of titles, not metres of page
   section.append(...poems.slice(0, first).map((poem, i) => poemCard(poem, isShort(poem) && (poems.length <= 4 || i < 2))));
@@ -2728,6 +2816,7 @@ function poemSection(profile) {
       unfolded.add(username);
       const rest = others.map(poem => poemCard(poem, false));
       more.replaceWith(...rest);
+      arrange();  // one unpinned meanwhile goes back between them
       rest[0].querySelector('summary').focus({ preventScroll: true });
     };
     section.append(more);
@@ -2932,6 +3021,7 @@ async function showPoem(id) {
 
 // "Write a poem about it", from the viewer
 async function showWriting(id) {
+  await refreshMe().catch(() => {});  // another tab may have changed the account: a draft is only for who wrote it
   if (!me) return showLogin(() => showWriting(id));
   const work = await fetchPage('/api/work/' + id, '#write/' + id, () => showWriting(id),
     [t('That work isn’t here'), t('So there is nothing to write about.')]);
@@ -3815,6 +3905,7 @@ $('save').onclick = async () => {
 let toastTimer = null;
 function toast(message, action) {
   if (message === LOGGED_OUT) action = { label: t('Log in'), run: logInAgain };
+  if (message === OTHER_ACCOUNT) action = { label: t('Reload'), run: () => location.reload() };
   document.querySelector('.toast')?.remove();
   const box = make('div', 'toast');
   box.setAttribute('role', 'status');

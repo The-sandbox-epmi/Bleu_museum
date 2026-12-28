@@ -14,7 +14,7 @@ const LOCALE = language === 'fr' ? 'fr-FR' : 'en-GB';  // dates and numbers
 // plural(2, 'work') -> "2 œuvres"
 const PLURALS = {
   work: ['œuvre', 'œuvres'], picture: ['image', 'images'], poem: ['poème', 'poèmes'], collection: ['collection', 'collections'],
-  'favorite artist': ['artiste préféré', 'artistes préférés'], line: ['vers', 'vers'], like: ['j’aime', 'j’aime'],
+  artist: ['artiste', 'artistes'], line: ['vers', 'vers'], like: ['j’aime', 'j’aime'],
   'recovery code': ['code de secours', 'codes de secours'],
 };
 
@@ -199,6 +199,9 @@ const FRENCH = {
   'Collections': 'Collections',
   'Edit profile': 'Modifier le profil',
   'Recently opened': 'Vues récemment',
+  'Your taste': 'Vos goûts',
+  'Read the whole bio': 'Lire toute la bio',
+  'No poems yet. Write your first one: a haiku is only 3 lines.': 'Pas encore de poème. Écrivez le premier : un haïku ne fait que 3 lignes.',
   'Open ': 'Ouvrir ',
   'Open': 'Ouvrir',
   'The For you feed thinks you like': 'Votre fil « Pour vous » pense que vous aimez',
@@ -267,6 +270,19 @@ const FRENCH = {
   'Poems you like': 'Poèmes que vous aimez',
   'No poem with “{}”': 'Aucun poème avec « {} »',
   'Neither in the poems, nor in the works they are about.': 'Ni dans les poèmes, ni dans les œuvres dont ils parlent.',
+  'Finish “{}”': 'Finir « {} »',
+  'Untitled': 'Sans titre',
+  'Another account logged in from another tab: reload this page': 'Un autre compte s’est connecté dans un autre onglet : rechargez cette page',
+  'Reload': 'Recharger',
+  'Changes not saved': 'Changements pas enregistrés',
+  'Draft, only on this device': 'Brouillon, sur cet appareil seulement',
+  'Pin': 'Épingler',
+  'Unpin': 'Détacher',
+  'Pin ': 'Épingler ',
+  'Unpin ': 'Détacher ',
+  ' · Pinned': ' · Épinglé',
+  'First on your profile now': 'En premier sur votre profil',
+  'Not pinned any more': 'Plus épinglé',
   'Show 1 more poem': 'Afficher l’autre poème',
   'Show {} more collections': 'Afficher {} autres collections',
   'Show {} more poems': 'Afficher {} autres poèmes',

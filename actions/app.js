@@ -349,6 +349,13 @@ function addCards(works) {
   cards.forEach(card => cardWatcher.observe(card));
 }
 
+let missed = 0;  // pictures that failed since the last one that came
+function sayPictures(came, count = 1) {
+  missed = came ? 0 : missed + count;
+  const text = missed < 3 ? '' : t('The pictures come from the Met, and its site is slow or not answering.');
+  if ($('no-pictures').textContent !== text) $('no-pictures').textContent = text;
+}
+
 async function showCardImage(card) {
   const frame = card.querySelector('.frame');
   try {
@@ -365,19 +372,23 @@ async function showCardImage(card) {
     image.fetchPriority = box.top < innerHeight && box.bottom > 0 ? 'high' : 'low';
     image.src = images.small;
     frame.append(image);
+    let limit;
     await new Promise((resolve, reject) => {
       image.onload = resolve;
       image.onerror = () => {
         image.remove();
         reject(new Error('picture did not load'));
       };
-    });
+      limit = setTimeout(sayPictures, 30000, false, 3);  // slow, or a server that takes the call and never answers: one is enough to say so
+    }).finally(() => clearTimeout(limit));
+    sayPictures(true);
     rememberShape(card.work, image);
     frame.style.aspectRatio = '';  // the picture itself gives the height now
     image.classList.add('loaded');
   } catch {
     // Met busy or no network: keep the breathing plate and try again later (twice), then say so
     card.tries = (card.tries || 0) + 1;
+    sayPictures(false);
     if (card.tries <= 2) {
       setTimeout(() => card.isConnected && showCardImage(card), card.tries * RETRY_AFTER);
       return;
@@ -459,7 +470,7 @@ async function loadMore() {
       : learning ? ''  // explainFeed() says it, where everyone sees it
         : plural(total, 'work');
     if (learning && offset === page.page) explainFeed();
-    showEnd(page.meant, page.wider);
+    showEnd(page.meant, page.wider, page.withheld);
   } catch {
     if (!isOld()) {
       if (offset === 0) clearGrid();
@@ -530,7 +541,8 @@ async function explainFeed() {
 // Under the last work: that's all, and a button to see more (instead of telling you which filter to go and change).
 // meant = your search with its spelling put right, when it found (nearly) nothing
 // wider = when it found nothing: how many works there are outside the highlights (hl), or without any filter (all)
-function showEnd(meant, wider = {}) {
+// withheld = you searched for an artist, and the Met keeps most of their works to itself: { artist, works }
+function showEnd(meant, wider = {}, withheld = null) {
   const box = $('message');
   if (offset < total) return box.replaceChildren();
   const highlights = isOn($('highlights'));
@@ -549,9 +561,10 @@ function showEnd(meant, wider = {}) {
     box.replaceChildren(make('p', '', highlights ? t('That’s every highlight.') : t('That’s everything.')));
   } else {
     box.replaceChildren(make('h2', '', t('No art found')));
-    if (!meant) box.append(make('p', '', wider.hl ? t('Not among the highlights.') : wider.all ? t('Not with these filters.')
+    if (!meant && !withheld) box.append(make('p', '', wider.hl ? t('Not among the highlights.') : wider.all ? t('Not with these filters.')
       : t('The Met’s free collection doesn’t have it. Try another word: a thing, an artist, a place.')));
   }
+  if (withheld) box.append(make('p', '', t`${withheld.artist}: the Met has ${withheld.works.toLocaleString(LOCALE)} works it doesn’t share freely, so they aren’t here.`));
   if (meant) {
     box.append(widenButton(t`Did you mean “${meant}”?`, () => { $('search').value = meant; }));
     if (total === 0) return;  // the right spelling first; other filters are the next step, if it needs one
@@ -637,7 +650,6 @@ function showChosen() {
   const menus = [['department', ''], ['era', ''], ['sort', 'best']].filter(([id, none]) => ![none, 'poems'].includes($(id).value));
   const count = menus.length + Number(isOn($('highlights')));
   $('more-filters').querySelector('span').textContent = t('Filters') + (count ? ' · ' + count : '');
-  $('more-filters').setAttribute('aria-label', count ? t`Filters, ${count} chosen` : t('Filters'));
   $('chosen').replaceChildren(
     ...(isOn($('highlights')) ? [chip($('highlights').textContent, () => $('highlights').click())] : []),
     ...menus.map(([id, none]) => chip($(id).selectedOptions[0].text, () => {
@@ -2006,9 +2018,11 @@ function monthYear(sqliteTime) {
   return fromSqlite(sqliteTime).toLocaleDateString(LOCALE, { month: 'long', year: 'numeric' });
 }
 
-// -> "22 Dec, 18:35" (your time zone)
+// -> "22 Dec, 18:35" (your time zone), or "22 Dec 2025, 18:35" when it isn't this year
 function shortDate(sqliteTime) {
-  return fromSqlite(sqliteTime).toLocaleString(LOCALE, { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+  const date = fromSqlite(sqliteTime);
+  const year = date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric';
+  return date.toLocaleString(LOCALE, { day: 'numeric', month: 'short', year, hour: '2-digit', minute: '2-digit' })
     .replaceAll(' ', '\u00a0');  // never "23" on one line and "Dec" on the next
 }
 
@@ -2272,11 +2286,45 @@ function artistSection(profile) {
     artist.input.autocomplete = 'off';
     artist.input.oninput = () => suggestArtists(artist.input, list);
     artist.label.append(list);
-    return makeForm('', [artist], t('Add'), async () => {
-      await add(artist.input.value);
+    const guess = make('div', 'guess');  // half a name ("picas"): is it one the museum knows?
+    guess.setAttribute('role', 'status');
+    const bare = name => name.trim().toLowerCase().normalize('NFD').replace(/\p{M}/gu, '');
+    let asked;
+    const adding = makeForm('', [artist], t('Add'), async () => {
+      const typed = artist.input.value.trim();
+      const known = typed === asked ? [] : await getJSON('/api/suggest?' + new URLSearchParams({ q: typed })).catch(() => []);
+      if (known.length && !known.some(name => bare(name) === bare(typed))) {
+        asked = typed;
+        const names = known.slice(0, 3).map(name => {
+          const yes = make('button', 'quiet', name);
+          yes.type = 'button';
+          yes.onclick = () => {
+            artist.input.value = name;
+            artist.input.focus();
+            adding.requestSubmit();
+          };
+          return yes;
+        });
+        return guess.replaceChildren(make('p', 'soft', t('Did you mean:')), ...names, make('p', 'soft', t`Or press Add again to keep “${short(typed)}”.`));
+      }
+      await add(typed);
+      guess.replaceChildren();
       artist.input.value = '';  // ready for the next one
       artist.input.focus();
     });
+    artist.label.after(guess);
+    // Safari's engine: Enter does nothing while there are suggestions. Then we send it, unless it picked one of them
+    let sent;
+    adding.addEventListener('submit', () => { sent = true; });
+    artist.input.addEventListener('keydown', event => {
+      if (event.key !== 'Enter' || event.isComposing) return;
+      const typed = artist.input.value;
+      sent = false;
+      setTimeout(() => {
+        if (!sent && typed && artist.input.value === typed) adding.requestSubmit();
+      }, 50);
+    });
+    return adding;
   };
   edit.ariaPressed = 'false';
   edit.setAttribute('aria-label', t('Edit your favorite artists'));

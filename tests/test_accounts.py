@@ -198,7 +198,7 @@ class Search(unittest.TestCase):
 
 class TinyMuseum:
     """A met.db of its own, made by build_db from a tiny CSV: no download needed, so these tests run in CI too."""
-    COLUMNS = ["Object ID", "Title", "Object Name", "Artist Display Name", "Object Date", "Object Begin Date",
+    COLUMNS = ["Object ID", "Title", "Object Name", "Artist Display Name", "Artist Alpha Sort", "Object Date", "Object Begin Date",
                "Object End Date", "Department", "Culture", "Medium", "Classification", "Dimensions", "Credit Line",
                "Gallery Number", "Tags", "Is Highlight", "Is Public Domain"]
 
@@ -283,6 +283,13 @@ class Build(TinyMuseum, unittest.TestCase):
         found = lambda q: sorted(w["id"] for w in server.search({"q": [q]})["items"])
         self.assertEqual(found("swords"), [1, 2])
         self.assertEqual(found("as"), [])  # too short to be a plural
+
+    def test_the_last_s_of_a_name_stays(self):
+        self.build({"Object ID": 1, "Title": "Razor", "Tags": "Dega"}, {"Object ID": 2, "Title": "Dancer", "Artist Display Name": "Edgar Degas"},
+                   {"Object ID": 3, "Title": "Dres"}, {"Object ID": 4, "Title": "Dress"})
+        found = lambda q: [w["id"] for w in server.search({"q": [q]})["items"]]
+        self.assertEqual(found("degas"), [2])
+        self.assertEqual(found("dress"), [4])
 
     def test_the_department_and_other_spellings_are_found(self):
         self.build({"Object ID": 1, "Title": "Bowl", "Department": "Egyptian Art"}, {"Object ID": 2, "Title": "Egyptian Court"},
@@ -382,6 +389,34 @@ class Build(TinyMuseum, unittest.TestCase):
         self.assertEqual(found("e\u0301pe\u0301e"), [1, 2])  # accents that are a character of their own
         self.assertEqual(found("le chat noir japonais"), [3])
         self.assertEqual(found("tissue"), [4])  # an English word is only itself
+
+    def test_an_artist_the_met_keeps_to_itself(self):
+        hidden = {"Is Public Domain": "False"}
+        self.build({"Object ID": 1, "Title": "Boat", "Artist Display Name": "Claude Monet"},
+                   {"Object ID": 2, "Title": "Horse", "Artist Display Name": "Rosa Bonheur"},
+                   *({"Object ID": 10 + n, "Artist Display Name": "Claude Monet|Pablo Picasso",
+                      "Artist Alpha Sort": "Monet, Claude|Picasso, Pablo", **hidden} for n in range(3)),
+                   *({"Object ID": 30 + n, "Artist Display Name": "Roullier Galleries", "Artist Alpha Sort": "Roullier Galleries", **hidden} for n in range(3)),
+                   {"Object ID": 20, "Artist Display Name": "Rosa Bonheur", "Artist Alpha Sort": "Bonheur, Rosa", **hidden})
+        def told(q, **more):
+            return server.withheld({"q": [q], **more})
+        self.assertEqual(told("monet"), {"artist": "Claude Monet", "works": 3})
+        self.assertEqual(told("Pablo PICASSO"), {"artist": "Pablo Picasso", "works": 3})
+        self.assertEqual(server.suggest("picas"), ["Pablo Picasso"])
+        self.assertEqual(server.suggest("claude mon"), ["Claude Monet"])  # here and withheld: once
+        self.assertEqual(server.museum_spelling("pablo picasso"), "Pablo Picasso")
+        for q in ("pablo", "bonheur", "picasso boat", "horse", "galleries", ""):  # a first name, one work only, not a name
+            self.assertIsNone(told(q), q)
+        self.assertEqual(told("roullier galleries")["works"], 3)
+        self.assertIsNone(told("monet", dept=["Asian Art"]))  # the filter may be why
+
+    def test_a_famous_name_with_a_mistake(self):
+        self.build({"Object ID": 1, "Title": "Rain"},
+                   *({"Object ID": 10 + n, "Artist Display Name": "Pablo Picasso|Marc Chagall|Théodore Rousseau",
+                      "Artist Alpha Sort": "Picasso, Pablo|Chagall, Marc|Rousseau, Théodore", "Is Public Domain": "False"} for n in range(20)))
+        for typed, meant in (("picaso", "picasso"), ("Pikasso", "picasso"), ("pablo picaso", "pablo picasso"), ("shagall", "chagall"), ("trousseaux", ""), ("rain", "")):
+            self.assertEqual(server.withheld_meant(typed, ""), meant, typed)
+        self.assertEqual(server.withheld_meant("picaso", "picassos"), "picasso")  # the closest one
 
     def test_a_rebuild_keeps_the_image_links(self):
         self.build({"Object ID": 1}, {"Object ID": 2})
@@ -2266,6 +2301,8 @@ class Feed(Base):
         self.assertEqual(sum(n.startswith("Katsushika Hokusai") for n in names), 1)  # variants once
         self.assertIn("Katsushika Hokusai", server.suggest("katsushika hok"))
         self.assertIn("Leonardo da Vinci", server.suggest("leo"))  # few works, but highlights
+        for typed, name in (("miro", "Joan Miró"), ("klee", "Paul Klee"), ("gris", "Juan Gris"), ("hopper", "Edward Hopper"), ("braque", "Georges Braque")):
+            self.assertIn(name, server.suggest(typed)[:3])  # the word whole goes first
         self.assertEqual([n for n in server.suggest("win") if ", " in n], [])  # one name each, no joint credits
         self.assertEqual(server.suggest("h"), [])
         for typed in ("un", "an", "anonymous british"):  # "no name" placeholders aren't suggested

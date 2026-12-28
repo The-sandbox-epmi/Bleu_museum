@@ -3,13 +3,14 @@ import csv
 import os
 import sqlite3
 import sys
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 CSV = ROOT / "openaccess" / "MetObjects.csv"
 DB = ROOT / "met.db"
-VERSION = 1  # of what build() makes. One more = server.py builds everyone's met.db again
+VERSION = 3  # of what build() makes. One more = server.py builds everyone's met.db again
 
 
 def to_int(s):
@@ -19,16 +20,25 @@ def to_int(s):
         return None
 
 
-def rows():
+def makers(r):
+    """The names on a work, once each. The Met separates them by "|"."""
+    return list(dict.fromkeys(a.strip() for a in r["Artist Display Name"].split("|") if a.strip()))
+
+
+def rows(withheld, sorted_as):
+    """The public works. The others only count: withheld[artist] = how many works the Met doesn't share,
+    and sorted_as[artist] = "Picasso, Pablo": the last name first, a company has no comma."""
     with CSV.open(encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f):
             if r["Is Public Domain"] != "True":
+                withheld.update(makers(r))
+                sorted_as.update(zip((a.strip() for a in r["Artist Display Name"].split("|")), (r["Artist Alpha Sort"] or "").split("|")))
                 continue
             g = lambda k: (r[k] or "").strip()
             yield (
                 int(r["Object ID"]), g("Title") or g("Object Name") or "Untitled",
                 # several makers stay separated by "|": a name can have a comma ("Hobbs, Brockunier and Company")
-                "|".join(dict.fromkeys(a.strip() for a in g("Artist Display Name").split("|") if a.strip())),
+                "|".join(makers(r)),
                 g("Object Date"), to_int(g("Object Begin Date")), to_int(g("Object End Date")),
                 g("Department"), g("Culture"), g("Medium"), g("Object Name"),
                 g("Classification").replace("|", ", "), g("Dimensions"), g("Credit Line"),
@@ -59,10 +69,14 @@ def build():
         CREATE TABLE art (id INTEGER PRIMARY KEY, title, artist, date, y0 INTEGER, y1 INTEGER,
             department, culture, medium, kind, classification, dimensions, credit, gallery,
             tags, highlight INTEGER);
+        -- how many works of an artist the Met doesn't share: Picasso has 563, and none here
+        CREATE TABLE withheld (artist PRIMARY KEY, sorted_as, works INTEGER) WITHOUT ROWID;
         -- image lookups from the Met API are remembered here
         CREATE TABLE images (id INTEGER PRIMARY KEY, small TEXT, large TEXT, extra TEXT);
     """)
-    con.executemany(f"INSERT INTO art VALUES ({','.join('?' * 16)})", rows())
+    withheld, sorted_as = Counter(), {}
+    con.executemany(f"INSERT INTO art VALUES ({','.join('?' * 16)})", rows(withheld, sorted_as))
+    con.executemany("INSERT INTO withheld VALUES (?, ?, ?)", ((a, sorted_as.get(a, ""), n) for a, n in withheld.items() if n > 1))
     con.executescript("""
         CREATE INDEX art_dept ON art(department);
         CREATE INDEX art_hl ON art(highlight);

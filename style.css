@@ -442,7 +442,20 @@ header option {
   font: 600 2rem/1.1 var(--serif);
 }
 
+/* the Met's picture server is away */
+#no-pictures {
+  margin: 16px var(--side);
+  color: var(--text-soft);
+  text-align: center;
+  text-wrap: balance;
+}
+
+#no-pictures:empty {
+  margin: 0;
+}
+
 #message p {
+  text-wrap: balance;
   margin: 8px 0 0;
 }
 
@@ -2337,6 +2350,18 @@ dd.chips {
   outline: none;  /* only there so a screen reader goes on from here */
 }
 
+/* "Did you mean Pablo Picasso?" under the field */
+.guess button {
+  display: block;
+  padding-inline: 0;
+  text-align: left;
+}
+
+.guess p {
+  margin: 0;
+  font-size: .8125rem;
+}
+
 #account h3 + .taste {
   margin-top: 0;
 }
@@ -2814,9 +2839,14 @@ section > .stack {
 
 .poem-about {
   display: flex;
+  flex-wrap: wrap;  /* very big text: "Remove" goes under the title */
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 0 16px;
+}
+
+.poem-about .about-work {
+  flex: 1 1 11rem;
 }
 
 .poem-form {

@@ -135,6 +135,17 @@ def words_of(text):
     return ([w for w in typed if w not in LITTLE_WORDS] or typed)[:MAX_WORDS]
 
 
+@functools.lru_cache(maxsize=512)
+def singular(word):
+    """ "cats" -> "cat", or "" when the s belongs to the word: "dress", or a name ("degas" is no "dega", a razor in Egypt)."""
+    if len(word) < 4 or not word.endswith("s") or word.endswith("ss"):
+        return ""
+    with closing(connect()) as con:
+        count = lambda query: con.execute("SELECT count(*) FROM fts WHERE fts MATCH ?", (query,)).fetchone()[0]
+        artists = count(f'artist : "{word}"')
+        return "" if artists * 3 > count(f'"{word}"') * 2 else word[:-1]  # two thirds: "pears" and "cars" are makers too
+
+
 def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None):
     """match = extra FTS query (the feed's taste), skip = art ids to leave out, only = art ids to choose from,
     boost = departments to push up (feed only), limit = works per page,
@@ -144,7 +155,7 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None)
     start, end, text = century_of(get("q").lower())
     words = words_of(text)
     # "cats" finds "cat" too, "armour" finds "armor", and "épée" finds swords
-    also = lambda w: "".join(f' OR "{other}"' for other in (w[:-1] if len(w) > 3 and w.endswith("s") else "", ALSO.get(w),
+    also = lambda w: "".join(f' OR "{other}"' for other in (singular(w), ALSO.get(w),
                                                             *(form for e in in_english(plain(w)) for form in (e, e + "s"))) if other)
     fts = [" AND ".join(f'("{w}"*{also(w)})' for w in words)] if words else []
     if match:
@@ -338,6 +349,7 @@ def plain(text):
 def suggest(text):
     """Up to 8 artists whose name has these words (the last one may be half typed), most works first
     (a highlight counts for 20: Leonardo da Vinci has 7 works, 3 of them highlights, and goes before Leonardo Marini's 35).
+    Then the ones the Met keeps to itself (Pablo Picasso): you can love them, and a search says why they aren't here.
     Name variants ("Katsushika Hokusai" and "Katsushika Hokusai 葛飾北斎") are offered once."""
     words = WORD.findall(text.lower())[:5]
     if not words or len(" ".join(words)) < 2:
@@ -355,7 +367,12 @@ def suggest(text):
 
     names, seen = [], set()
     # from a joint credit ("Winslow Homer, Harper's Weekly") only the one you're typing
-    for artist in (name for credit, _ in rows for name in credit.split("|") if is_meant(name)):
+    public = [name for credit, _ in rows for name in credit.split("|") if is_meant(name)]
+    kept = [] if len(public) >= 30 else [name for parts, _, name, _ in withheld_names()
+                                         if set(typed[:-1]) <= set(parts) and any(p.startswith(typed[-1]) for p in parts)]
+    # the word whole goes before a longer one: "miro" is Joan Miró, not Denis Miroglio
+    whole = lambda name: typed[-1] in WORD.findall(plain(name))
+    for artist in sorted(public + sorted(kept, key=whole, reverse=True)[:30], key=whole, reverse=True):
         # "Teisai Hokuba 蹄斎北馬" -> "Teisai Hokuba": the name in another script at the end goes (search finds both)
         name = re.sub(r"\s+[^\u0000-\u024f\s]+$", "", artist) or artist  # like plainName() in app.js
         if NOBODY.match(name):
@@ -441,6 +458,52 @@ def unglued(word):
         works = {cut: con.execute("SELECT count(*) FROM fts WHERE fts MATCH ?", (phrase(cut),)).fetchone()[0] for cut in cuts}
     best = max(works, key=works.get, default="")
     return best if works.get(best, 0) > FEW else ""
+
+
+@functools.lru_cache(maxsize=1)
+def withheld_names():
+    """[(the words of an artist's name, their last name, the name, how many works the Met doesn't share)], the most first.
+    "Picasso, Pablo": the last name is before the comma. Written the same both ways, it's a
+    company ("Roullier Galleries", "Taller de Gráfica Popular, Mexico City"), or "Le Corbusier"."""
+    with closing(connect()) as con:
+        rows = con.execute("SELECT artist, sorted_as, works FROM withheld ORDER BY works DESC, artist").fetchall()
+    found = []
+    for artist, sorted_as, works in rows:
+        words = words_of(plain(artist))
+        last = words_of(plain(sorted_as.split(",")[0])) if "," in sorted_as and sorted_as != artist else words if artist.startswith("Le ") else []
+        found.append((words, last[-1] if last else None, artist, works))
+    return found
+
+
+def withheld(p):
+    """You searched for an artist, and the Met keeps more of their works to itself than there are here: {"artist", "works"}.
+    A last name alone will do ("picasso"), a first name won't. With filters, they may be why there is so little: None."""
+    words = words_of(plain(param(p, "q")))
+    if not words or any(param(p, key) for key in ("dept", "from", "to")):
+        return None
+    total = search({"q": p["q"]}, limit=1)["total"]  # not only the highlights: 6 of Degas' 222 works are
+    for name, last, artist, works in withheld_names():
+        if works <= total:
+            return None
+        if set(words) <= set(name) if len(words) > 1 else words[0] == last:
+            return {"artist": artist, "works": works}
+
+
+@functools.lru_cache(maxsize=512)
+def withheld_meant(text, other):
+    """Nothing was found: is it a famous name with a mistake, which the Met keeps to itself? "picaso" -> "picasso".
+    other = what did_you_mean() says: it stays if it's as close ("matise" is Matisse, not Mattie)."""
+    words = words_of(plain(text))
+    typed = " ".join(words)
+    if len(typed) < 4 or search({"q": [text]}, limit=1)["total"]:  # only the filters hide it
+        return other
+    # the most withheld first. Under 20 works it's a name few people look for, and may be an everyday word
+    names = dict.fromkeys(last if len(words) == 1 else " ".join(name) for name, last, _, works in withheld_names() if works >= 20 and last)
+    alike = lambda name: difflib.SequenceMatcher(None, name, typed).ratio()
+    found = {*difflib.get_close_matches(typed, names, 3, 0.82), *(name for name in names if len(words) == 1 and sound(name) == sound(typed))}
+    # an everyday word isn't an artist: "trousseaux" is no Rousseau, but "shagall" is Chagall
+    found = [name for name in found if alike(name) >= 0.82 and (name[0] == typed[0] or len(name) == len(typed))]
+    return max([name for name in (other, *sorted(found)) if name], key=alike, default="")
 
 
 @functools.lru_cache(maxsize=512)
@@ -738,6 +801,8 @@ GONE = (ConnectionError, socket.timeout, ssl.SSLError)  # tab closed, phone asle
 
 
 class Server(ThreadingHTTPServer):
+    request_queue_size = 128  # Python's 5 is too few: the browser of whoever comes sixth in the same instant waits 1 s, then 3
+
     def server_bind(self):
         # macOS lets 0.0.0.0 and 127.0.0.1 share a port: two servers, and which one answers depends on where you ask from
         with socket.socket() as knock:
@@ -925,8 +990,12 @@ class Handler(BaseHTTPRequestHandler):
             if view := re.fullmatch(r"poems(?::(\w+))?", param(p, "sort")):  # "poems", "poems:haiku"
                 return poem_view(p, view[1] or "")
             found = feed(p, uid) if p.get("sort") == ["foryou"] else search(p)
-            if found["total"] <= FEW and param(p, "q"):
+            if found["total"] <= 20 and p.get("sort") != ["foryou"]:
+                found["withheld"] = withheld(p)
+            if found["total"] <= FEW and param(p, "q") and (not found.get("withheld") or found["withheld"]["works"] < 20):  # 20 works: a name, no typo
                 found["meant"] = did_you_mean(param(p, "q"))
+                if not found["total"] and not found.get("withheld"):
+                    found["meant"] = withheld_meant(param(p, "q"), found["meant"])
             # (also with no words: a department and an era with nothing in common)
             if not found["total"] and not found.get("meant"):
                 found["wider"] = wider(p)
@@ -1304,6 +1373,9 @@ if __name__ == "__main__":
     jobs = [threading.Thread(target=job, daemon=True) for job in (restart_when_changed, *([backup_every_day] if BACKUPS else []))]
     if "TRIAL" in os.environ:  # it starts: that's all we wanted to know
         sys.exit()
+    # the word lists, now: built by the first search, everyone who comes at that moment builds them again (10 s and more)
+    known_sounds()
+    withheld_names()
     for job in jobs:
         job.start()
     try:

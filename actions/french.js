@@ -77,7 +77,6 @@ const FRENCH = {
   'Log in to save it': 'Se connecter pour enregistrer',
   'Text in English': 'Texte en anglais',
   'Works with a poem, newest poem first': 'Les œuvres avec un poème, le plus récent d’abord',
-  'Filters, {} chosen': 'Filtres choisis : {}',
   'Not interested': 'Ça ne m’intéresse pas',
   'Listen': 'Écouter',
   'Write a poem': 'Écrire un poème',
@@ -110,6 +109,7 @@ const FRENCH = {
 
   // --- the gallery ---
   'Could not reach the local server. Is server.py still running?': 'Le serveur local ne répond pas. server.py tourne-t-il encore ?',
+  'The pictures come from the Met, and its site is slow or not answering.': 'Les images viennent du Met, et son site est lent ou ne répond pas.',
   'Image did not load': 'L’image ne s’est pas chargée',
   'The gallery did not load': 'La galerie ne s’est pas chargée',
   'It carries on by itself when the server is back.': 'Elle reprendra toute seule au retour du serveur.',
@@ -130,8 +130,11 @@ const FRENCH = {
   'No art found': 'Aucune œuvre trouvée',
   'Not among the highlights.': 'Rien parmi les chefs-d’œuvre.',
   'Not with these filters.': 'Rien avec ces filtres.',
+  '{}: the Met has {} works it doesn’t share freely, so they aren’t here.': '{} : le Met a {} œuvres qu’il ne partage pas librement, elles ne sont donc pas ici.',
   'The Met’s free collection doesn’t have it. Try another word: a thing, an artist, a place.': 'La collection libre du Met ne l’a pas. Essayez un autre mot : un objet, un artiste, un lieu.',
   'Did you mean “{}”?': 'Vouliez-vous dire « {} » ?',
+  'Did you mean:': 'Vouliez-vous dire :',
+  'Or press Add again to keep “{}”.': 'Ou appuyez encore sur Ajouter pour garder « {} ».',
   'See {} outside the highlights': 'Voir {} hors des chefs-d’œuvre',
   'See {} without the filters': 'Voir {} sans les filtres',
   'Search the whole collection': 'Chercher dans toute la collection',

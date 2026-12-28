@@ -43,6 +43,8 @@ openssl req -x509 -newkey rsa:2048 -nodes -keyout key.pem -out cert.pem -days 36
 chmod 600 key.pem   # Apple's openssl lets every account on this computer read it
 ```
 
+Then share the `https://` address: old `http://` links stop answering. With a certificate browsers trust, they also remember for a year to use HTTPS for that name, on every port: another plain-HTTP site on the same name stops opening.
+
 ## What it does
 
 - **In French or English:** your browser's language first, then the one you pick at the top of the page or in Settings (`actions/french.js`). The Met's own texts, and the paragraph about each work, stay in English.

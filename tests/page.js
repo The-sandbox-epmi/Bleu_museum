@@ -421,6 +421,9 @@ async function play() {
   };
   check('a star on the artists of others', stars(false, { artists: ['Rodin'] }) === 'true,false' && !stars(true, { artists: [] }) && !stars(false, null));
 
+  const thisYear = new Date().getFullYear();
+  check('the year only when it is another one', shortDate(`${thisYear - 1}-06-15 12:00:00`).includes(thisYear - 1) && !shortDate(`${thisYear}-06-15 12:00:00`).includes(thisYear));
+
   // a draft shows on the profile of who wrote it, never on another account's (the tablet blocks storage: no drafts)
   const linesOn = username => poemSection({ mine: true, username, poems: [] }).querySelectorAll('.draft').length;
   keepDraft(visit, 'profile', { title: 'Half', body: 'x', kind: 'free', public: true, art: null });

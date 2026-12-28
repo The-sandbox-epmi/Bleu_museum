@@ -27,6 +27,7 @@ import types
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
@@ -37,6 +38,15 @@ from users_db import Bad  # noqa: E402
 needs_met = unittest.skipUnless(server.build_db.up_to_date(), "needs a new met.db (python3 server.py builds it from the Met's CSV)")
 
 PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\1\0\0\0\1\x08\x02\0\0\0crc!"  # a 1 x 1 header: all the upload check reads
+
+
+class Speed(unittest.TestCase):
+    @needs_met
+    def test_a_common_word_with_a_filter_is_quick(self):
+        for p in {"q": ["a"], "hl": ["1"]}, {"q": ["bowl"], "dept": ["Asian Art"]}:
+            start = time.time()
+            self.assertGreater(server.search({"sort": ["best"], **p})["total"], 100)
+            self.assertLess(time.time() - start, 5, p)  # about 1 s; it was 40 when SQLite started from the filter
 
 
 class Images(unittest.TestCase):
@@ -1054,22 +1064,6 @@ class ArtistsAndPoems(Base):
         r.answer(lambda u, _: r.post(u, self.alice))
         self.assertEqual(r.status(), 200, path)
 
-    def test_everyone_sees_them_on_the_profile(self):
-        for name in ("Hokusai", "Vincent van Gogh", "Monet"):
-            self.ask("/api/artists", {"name": name})
-        self.ask("/api/artists/remove", {"name": "Hokusai"})
-        self.ask("/api/poems", {"title": "First", "body": "a\n\n  b"})
-        self.ask("/api/poems", {"title": "Second", "body": "c"})
-        first = users_db.profile("alice", None)["poems"][1]
-        self.assertEqual(first["body"], "a\n\n  b")  # its lines and indents stay
-        self.ask(f"/api/poems/{first['id']}/edit", {"title": "Third", "body": "d", "public": True})
-        seen = users_db.profile("alice", self.bob)
-        self.assertEqual(seen["artists"], ["Vincent van Gogh", "Monet"])
-        self.assertEqual([p["title"] for p in seen["poems"]], ["Second", "Third"])
-        self.ask(f"/api/poems/{first['id']}/delete", {})
-        self.assertEqual(len(users_db.profile("alice", None)["poems"]), 1)
-        self.assertEqual((users_db.profile("bob", None)["artists"], users_db.profile("bob", None)["poems"]), ([], []))
-
     def test_a_private_poem_is_yours_alone(self):
         poem = users_db.add_poem(self.alice, "Diary", "x", public=False)
         self.assertEqual(users_db.profile("alice", self.bob)["poems"], [])
@@ -1093,13 +1087,23 @@ class ArtistsAndPoems(Base):
         self.ask("/api/poems", {"title": "Pond", "body": "a", "kind": "haiku"})
         poem = users_db.profile("alice", None)["poems"][0]
         self.assertEqual(poem["kind"], "haiku")
-        self.ask(f"/api/poems/{poem['id']}/edit", {"title": "Pond", "body": "a", "kind": "tanka"})
+        self.ask(f"/api/poems/{poem['id']}/edit", {"title": "Pond", "body": "a", "kind": "tanka", "public": True})
         self.assertEqual(users_db.poem(poem["id"], None)["kind"], "tanka")
         for kind in ("epic", "", None, ["haiku"], {}):
             self.assertRefused(400, users_db.add_poem, self.alice, "x", "x", True, None, kind)
         page = (server.build_db.ROOT / "actions" / "app.js").read_text(encoding="utf-8")
         kinds = page.split("const KINDS = {")[1].split("\n};")[0]
         self.assertEqual(tuple(re.findall(r"^  (\w+): ", kinds, re.M)), users_db.POEM_KINDS)  # the page offers the same ones
+        menu = (server.build_db.ROOT / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(tuple(re.findall(r'"poems:(\w+)"', menu)), users_db.POEM_KINDS)
+
+    def test_a_poem_is_never_public_by_accident(self):
+        for form, public in (({}, 1), ({"public": False}, 0), ({"public": "false"}, 0), ({"public": None}, 0)):
+            self.ask("/api/poems", {"title": "x", "body": "x", **form})
+            poem = users_db.profile("alice", self.alice)["poems"][0]
+            self.assertEqual(poem["public"], public, form)
+        self.ask(f"/api/poems/{poem['id']}/edit", {"title": "y", "body": "x"})
+        self.assertRefused(404, users_db.poem, poem["id"], None)
 
     def test_only_public_poems_are_beside_the_art(self):
         users_db.add_poem(self.alice, "SECRET", "SECRET", False, 7)
@@ -1166,6 +1170,52 @@ class ArtistsAndPoems(Base):
             self.assertRefused(403, users_db.add_poem, self.alice, "Two", "x")
 
 
+class OnTheProfile(TinyMuseum, Base):
+    ask = ArtistsAndPoems.ask
+
+    def test_everyone_sees_them_on_the_profile(self):
+        self.build({"Object ID": 1, "Title": "Wave", "Artist Display Name": "Hokusai"})
+        for name in ("Hokusai", "Vincent van Gogh", "Monet"):
+            self.ask("/api/artists", {"name": name})
+        self.ask("/api/artists/remove", {"name": "Hokusai"})
+        self.ask("/api/poems", {"title": "First", "body": "a\n\n  b"})
+        self.ask("/api/poems", {"title": "Second", "body": "c"})
+        first = users_db.profile("alice", None)["poems"][1]
+        self.assertEqual(first["body"], "a\n\n  b")  # its lines and indents stay
+        self.ask(f"/api/poems/{first['id']}/edit", {"title": "Third", "body": "d", "public": True})
+        seen = users_db.profile("alice", self.bob)
+        self.assertEqual(seen["artists"], ["Vincent van Gogh", "Monet"])
+        self.assertEqual([p["title"] for p in seen["poems"]], ["Second", "Third"])
+        self.ask(f"/api/poems/{first['id']}/delete", {})
+        self.assertEqual(len(users_db.profile("alice", None)["poems"]), 1)
+        self.assertEqual((users_db.profile("bob", None)["artists"], users_db.profile("bob", None)["poems"]), ([], []))
+
+
+class Backup(Base):
+    def test_a_backup_has_everything_and_old_ones_go(self):
+        cid = users_db.create_collection(self.alice, "Mine", "", False)
+        users_db.add_pic(self.alice, cid, PNG)
+        users_db.add_poem(self.alice, "Blue", "The sea")
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            (folder / "bleu-museum-notes").mkdir()  # not one of ours: it stays
+            for day in range(1, 9):
+                (folder / f"bleu-museum-2026-01-0{day}-120000").mkdir()
+            made = users_db.backup(folder)
+            left = sorted(d.name for d in folder.iterdir())
+            self.assertEqual((len(left), left[0], made.name in left), (8, "bleu-museum-2026-01-03-120000", True))
+            self.assertEqual([made.stat().st_mode & 0o777, (made / "users.db").stat().st_mode & 0o777], [0o700, 0o600])
+            self.assertEqual([f.name for f in (made / "uploads").iterdir()], [f.name for f in users_db.UPLOADS.iterdir()])
+            with mock.patch.object(users_db, "DB_PATH", made / "users.db"):
+                self.assertEqual(users_db.profile("alice", self.alice)["poems"][0]["title"], "Blue")
+            with mock.patch.object(users_db.shutil, "copy2", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                users_db.backup(folder)
+            self.assertEqual(sorted(d.name for d in folder.iterdir()), left)  # a failed one leaves nothing, and deletes nothing
+            self.assertRefused(404, users_db.backup, folder / "not plugged in")
+            for inside in (users_db.ROOT, users_db.ROOT / "tests"):
+                self.assertRefused(400, users_db.backup, inside)
+
+
 class People(Base):
     def test_a_name_finds_someone_and_only_their_public_things(self):
         users_db.update_profile(self.alice, "Zoé Martin", "")
@@ -1185,6 +1235,14 @@ class People(Base):
         self.assertEqual(([p["name"] for p in found["pics"]], [p["title"] for p in found["poems"]]), (["Open"], ["Open"]))
 
 
+    def test_the_exact_name_comes_first(self):
+        names = [(i, f"lina{i}", f"Lina {i}") for i in range(1, 7)] + [(7, "lina", "L.")]
+        with mock.patch.object(users_db, "names", lambda: names), \
+                mock.patch.object(users_db, "person", lambda uid: uid if uid != 2 else None):  # 2 was just deleted
+            self.assertEqual(server.people("Lina"), [7, 1, 3, 4])
+        self.assertIsNone(users_db.person(999))
+
+
 class PoemsInTheFeed(TinyMuseum, Base):
     def test_works_with_a_poem_come_into_the_feed(self):
         self.build(*({"Object ID": i, "Title": f"Work {i}", "Is Highlight": "True" if i != 200 else "False"} for i in range(1, 201)))
@@ -1200,6 +1258,29 @@ class PoemsInTheFeed(TinyMuseum, Base):
         self.assertIn(200, written(page(None, 0, "0")) | written(page(None, server.PAGE, "0")))
         users_db.hide(self.alice, 150)
         self.assertNotIn(150, written(page(self.alice)) | written(page(self.alice, server.PAGE)))
+
+
+class PoemView(TinyMuseum, Base):
+    def test_works_with_a_poem_of_a_type(self):
+        self.build(*({"Object ID": i, "Title": f"Work {i}"} for i in range(1, 61)))
+        for art in range(1, 51):
+            users_db.add_poem(self.bob, f"Free {art}", "x", True, art)
+        users_db.add_poem(self.bob, "Pond", "x", True, 7, "haiku")
+        users_db.add_poem(self.bob, "SECRET", "x", False, 60, "haiku")
+        def view(sort, **p):
+            r = FakeRequest("/api/search?" + urlencode({"sort": sort, **p}))
+            r.answer(lambda u, _: r.get(u, None))
+            return json.loads(r.wfile.getvalue().split(b"\r\n\r\n", 1)[1])
+        everything = view("poems")
+        self.assertEqual((everything["total"], len(everything["items"])), (50, server.PAGE))
+        self.assertEqual([w["id"] for w in everything["items"][:3]], [7, 50, 49])  # the last written about first
+        self.assertEqual([w["id"] for w in view("poems", offset=server.PAGE)["items"]][-1], 1)
+        haiku = view("poems:haiku")
+        self.assertEqual([(w["id"], w["poem"]["title"]) for w in haiku["items"]], [(7, "Pond")])
+        users_db.add_poem(self.bob, "Newer, but free", "x", True, 7)
+        self.assertEqual(view("poems:haiku")["items"][0]["poem"]["title"], "Pond")
+        self.assertEqual([w["id"] for w in view("poems", q="50")["items"]], [50])
+        self.assertEqual((view("poems:sonnet")["total"], view("poems:x")["total"]), (0, 0))
 
 
 class Collections(Base):
@@ -1831,6 +1912,11 @@ class Feed(Base):
 
     def test_turning_on_two_step_needs_the_password(self):
         self.assertRefused(403, users_db.mfa_start, self.alice, "not-the-password")  # a stolen session alone can't
+
+    def test_a_refused_code_says_which_kind(self):
+        self.assertIn("each one works once", users_db.refused("lgvk-pqw5-3in4"))
+        for code in ("123 456", "", None, 123456):
+            self.assertNotIn("recovery", users_db.refused(code))
 
     def test_recovery_codes_work_once(self):
         secret = users_db.mfa_start(self.alice, "alicepassword")

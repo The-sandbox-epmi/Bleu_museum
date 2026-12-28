@@ -12,6 +12,7 @@ import re
 import socket
 import sqlite3
 import ssl
+import subprocess
 import sys
 import threading
 import time
@@ -134,7 +135,7 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None)
     boost = departments to push up (feed only), limit = works per page,
     offset = instead of the page's."""
     get = lambda k: param(p, k)
-    where, args, join = [], [], ""
+    where, args, source = [], [], "art"
     start, end, text = century_of(get("q").lower())
     words = words_of(text)
     # "cats" finds "cat" too, "armour" finds "armor", and "épée" finds swords
@@ -144,7 +145,9 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None)
     if match:
         fts.append(match)
     if fts:  # one MATCH per query: the typed words AND the feed's taste
-        join = "JOIN fts ON fts.rowid = art.id"
+        # CROSS: the words first, then the filters. Left to choose, SQLite went through the 1,559 highlights
+        # and looked up the words again for each: 40 s for "a"
+        source = "fts CROSS JOIN art ON art.id = fts.rowid"
         where.append("fts MATCH ?")
         args.append(" AND ".join(f"({q})" for q in fts))
     if skip:
@@ -190,8 +193,8 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None)
         order, order_args = "(art.id * ?) % 999983, art.id", [max(1, num(p, "seed"))]
 
     with closing(connect()) as con:
-        total = con.execute(f"SELECT count(*) FROM art {join} {cond}", args).fetchone()[0]
-        query = f"SELECT art.* FROM art {join} {cond} ORDER BY {order} LIMIT ? OFFSET ?"
+        total = con.execute(f"SELECT count(*) FROM {source} {cond}", args).fetchone()[0]
+        query = f"SELECT art.* FROM {source} {cond} ORDER BY {order} LIMIT ? OFFSET ?"
         score_args = []
         if match:
             # feed: at most 2 works per artist in each "round", so one artist can't fill the page.
@@ -202,7 +205,7 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None)
                 score += f" - (art.department IN ({','.join('?' * len(boost))})) * 3"
                 score_args = list(boost)
             query = f"""SELECT * FROM (SELECT art.*, {score} AS score
-                                        FROM art {join} {cond})
+                                        FROM {source} {cond})
                         ORDER BY (row_number() OVER (PARTITION BY coalesce(substr(nullif(artist, ''), 1, 18), id)
                                                      ORDER BY score, id) - 1) / 2, score, id
                         LIMIT ? OFFSET ?"""
@@ -376,8 +379,11 @@ def people(text):
         return all(any(part.startswith(word) for part in parts) for word in typed)
 
     # shortcut: reads every name at each search, fine up to some 10,000 accounts; then an FTS table like met.db's
-    found = [uid for uid, *names in users_db.names() if is_meant(*names)]
-    return [users_db.person(uid) for uid in found[:5]]
+    everyone = users_db.names()
+    found = [uid for uid, *names in everyone if is_meant(*names)]
+    exact = {uid for uid, *names in everyone if plain(text).strip() in map(plain, names)}
+    found.sort(key=lambda uid: uid not in exact)  # "lina" before lina1, however old their accounts
+    return [p for p in map(users_db.person, found[:5]) if p]
 
 
 @functools.lru_cache(maxsize=2048)  # met.db doesn't change while we run
@@ -465,17 +471,28 @@ def did_you_mean(text):
     return " ".join(best) if best and count(best) else ""
 
 
-def poem_form(f):
-    return (f.get("title"), f.get("body"), f.get("public", True),
+def poem_form(f, public=True):
+    """public = when the form doesn't say. An edit that doesn't say mustn't show a private poem to everyone."""
+    return (f.get("title"), f.get("body"), f.get("public", public) is True,
             art_id_of(f) if f.get("art_id") is not None else None, f.get("kind", "free"))
 
 
 POEM_START = 800  # characters of a poem on the wall: a whole sonnet. The rest is one click away
 
 
-def with_poems(works):
+def poem_view(p, kind):
+    """The works people wrote about, the last one first. kind = only that type of poem, "" = all."""
+    # shortcut: the last 500 works written about, all read for each page. More poems than that: order them in SQL
+    ids = users_db.works_with_poems(kind)
+    out = search({**p, "sort": ["old"]}, limit=len(ids), offset=0, only=ids)
+    out["items"].sort(key=lambda w: ids.index(w["id"]))
+    start = max(0, num(p, "offset"))
+    return {**out, "items": with_poems(out["items"][start:start + PAGE], kind)}
+
+
+def with_poems(works, kind=""):
     """Each work someone wrote about, with its newest public poem (its start) and how many there are."""
-    about = users_db.poems_about([w["id"] for w in works])
+    about = users_db.poems_about([w["id"] for w in works], kind=kind)
     for w in works:
         if found := about.get(w["id"]):
             newest = found["poems"][0]
@@ -894,6 +911,8 @@ class Handler(BaseHTTPRequestHandler):
             return SENT
         if u.path == "/api/search":
             p = parse_qs(u.query)
+            if view := re.fullmatch(r"poems(?::(\w+))?", param(p, "sort")):  # "poems", "poems:haiku"
+                return poem_view(p, view[1] or "")
             found = feed(p, uid) if p.get("sort") == ["foryou"] else search(p)
             if found["total"] <= FEW and param(p, "q"):
                 found["meant"] = did_you_mean(param(p, "q"))
@@ -1124,7 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
                 if m[2] == "delete":
                     users_db.delete_poem(uid, int(m[1]))
                     return {"ok": True}
-                users_db.edit_poem(uid, int(m[1]), *poem_form(form()))
+                users_db.edit_poem(uid, int(m[1]), *poem_form(form(), public=False))
                 return {"ok": True}
             if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|order)", u.path):
                 cid, action = int(m[1]), m[2]
@@ -1174,6 +1193,27 @@ class Handler(BaseHTTPRequestHandler):
                             f'"{esc(headers.get("Referer"))}" "{esc(headers.get("User-Agent"))}"')
 
 
+def restart_when_changed(every=2):
+    """The code changed: start again with it, in the same terminal. Not in the middle of an edit (the files must stay
+    still for one round), and not with code that doesn't load: then this version stays up. Logins are in users.db: kept."""
+    stamps = lambda: {file.name: file.stat().st_mtime_ns for file in build_db.ROOT.glob("*.py")}
+    running = before = stamps()
+    while True:
+        time.sleep(every)
+        try:
+            now = stamps()
+        except OSError:  # an editor swaps the file at this moment
+            continue
+        if now != running and now == before:
+            check = subprocess.run([sys.executable, "-c", "import server"], cwd=build_db.ROOT, capture_output=True, text=True)
+            if check.returncode == 0:
+                print("The code changed: restarting", flush=True)
+                os.execv(sys.executable, [sys.executable, "-u", *sys.argv])
+            print("The code changed but doesn't load, so the version before stays up:\n" + check.stderr, file=sys.stderr, flush=True)
+            running = now  # said once, until the next change
+        before = now
+
+
 if __name__ == "__main__":
     if not build_db.up_to_date():
         print("Building the database (about 30 s, only once)...")
@@ -1195,6 +1235,7 @@ if __name__ == "__main__":
     print(f"Open {'https' if HTTPS else 'http'}://{here}:{PORT}   (Ctrl+C to stop)")
     if HOST != "127.0.0.1":
         print(f"Listening on {HOST}: other computers on the network can reach it" + ("" if HTTPS else ", over plain HTTP"))
+    threading.Thread(target=restart_when_changed, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -15,7 +15,7 @@ async function until(what, test) {
   throw new Error('never happened: ' + what);
 }
 
-const wall = () => [...document.querySelectorAll('#grid .work b')].map(title => title.textContent).sort().join(', ');
+const wall = () => [...document.querySelectorAll('#grid .work .label b')].map(title => title.textContent).sort().join(', ');
 const card = title => [...document.querySelectorAll('#grid .work')].find(card => card.work.title === title);
 const middle = element => { const box = element.getBoundingClientRect(); return box.left + box.width / 2; };
 
@@ -189,6 +189,7 @@ async function play() {
   await back('the collection');
 
   // the profile: a favorite artist and a poem, without a reload
+  await until('the collection is closed for good', () => document.title === 'Bleu Museum');  // its close event comes a moment later
   location.hash = '#user/' + visit;
   await until('the profile has its forms', () => $('account-body').querySelectorAll('.add').length === 3);
   const adds = [...$('account-body').querySelectorAll('.add')];
@@ -208,10 +209,20 @@ async function play() {
   await until('it is removed', () => artists() === 'Hokusai');
   [...document.querySelectorAll('.toast button')].find(button => button.textContent === 'Undo').click();
   await until('Undo puts it back in its place', () => artists() === 'Rodin,Hokusai');
+  const stats = () => $('account-body').querySelector('.stats').textContent;
+  check('the count follows: ' + stats(), stats().endsWith(' · 2 favorite artists') && !/(^| )0 /.test(stats()));
   await until('the server has that order', async () => (await getJSON('/api/profile/' + visit)).artists?.map(({ name }) => name).join() === 'Rodin,Hokusai');
   adds.find(button => button.textContent.includes('poem')).click();
   const poem = $('account-body').querySelector('.poem-form');
-  poem.querySelector('.field input').value = '<b>Blue</b>';
+  check('you start in its title', document.activeElement === poem.querySelector('input:not([type=search])'));
+  const search = poem.querySelector('input[type=search]');
+  search.value = 'sword';
+  search.dispatchEvent(new Event('input'));
+  await until('works to choose from', () => poem.querySelector('.work-choices button')?.textContent.startsWith('Sword'));
+  poem.querySelector('.work-choices button').click();
+  check('the work is chosen: ' + poem.querySelector('.poem-about')?.textContent, poem.querySelector('.poem-about')?.textContent === 'SwordRemove');
+  check('then you write the title', document.activeElement === poem.querySelector('input[type=text]'));
+  poem.querySelector('input[type=text]').value = '<b>Blue</b>';
   poem.querySelector('textarea').value = 'The sea\n  the sky';
   // a work opened over it, and something saved there: the poem you're writing stays
   $('account-body').querySelector('.recent-work').click();
@@ -237,8 +248,18 @@ async function play() {
   haiku.querySelector('textarea').value = 'An old silent pond\nA frog jumps into the pond\nSplash! Silence again';
   haiku.querySelector('textarea').dispatchEvent(new Event('input'));
   check('the form counts: ' + haiku.textContent, haiku.textContent.includes('3 of 3 lines · about 5, 7, 5 syllables'));
+  // the draft: kept while you type (not on the tablet, which blocks storage), gone once the poem is added
+  const draft = () => draftsOf(visit)[3]?.title;
+  if (kept('drafts')) check('the draft is kept', draft() === 'Pond of ' + visit && !draftsOf('someone_else')[3]);
+  // your session ends meanwhile (you logged out in another tab): what you type is still kept
+  const writer = me;
+  me = null;
+  haiku.querySelector('input').value = 'Pond of ' + visit;
+  haiku.querySelector('input').dispatchEvent(new Event('input'));
+  me = writer;
   haiku.requestSubmit();
   await until('the haiku has its page', () => $('account-body').querySelector('.poem-page')?.textContent.includes('Haiku by'));
+  check('no draft once it is added', !draft());
   await until('it is beside its work on the wall', () => card('Vase')?.querySelector('.card-poem'));
   await back('the haiku');
   await until('the haiku is closed for good', () => document.title === 'Bleu Museum');
@@ -247,6 +268,12 @@ async function play() {
   [...$('work-poems').querySelectorAll('article > button')].find(button => button.textContent === 'Pond of ' + visit).click();
   await until('its page opens', () => $('account').open && location.hash.startsWith('#poem/') && $('account-body').querySelector('.poem-page') && document.title.startsWith('Pond'));
   check('a French poem gets a French voice', voiceOf('La mer s’endort\nsous le ciel d’hiver') === 'fr-FR' && voiceOf('A frog jumps into the pond') === 'en-US');
+  const arabic = versesOf({ kind: 'free', body: 'البحر يعرف اسمي،' });
+  $('account-body').append(arabic);
+  check('an Arabic poem starts on the right, with an Arabic voice', getComputedStyle(arabic).direction === 'rtl' && voiceOf(arabic.textContent) === 'ar');
+  check('a Japanese voice, a Chinese one', voiceOf('古池や蛙飛びこむ') === 'ja' && voiceOf('床前明月光') === 'zh');
+  check('no syllables counted in Arabic', progressOf('haiku', 'البحر\nالليل') === '2 of 3 lines' && progressOf('haiku', 'l’été').includes('syllables'));
+  arabic.remove();
   const verses = $('account-body').querySelector('.poem-page .verses');
   const poster = await createImageBitmap(await posterOf({ title: 'Pond', kind: 'haiku', display_name: 'V' }, verses));
   check(`its picture is a portrait: ${poster.width} x ${poster.height}`, poster.width === 1080 && poster.height === 1350);
@@ -254,8 +281,8 @@ async function play() {
   check('a very long one says so', long === 'This poem is too long for one picture');
   $('account-body').querySelector('.other-poems .next').click();
   await until('on to the poem before it', () => $('account-body').querySelector('.poem-page h2')?.textContent === '<b>Blue</b>');
-  $('account-body').querySelector('.other-poems .previous').click();
-  await until('and back to the haiku', () => $('account-body').querySelector('.poem-page h2')?.textContent === 'Pond of ' + visit);
+  $('account-body').querySelector('.poem-page').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }));
+  await until('and back to the haiku, with the arrow key', () => $('account-body').querySelector('.poem-page h2')?.textContent === 'Pond of ' + visit);
   history.go(-3);  // each poem was a step
   await until('Back to the work', () => $('viewer').open && location.hash === '#work/3');
   $('viewer').close();
@@ -286,6 +313,18 @@ async function play() {
   await until('it is closed for good', () => document.title === 'Bleu Museum');
   set('search', '', 'input');
   await until('nobody is left above the art', () => $('people').hidden && !loading && works.length);
+
+  // not among the highlights: it looks everywhere by itself, until the search is cleared
+  set('search', 'sword', 'input');
+  await until('the sword is found', () => wall() === 'Sword' && !loading);
+  check('highlights are off', !isOn($('highlights')));
+  set('search', '', 'input');
+  await until('the highlights are back', () => isOn($('highlights')) && !loading && !wall().includes('Sword') && works.length);
+  $('sort').value = 'poems:haiku';
+  $('sort').dispatchEvent(new Event('change'));
+  await until('only works with a haiku', () => wall() === 'Vase' && !loading);
+  set('sort', 'poems:sonnet', 'change');
+  await until('no sonnet yet', () => $('message').textContent.startsWith('No poem like this yet'));
 
   // the feed: from everything, not only the highlights
   set('sort', 'foryou', 'change');
@@ -319,6 +358,57 @@ async function play() {
   secret.value = 'a long pass phrase';
   login.requestSubmit();
   await until('the right one works', () => me?.username === visit);
+
+  // someone else's favorite artists: a star to make one yours, none on your own profile or logged out
+  const stars = (mine, who) => {
+    const was = me;
+    me = who;
+    const section = artistSection({ mine, artists: [{ name: 'Rodin', works: 0 }, { name: 'Degas', works: 0 }] });
+    me = was;
+    return [...section.querySelectorAll('.star')].map(star => star.ariaPressed).join();
+  };
+  check('a star on the artists of others', stars(false, { artists: ['Rodin'] }) === 'true,false' && !stars(true, { artists: [] }) && !stars(false, null));
+
+  // a long list of poems starts with ten
+  const many = poemSection({ mine: false, username: 'many', poems: Array.from({ length: 30 }, (_, id) => ({ id, title: 'Poem ' + id, body: 'x', kind: 'free', public: 1 })) });
+  check('ten poems first', many.querySelectorAll('.poem').length === 10);
+  many.lastChild.click();
+  check('then all of them, in order', [...many.querySelectorAll('.poem summary')].map(title => title.firstChild.textContent).join() === Array.from({ length: 30 }, (_, id) => 'Poem ' + id).join());
+
+  // a new password ends the other sessions: the list of devices says so at once
+  await post('/api/login', { username: visit, password: 'a long pass phrase' });
+  showSettings();
+  const devices = () => $('account-body').querySelectorAll('.session-list:not(.activity-list) li').length;
+  await until('two devices', () => devices() === 2);
+  // Back to a collection: the same work at the same height, though its pictures' heights weren't known yet
+  await showCollection(id);
+  await until('the collection has works', () => $('account-body').querySelectorAll('.mini').length > 1);
+  await goDown({ top: 60, key: null });
+  const seen = placeNow();
+  await goDown({ ...seen, top: 1 });  // as if everything above were 59px shorter
+  check(`the work is back where it was: ${placeNow().at} for ${seen.at}`, placeNow().key === seen.key && Math.abs(placeNow().at - seen.at) < 2);
+  showSettings();
+  await until('Settings again', () => devices() === 2);
+
+  // Back to a page: where you were on it. Opened again: at its top
+  $('account').scrollTop = 300;
+  await showProfile(visit);
+  check('a page opens at its top', $('account').scrollTop === 0);
+  history.back();
+  await until('Back to the same place in Settings', () => location.hash === '#settings' && $('account').scrollTop === 300);
+  await until('two devices again', () => devices() === 2);
+  const change = $('account-body').querySelector('input[autocomplete=new-password]').form;
+  const [old, fresh] = change.querySelectorAll('input');
+  old.value = 'a long pass phrase';
+  fresh.value = 'another pass phrase';
+  change.requestSubmit();
+  await until('one device', () => devices() === 1);
+  // logged out from another device: your profile says so, instead of showing you a visitor's view
+  await fetch('/api/logout', { method: 'POST' });
+  await showProfile(visit);
+  check('it says you were logged out', !me && document.querySelector('.toast')?.textContent.startsWith(LOGGED_OUT));
+  await post('/api/login', { username: visit, password: 'another pass phrase' });
+  await refreshMe();
 
   // a collection deleted with half a name typed in it: no "Go back" to what is gone
   await showCollection(id);

@@ -51,6 +51,8 @@ Bleu Museum is the "defended org" of my SOC home lab: a small web app with real 
 - **Slow clients:** a connection that sends nothing for 30 seconds is closed (or takes nothing: answers go out in 64 KB pieces, with 30 seconds for each), and one address can hold at most 32 connections at once (more are closed straight away), so open-and-wait clients (slowloris) can't tie up the server's threads.
 - **Request smuggling:** connections are reused (HTTP/1.1 keep-alive), except after a request that may carry a body: the server closes those, so bytes it refused to read can never be taken for the next request.
 
+**Drafts of poems** stay in the browser (`localStorage`) until the poem is saved or cancelled. Logging out erases them there. A session that ended by itself, or from another device, doesn't: on a shared computer, log out.
+
 **Uploads**
 - The file type comes from the file's first bytes (JPEG or PNG magic numbers), never from its name or the browser's `Content-Type`.
 - At most 25 million pixels per picture, read from the file's header. A few KB can claim 50000 × 50000 px (a *pixel bomb*), and every browser that shows it would try to decode gigabytes. The page shrinks real uploads to 2400 px a side anyway. If the size can't be read, the picture is refused.
@@ -120,6 +122,7 @@ Wazuh agent (`ossec.conf`), with the real path:
 | `recovery_codes_renewed`, `recovery_codes_failed` | new recovery codes made (the old ones stop working), or a try with the wrong password or app code |
 | `mfa_failed` | the password was right but the code wasn't: **someone has the password** |
 | `admin_reset_2fa`, `admin_reset_password`, `admin_reset_sessions` | done from the server's console (`ip`: console): a locked-out user, or (`sessions`) throwing an attacker out of a taken-over account. Unexpected ones = someone has the server |
+| `backup_made` | a copy of every account, poem and picture was made from the console (`folder`: where). One you didn't make: someone on this computer has the whole database |
 | `too_many_connections` | one address tried to hold more than 32 connections: a slowloris or a flood |
 | `data_exported` | the user downloaded their data. Normal once in a while; right after a login from a new IP, it looks like a stolen session grabbing everything |
 | `upload_rejected` | a file that isn't a JPEG or PNG, or is too big, or a disk with less than 5 GB left (`reason`: someone may be filling it). `head` = its first 8 bytes in hex: `3c3f706870` is `<?php`, `3c68746d6c` is `<html` |

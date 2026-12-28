@@ -39,6 +39,7 @@ MAX_PICS = 500         # per account: with 5 MB each, one account can't fill the
 MIN_FREE = 5 * 1024**3  # bytes: ten accounts can (25 GB). Under 5 GB free, no more pictures: the computer needs the rest
 MAX_COLLECTIONS = 200  # per account
 MAX_SAVES = 10_000     # saved works per account (200 collections x every work would be 52 million rows); and hidden ones
+KEEP_BACKUPS = 7       # in the backup folder; older ones go
 MAX_ARTISTS = 50       # favorite artists on a profile
 MAX_POEMS = 100        # per account: a profile sends them all, 5,000 characters each
 POEM_KINDS = ("free", "haiku", "tanka", "quatrain", "cinquain", "limerick", "sonnet", "acrostic")  # like KINDS in app.js
@@ -408,7 +409,7 @@ def login(username, password, code=None):
             if not code:
                 raise Bad(401, "Enter the 6-digit code from your authenticator app", mfa=True)
             if not (totp_ok(con, row["id"], row["totp_secret"], code) or recovery_ok(con, row["id"], code)):
-                raise Bad(401, "Wrong code: use the newest one in your app", mfa=True, wrong_code=True)
+                raise Bad(401, refused(code), mfa=True, wrong_code=True)
         return new_session(con, row["id"])
 
 
@@ -508,6 +509,13 @@ def mfa_new_codes(uid, password, code):
         return fresh_recovery_codes(con, uid)
 
 
+def refused(code):
+    """Why a code doesn't work, for the kind that was typed: the app's has digits only, a recovery code has letters."""
+    if re.search("[a-z]", str(code or "").lower()):
+        return "Wrong recovery code, or already used: each one works once"
+    return "Wrong code: use the newest one in your app"
+
+
 def mfa_off(con, uid):
     con.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", (uid,))
     con.execute("DELETE FROM recovery_codes WHERE user_id = ?", (uid,))
@@ -520,7 +528,7 @@ def mfa_disable(uid, password, code):
         if not password_ok(con, uid, password):
             raise Bad(403, "Password is wrong")
         if row["totp_secret"] and not (totp_ok(con, uid, row["totp_secret"], code) or recovery_ok(con, uid, code)):
-            raise Bad(403, "Wrong code")
+            raise Bad(403, refused(code))
         mfa_off(con, uid)
 
 
@@ -745,10 +753,14 @@ def names():
 
 
 def person(uid):
-    """Someone found by name: only what is public, whoever asks. Their last pictures and poems."""
+    """Someone found by name: only what is public, whoever asks. Their last pictures and poems.
+    None: the account was deleted since the search began."""
     with closing(connect()) as con:
-        out = dict(con.execute("""SELECT u.username, p.display_name, p.avatar FROM users u
-                                  JOIN profiles p ON p.user_id = u.id WHERE u.id = ?""", (uid,)).fetchone())
+        row = con.execute("""SELECT u.username, p.display_name, p.avatar FROM users u
+                                  JOIN profiles p ON p.user_id = u.id WHERE u.id = ?""", (uid,)).fetchone()
+        if not row:
+            return None
+        out = dict(row)
         out["pics"] = [dict(r) for r in con.execute("""SELECT p.filename, p.title, c.id AS collection, c.name FROM pics p
                                                        JOIN collections c ON c.id = p.collection_id
                                                        WHERE c.user_id = ? AND c.public = 1 ORDER BY p.id DESC LIMIT 6""", (uid,))]
@@ -825,16 +837,18 @@ def poem(poem_id, viewer):
     return out
 
 
-def poems_about(art_ids, each=1):
-    """{art id: {"poems": its newest public poems, "count": how many it has}}, for the works that have one."""
+def poems_about(art_ids, each=1, kind=""):
+    """{art id: {"poems": its newest public poems, "count": how many it has}}, for the works that have one.
+    kind = only that type."""
     with closing(connect()) as con:
         rows = con.execute(f"""SELECT * FROM (
                                  SELECT m.id, m.title, m.body, m.kind, m.art_id, u.username, p.display_name,
                                         count(*) OVER (PARTITION BY m.art_id) AS n,
                                         row_number() OVER (PARTITION BY m.art_id ORDER BY m.id DESC) AS place
                                  FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
-                                 WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))}))
-                               WHERE place <= ? ORDER BY place""", (*art_ids, each)).fetchall()
+                                 WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))})
+                                       AND (? = '' OR m.kind = ?))
+                               WHERE place <= ? ORDER BY place""", (*art_ids, kind, kind, each)).fetchall()
     out = {}
     for row in map(dict, rows):
         del row["place"]
@@ -843,11 +857,12 @@ def poems_about(art_ids, each=1):
     return out
 
 
-def works_with_poems(limit=500):
+def works_with_poems(kind="", limit=500):
     """Art ids with a public poem, the last written about first."""
     with closing(connect()) as con:
         return [r[0] for r in con.execute("""SELECT art_id FROM poems WHERE public = 1 AND art_id IS NOT NULL
-                                             GROUP BY art_id ORDER BY max(id) DESC LIMIT ?""", (limit,))]
+                                             AND (? = '' OR kind = ?)
+                                             GROUP BY art_id ORDER BY max(id) DESC LIMIT ?""", (kind, kind, limit))]
 
 
 def add_poem(uid, title, body, public=True, art_id=None, kind="free"):
@@ -1211,12 +1226,47 @@ def admin_reset(username, what, new_password=None):
     audit(f"admin_reset_{what}", username, "console")
 
 
+def backup(folder):
+    """A copy of users.db and uploads/ in a new folder there, safe while the site runs. Returns its path.
+    shortcut: every backup has all the pictures again; hard links to the one before when uploads/ gets big."""
+    folder = Path(folder)
+    if not folder.is_dir():  # never made here: it may be a disk that isn't plugged in, and the copy would land on this one
+        raise Bad(404, f"No such folder: {folder}")
+    if ROOT.resolve() in (folder.resolve(), *folder.resolve().parents):  # one "git add" away from everyone
+        raise Bad(400, "Choose a folder outside the project: git could publish this one")
+    new = folder / f"bleu-museum-{datetime.now():%Y-%m-%d-%H%M%S}"
+    half = new.with_name(new.name + ".partial")  # stopped halfway, it never looks like a good one
+    half.mkdir(mode=0o700)  # it has the two-step keys and the private pictures, like the originals
+    try:
+        with closing(connect()) as con, closing(sqlite3.connect(half / "users.db")) as copy:
+            con.backup(copy)
+            if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+                raise Bad(500, "users.db is damaged: the backups before are kept")
+        (half / "users.db").chmod(0o600)
+        (half / "uploads").mkdir(mode=0o700)
+        for file in UPLOADS.iterdir():
+            try:
+                shutil.copy2(file, half / "uploads")
+            except FileNotFoundError:  # deleted by its owner just now
+                pass
+        half.rename(new)
+    except BaseException:
+        shutil.rmtree(half, ignore_errors=True)
+        raise
+    done = sorted(d for d in folder.iterdir() if re.fullmatch(r"bleu-museum-\d{4}-\d\d-\d\d-\d{6}", d.name))
+    for old in done[:-KEEP_BACKUPS]:
+        shutil.rmtree(old)
+    audit("backup_made", None, "console", folder=str(new))
+    return new
+
+
 if __name__ == "__main__":
     # python3 users_db.py                         create the tables
     # python3 users_db.py reset-2fa alice         alice lost her phone and her recovery codes
     # python3 users_db.py reset-password alice    alice forgot her password (asks for the new one)
     # python3 users_db.py logout alice            alice's account looks taken over: end all its sessions
     # python3 users_db.py users                   every account: last login, two-step, devices
+    # python3 users_db.py backup /media/usb       a copy of users.db and uploads/ there (the last 7 are kept)
     import getpass
     init()
     if sys.argv[1:] == ["users"]:
@@ -1233,7 +1283,12 @@ if __name__ == "__main__":
         except Bad as e:
             sys.exit(str(e))
         print(f"Done: {sys.argv[2]} is logged out everywhere.")
+    elif len(sys.argv) == 3 and sys.argv[1] == "backup":
+        try:
+            print(f"Backup made: {backup(sys.argv[2])}")
+        except (Bad, OSError) as e:  # OSError: that disk is full, or read-only
+            sys.exit(f"No backup made. {e}")
     elif sys.argv[1:]:  # never "ready" for a typo: throwing an attacker out must not only look done
-        sys.exit("Nothing done. Commands: users, logout NAME, reset-password NAME, reset-2fa NAME")
+        sys.exit("Nothing done. Commands: users, logout NAME, reset-password NAME, reset-2fa NAME, backup FOLDER")
     else:
         print("users.db ready")

@@ -2236,7 +2236,8 @@ button.artist:hover {
 }
 
 /* small to see, 44px to touch */
-.remove-artist {
+.remove-artist,
+.artists .star {
   position: absolute;
   top: -10px;
   left: calc(50% + 18px);
@@ -2250,7 +2251,8 @@ button.artist:hover {
   background: none;
 }
 
-.remove-artist::before {
+.remove-artist::before,
+.artists .star::before {
   content: "";
   position: absolute;
   width: 26px;
@@ -2260,12 +2262,14 @@ button.artist:hover {
   box-shadow: 0 1px 4px #0003;
 }
 
-.remove-artist:hover {
+.remove-artist:hover,
+.artists .star:hover {
   color: var(--text);
   background: none;
 }
 
-.remove-artist svg {
+.remove-artist svg,
+.artists .star svg {
   position: relative;
   width: 14px;
   height: 14px;
@@ -2333,7 +2337,8 @@ button.artist:hover {
 /* Edit / Done: words, not a filled button */
 .section-title button,
 .section-title button[aria-pressed=true] {
-  min-height: 0;
+  min-height: 44px;
+  margin-block: -12px;  /* room for a finger, the title stays where it was */
   padding: 0 16px;
   color: var(--accent-text);
   font-size: .9375rem;
@@ -2365,11 +2370,12 @@ button.artist:hover {
   margin: 0;
 }
 
-#work-maker .star[aria-pressed=true] {
+#work-maker .star[aria-pressed=true],
+.artists .star[aria-pressed=true] {
   color: var(--blue);
 }
 
-#work-maker .star[aria-pressed=true] svg {
+.star[aria-pressed=true] svg {
   fill: currentColor;
 }
 
@@ -2394,7 +2400,7 @@ section > .stack {
 
 .verses > span {
   display: block;
-  padding-left: 1.4em;  /* a line too long for the page goes on a little to the right */
+  padding-inline-start: 1.4em;  /* a line too long for the page goes on a little further in */
   text-indent: -1.4em;
   white-space: pre-wrap;  /* its spaces as you typed them */
 }
@@ -2408,7 +2414,7 @@ section > .stack {
 .limerick > .verse:nth-child(5n + 3 of .verse),
 .limerick > .verse:nth-child(5n + 4 of .verse),
 :is(.poem, .poem-page) .sonnet > .verse:nth-last-child(-n + 2 of .verse) {
-  margin-left: 1.4em;
+  margin-inline-start: 1.4em;
 }
 
 /* the word an acrostic spells, down its left side */
@@ -2561,7 +2567,7 @@ section > .stack {
 }
 
 .poem-page :is(.haiku, .tanka, .cinquain) > span {
-  padding-left: 0;
+  padding-inline-start: 0;
   text-indent: 0;
   white-space: pre-line;
 }
@@ -2683,7 +2689,8 @@ section > .stack {
   font-size: .8125rem;
 }
 
-button.quiet.add {
+button.quiet.add,
+.poem + button.row {
   margin-top: 12px;
 }
 
@@ -3028,7 +3035,7 @@ button.quiet.add {
   #account::before, #account::after,
   header, #skip, #message, #zoom-buttons, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, .star,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
-  .collection-actions, .profile-actions, .poem-tools, .remove-artist, .quiet.add, .poem-form, #account .back, .hint, #account-close {
+  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .poem-form, #account .back, .hint, #account-close {
     display: none !important;
   }
 
@@ -3104,14 +3111,13 @@ button.quiet.add {
 }
 
 /* ========== POEMS BESIDE THE ART ========== */
-/* on the wall: under its work, a page of a book with a thin blue spine */
 /* beside its work, on the wall and in the viewer: a card of paper */
 .card-poem,
 #work-poems article {
   display: grid;
   gap: 8px;
   padding: 16px 18px;
-  text-align: left;
+  text-align: start;
   white-space: normal;
   overflow-wrap: anywhere;
   border-radius: 12px;
@@ -3130,7 +3136,7 @@ button.quiet.add {
 #work-poems article > .quiet {
   color: var(--blue);
   font: 600 1.375rem/1.2 var(--serif);
-  text-align: left;
+  text-align: start;
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -3265,4 +3271,25 @@ button.quiet.add {
 
 .poem-link .soft {
   margin-top: 4px;
+}
+
+/* picking a work, in the poem form */
+.poem-form .field:has([type=search]) {
+  scroll-margin-top: 72px;  /* under the page's X */
+}
+
+.work-choices {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 220px), 1fr));
+  gap: 4px 16px;
+}
+
+.work-choices > * {
+  margin: 8px 0 0;
+}
+
+.work-choices .soft {
+  display: block;
+  color: var(--text-soft);
+  font-size: .8125rem;
 }

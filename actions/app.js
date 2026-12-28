@@ -437,6 +437,12 @@ async function loadMore() {
   try {
     const page = await getJSON(searchURL(), searchAbort.signal);
     if (isOld()) return;
+    if (offset === 0 && page.wider?.hl && widening === 'may' && $('search').value.trim()) {  // not among the highlights: look everywhere
+      widening = 'did';
+      $('highlights').ariaPressed = 'false';
+      toast(`Nothing among the highlights: here ${page.wider.hl === 1 ? 'is the only work' : `are all ${page.wider.hl.toLocaleString('en')} works`} with it`);
+      return newSearch();
+    }
 
     if (offset === 0) clearGrid();  // first page of a new search: now swap the old results out
     total = page.total;
@@ -527,6 +533,10 @@ function showEnd(meant, wider = {}) {
   const box = $('message');
   if (offset < total) return box.replaceChildren();
   const highlights = isOn($('highlights'));
+  if (!total && $('sort').value.startsWith('poems')) {
+    return box.replaceChildren(make('h2', '', 'No poem like this yet'), make('p', '', 'Yours can be the first: open a work, then “Write a poem about it”.'),
+      widenButton('See all the art', () => { $('sort').value = 'best'; }));
+  }
   if (total > 0) {
     // 1,559 highlights out of 260,000 works: "everything" would mislead
     box.replaceChildren(make('p', '', highlights ? 'That’s every highlight.' : 'That’s everything.'));
@@ -570,7 +580,12 @@ function loadIfNearBottom() {
 }
 
 // Search again. The old results stay (dimmed) until the new ones arrive: no blank flash.
+let widening = 'may';  // 'did' = we turned "Highlights only" off ourselves, 'no' = you chose. Until the search is cleared
 function newSearch() {
+  if (!$('search').value.trim()) {
+    if (widening === 'did') $('highlights').ariaPressed = 'true';
+    widening = 'may';
+  }
   rememberSearch();
   searchNumber++;
   searchAbort.abort();         // the old search's request is no longer needed
@@ -1087,6 +1102,7 @@ document.addEventListener('visibilitychange', () => {
 let typingTimer;
 $('search').oninput = () => {
   clearTimeout(typingTimer);
+  if (/^[a-z]$/i.test($('search').value.trim())) return;  // a word just begun: on nearly every work, and the slowest search. Enter still does it
   typingTimer = setTimeout(newSearch, TYPING_PAUSE);
   suggestArtists();
 };
@@ -1113,11 +1129,13 @@ async function suggestArtists(input = $('search'), list = $('suggestions')) {
 $('department').onchange = newSearch;
 $('era').onchange = newSearch;
 $('sort').onchange = () => {
-  if ($('sort').value === 'foryou') $('highlights').ariaPressed = 'false';  // 1,559 works are too few to know your taste
+  // 1,559 works are too few to know your taste, and people write about the others too
+  if (/^(foryou|poems)/.test($('sort').value)) $('highlights').ariaPressed = 'false';
   newSearch();
 };
 
 $('highlights').onclick = () => {
+  widening = 'no';
   $('highlights').ariaPressed = isOn($('highlights')) ? 'false' : 'true';
   newSearch();
 };
@@ -1328,25 +1346,50 @@ let returning = false;         // still on the way back: nothing worth rememberi
 const reloaded = performance.getEntriesByType('navigation')[0]?.type !== 'navigate';
 let pagePlace = reloaded ? kept('page', 'sessionStorage') : null;  // how far down the open profile, collection or Settings was
 
-// where a page starts: at its top, unless it's the one you were on before the reload
-function startOf(hash) {
-  const top = pagePlace?.hash === hash ? pagePlace.top : 0;
-  pagePlace = null;
-  return top;
+const placesLeft = new Map();  // hash -> where you were when you left that page
+
+// how far down, and in a collection also the work at the top of the screen: the heights of the pictures aren't known when you come back
+function placeNow() {
+  let [card, at] = [null, Infinity];
+  for (const other of $('account-body').querySelectorAll('.mini')) {
+    const { top } = other.getBoundingClientRect();
+    if (top >= 0 && top < at) [card, at] = [other, top];
+  }
+  return { hash: pageShown, top: $('account').scrollTop, key: card && keyOf(card.work), at };
 }
 
-// Safari scrolls a page that just opened to its X, a frame later: say it again after that
-async function goDown(top) {
+// where a page starts: at its top, unless you come Back to it, or were on it before the reload
+function startOf(hash) {
+  const place = pagePlace?.hash === hash ? pagePlace : { top: 0 };
+  pagePlace = null;
+  return place;
+}
+
+let goingDown = 0;
+async function goDown({ top, key, at }) {
+  const mine = ++goingDown;
   $('account').scrollTop = top;
   if (!top) return;
+  // Safari scrolls a page that just opened to its X, a frame later: say it again after that
   for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);
-  if ($('account').scrollTop === 0) $('account').scrollTop = top;
+  if (mine === goingDown && $('account').scrollTop === 0) $('account').scrollTop = top;
+  // the cards get their real heights now: keep that work where it was, until they're still or you scroll yourself
+  const card = key && [...$('account-body').querySelectorAll('.mini')].find(card => keyOf(card.work) === key);
+  if (!card) return;
+  const yours = new AbortController();
+  for (const event of ['wheel', 'touchstart', 'pointerdown', 'keydown']) $('account').addEventListener(event, () => yours.abort(), { signal: yours.signal, passive: true });
+  for (let i = 0; i < 40 && mine === goingDown && card.isConnected && !yours.signal.aborted; i++) {
+    const off = card.getBoundingClientRect().top - at;
+    if (Math.abs(off) >= 1) $('account').scrollTop += off;
+    await new Promise(requestAnimationFrame);
+  }
+  yours.abort();
 }
 
 function rememberPlace() {
   if (document.visibilityState === 'visible' || returning) return;
   const card = scrollY > innerHeight && [...$('grid').children].find(c => c.getBoundingClientRect().bottom > innerHeight / 3);
-  if (!pagePlace) keep('page', { hash: $('account').open ? pageShown : '', top: $('account').scrollTop }, 'sessionStorage');
+  if (!pagePlace) keep('page', $('account').open ? placeNow() : null, 'sessionStorage');
   keep('place', card ? { search: location.search, seed, id: card.work.id, top: card.getBoundingClientRect().top, count: works.length }
     : null, 'sessionStorage');
 }
@@ -1481,11 +1524,12 @@ function setTitle(name) {
   document.title = name ? name + ' · Bleu Museum' : 'Bleu Museum';
 }
 
-function route() {
+function route(back = false) {
   const work = location.hash.match(/^#work\/(\d+)$/);
   if (work) return openLinkedWork(Number(work[1]));
   if ($('viewer').open) closeViewer();  // Back from a work
   if ($('account').open && pageHash && pageHash === location.hash) return;  // the page under it, as you left it
+  if (back === true && placesLeft.has(location.hash)) pagePlace = placesLeft.get(location.hash);
   const match = location.hash.match(/^#(user|collection|poem|write)\/(\w+)$/);
   if (match?.[1] === 'user') showProfile(match[2]);
   else if (match?.[1] === 'collection') showCollection(Number(match[2]));
@@ -1503,7 +1547,7 @@ window.addEventListener('popstate', () => {
     readSearch();
     newSearch();
   }
-  route();
+  route(true);
 });
 // closing the viewer goes Back, and you're at the work you ended on: the browser must not scroll to where you left
 history.scrollRestoration = 'manual';
@@ -1577,6 +1621,7 @@ function shareButton(link, fallback = link) {
 let pageNumber = 0;  // grows when you open or close a page: an answer still on its way is then too late
 
 function leavePage() {
+  if ($('account').open && pageShown) placesLeft.set(pageShown, placeNow());
   hush();
   pageNumber++;
   clearTimeout(loadingTimer);
@@ -1813,6 +1858,10 @@ async function showProfile(username) {
   const profile = await fetchPage('/api/profile/' + encodeURIComponent(username), '#user/' + username,
     () => showProfile(username), ['Nobody here', `There is no “${username}” in this museum.`]);
   if (!profile) return;
+  if (me?.username === profile.username && !profile.mine) {  // your own, seen as a visitor: this device was logged out from another one
+    await refreshMe();
+    if (!me) toast(LOGGED_OUT);
+  }
 
   const head = make('div', 'profile-head');
   const names = make('div');
@@ -1825,7 +1874,9 @@ async function showProfile(username) {
   if (profile.mine || profile.artists.length) parts.push(artistSection(profile));
   if (profile.mine && profile.recent?.length) parts.push(recentCard(profile.recent));
   if (profile.mine && profile.taste?.length) parts.push(tasteCard(profile.taste));
-  parts.push(make('h3', '', profile.mine ? 'Your collections' : 'Collections'), collectionList(profile));
+  if (profile.mine || profile.collections.length || !(profile.artists.length || profile.poems.length)) {  // a visitor: no empty box under the rest
+    parts.push(make('h3', '', profile.mine ? 'Your collections' : 'Collections'), collectionList(profile));
+  }
   if (profile.mine) parts.push(newCollectionButton());
   if (profile.mine || profile.poems.length) parts.push(poemSection(profile));
   showPage('#user/' + profile.username, profile.display_name, ...parts);
@@ -1856,12 +1907,18 @@ function plural(n, word) {
   return `${n} ${word}${n === 1 ? '' : 's'}`;
 }
 
-function statsLine({ collections, poems }) {
+// Only what there is: a new profile doesn't start with zeros
+function statsLine({ collections, poems, artists }) {
   const sum = key => collections.reduce((total, c) => total + c[key], 0);
-  const parts = [plural(collections.length, 'collection'), plural(sum('art_count'), 'work')];
-  if (sum('pic_count')) parts.push(plural(sum('pic_count'), 'picture'));
-  if (poems.length) parts.push(plural(poems.length, 'poem'));
-  return make('p', 'stats', parts.join(' · '));
+  const counts = [[collections.length, 'collection'], [sum('art_count'), 'work'], [sum('pic_count'), 'picture'],
+    [poems.length, 'poem'], [artists.length, 'favorite artist']];
+  const line = make('p', 'stats', counts.filter(([count]) => count).map(([count, what]) => plural(count, what)).join(' · '));
+  line.hidden = !line.textContent;
+  return line;
+}
+// a poem or an artist came or went: the line at the top counts again
+function countAgain(profile) {
+  $('account-body').querySelector('.stats')?.replaceWith(statsLine(profile));
 }
 
 function profileActions(profile) {
@@ -1962,7 +2019,8 @@ const newCollectionButton = () => addButton('+ New collection…', newCollection
 
 // Favorite artists: click one to see their works. This section and the poems redraw only themselves:
 // what you are typing in another form of the page stays.
-function artistSection({ mine, artists }) {
+function artistSection(profile) {
+  const { mine, artists } = profile;
   const section = make('section');
   const card = make('div', 'taste');
   const list = make('ul', 'artists');
@@ -1976,6 +2034,7 @@ function artistSection({ mine, artists }) {
       tile.append(artistTile(artist));
       for (const image of tile.querySelectorAll('img')) image.draggable = false;  // drag the whole tile
       if (mine) tile.append(removeArtist(artist), moveArtist(artist));
+      else if (me) tile.append(starOf(artist.name));  // yours too?
       tiles.set(artist, tile);
     }
     return tiles.get(artist);
@@ -2016,6 +2075,7 @@ function artistSection({ mine, artists }) {
     const artist = await setFavorite(name, true);
     artists.splice(place, 0, artist);
     draw();
+    countAgain(profile);
     if (place < artists.length - 1) saveOrder();
   };
   // keyboard and touch can't drag: these move a tile one step
@@ -2052,6 +2112,7 @@ function artistSection({ mine, artists }) {
       const place = artists.indexOf(artist);
       artists.splice(place, 1);
       draw();
+      countAgain(profile);
       // the button went away: on to the next one
       (card.querySelectorAll('.remove-artist')[Math.min(place, artists.length - 1)] || section.querySelector('.add, input')).focus();
       toast(`Removed “${short(artist.name)}”`, {
@@ -2168,7 +2229,7 @@ const KINDS = {
 
 // shortcut: groups of vowels, right for most English and French words but not all ("poem" has 2). A dictionary would be exact
 function syllablesIn(line) {
-  const words = line.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '').match(/[a-z]+/g) || [];
+  const words = line.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f’']/g, '').match(/[a-z]+/g) || [];  // l’eau is one
   return words.reduce((sum, word) => sum + Math.max(1, (word.replace(/([^aeiouyl])e$/, '$1').match(/[aeiouy]+/g) || []).length), 0);
 }
 
@@ -2179,7 +2240,8 @@ function progressOf(kind, body) {
   if (!written.length) return '';
   if (kind === 'acrostic') return 'It spells ' + written.map(line => (line.match(/[\p{L}\p{N}]/u) || [''])[0].toUpperCase()).join('');
   const count = lines ? `${written.length} of ${lines} lines` : plural(written.length, 'line');
-  return syllables ? `${count} · about ${written.map(syllablesIn).join(', ')} syllables` : count;
+  // only our letters: "about 0 syllables" would be wrong for Arabic
+  return syllables && !/(?=\p{L})\P{Script=Latin}/u.test(body) ? `${count} · about ${written.map(syllablesIn).join(', ')} syllables` : count;
 }
 
 function kindField(kind = 'free') {
@@ -2196,6 +2258,7 @@ const kindName = poem => (KINDS[poem.kind] || KINDS.free).name;
 // A poem's lines, a box each: a long one goes on a little to the right, like in a book. style.css knows the types
 function versesOf({ kind, body }, tag = 'p') {
   const verses = make(tag, 'verses ' + kind);
+  verses.dir = 'auto';  // Arabic and Hebrew start on the right
   verses.append(...body.split('\n').map((line, i, all) => make('span', line.trim() ? 'verse' : 'gap', i < all.length - 1 ? line + '\n' : line)));
   return verses;
 }
@@ -2203,7 +2266,9 @@ function versesOf({ kind, body }, tag = 'p') {
 // A poem beside its work on the wall. Inside the card's button: a click opens the work, with all its poems
 function cardPoem(poem) {
   const box = make('span', 'card-poem');
-  box.append(make('b', '', poem.title), versesOf(poem, 'span'),
+  const title = make('b', '', poem.title);
+  title.dir = 'auto';
+  box.append(title, versesOf(poem, 'span'),
     make('span', 'by', `${kindName(poem)} by ${poem.display_name}` + (poem.count > 1 ? ` · ${poem.count - 1} more` : '')));
   return box;
 }
@@ -2230,6 +2295,7 @@ async function showWorkPoems(work) {
   box.replaceChildren(make('h3', '', count > poems.length ? `The last ${poems.length} of ${count} poems` : plural(count, 'poem')), ...poems.map(poem => {
     const card = make('article');
     const read = make('button', 'quiet', poem.title);
+    read.dir = 'auto';
     read.onclick = () => leaveViewer('#poem/' + poem.id);
     const writer = make('button', 'quiet', poem.display_name);
     writer.onclick = () => leaveViewer('#user/' + poem.username);
@@ -2241,8 +2307,27 @@ async function showWorkPoems(work) {
   box.hidden = false;
 }
 
+// Poems you're writing or changing, kept in this browser until you save or cancel them:
+// { owner, poems: { a work's id, "profile" or "poem7": fields } }
+function draftsOf(owner) {
+  const drafts = kept('drafts');
+  return drafts?.owner === owner ? drafts.poems : {};
+}
+function keepDraft(owner, about, fields) {
+  const poems = draftsOf(owner);
+  if (fields) poems[about] = fields;
+  else delete poems[about];
+  keep('drafts', { owner, poems });
+}
+
+// What you typed in this box is in a draft (not when the browser blocks storage)
+const isDraft = box => Boolean(box.closest('.poem-form')) && Object.values(draftsOf(me?.username)).some(fields => [fields.title, fields.body].includes(box.value));
+
 // The form for a new poem or an old one
 function poemForm(poem, buttonText, done, cancel) {
+  const about = poem?.id ? 'poem' + poem.id : poem?.art?.id || 'profile';
+  const owner = me.username;  // your session may end while you write
+  const draft = draftsOf(owner)[about];
   const title = field('Title', 'text', poem?.title);
   const body = field('Poem', 'textarea', poem?.body);
   const kind = kindField(poem?.kind);
@@ -2252,42 +2337,103 @@ function poemForm(poem, buttonText, done, cancel) {
     hint.textContent = KINDS[kind.input.value].hint;
     progress.textContent = progressOf(kind.input.value, body.input.value);
   };
-  kind.input.onchange = body.input.oninput = guide;
-  guide();
-  const isPublic = publicField(Boolean(poem?.public ?? true), 'Public: anyone can see it on your profile, and next to its work in the gallery');
+  const isPublic = publicField(Boolean(poem?.public ?? true), 'Public: anyone can see it on your profile, and next to the work it’s about');
   title.input.maxLength = 100;
   body.input.maxLength = 5000;
   for (const { input } of [title, body]) {
     input.required = true;
+    input.dir = 'auto';
     input.saved = input.value;  // see offerUnsaved()
   }
-  let art = poem?.art;
+  if (draft) {
+    for (const [name, box] of Object.entries({ title, body, kind })) box.input.value = draft[name];
+    isPublic.input.checked = draft.public;
+  }
+  const saveDraft = () => keepDraft(owner, about, [title, body].some(({ input }) => input.value !== input.saved)
+    ? { title: title.input.value, body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art: art || null } : null);
+  title.input.oninput = isPublic.input.onchange = saveDraft;
+  kind.input.onchange = body.input.oninput = () => {
+    guide();
+    saveDraft();
+  };
+  guide();
+  let art = draft?.art === undefined ? poem?.art : draft.art;
   const form = makeForm('', [kind, title, body, isPublic], buttonText, async () => {
     const fields = { title: title.input.value.trim(), body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art_id: art?.id };
     const { id } = await post(poem?.id ? `/api/poems/${poem.id}/edit` : '/api/poems', fields);
+    keepDraft(owner, about, null);
     done({ ...fields, id: poem?.id || id, art });
-    for (const about of new Set([poem?.id && poem.art?.id, art?.id])) repaintPoem(about);
+    for (const work of new Set([poem?.id && poem.art?.id, art?.id])) repaintPoem(work);
   });
   form.classList.add('poem-form');
-  if (art) {
-    const row = make('div', 'poem-about');
+  if (draft) {
+    const note = make('p', 'soft', 'Your draft is back, as you left it.');
+    note.setAttribute('role', 'status');
+    form.prepend(note);
+  }
+  // the work it's about, or a search for one
+  const row = make('div');
+  const setArt = work => {
+    art = work;
+    row.className = art ? 'poem-about' : '';
+    if (!art) return row.replaceChildren(workPicker(picked => {
+      setArt(picked);
+      saveDraft();
+      ([title, body].find(({ input }) => !input.value)?.input || form.querySelector('[type=submit]')).focus();  // on to what's missing
+    }));
     const drop = make('button', 'quiet', 'Remove');
     drop.setAttribute('aria-label', `Remove the link to ${art.title}`);
     drop.onclick = () => {
-      art = null;
-      row.remove();
-      title.input.focus();
+      setArt(null);
+      saveDraft();
+      row.querySelector('input').focus();
     };
-    row.append(aboutWork(art), drop);
-    form.prepend(row);
-  }
+    row.replaceChildren(aboutWork(art), drop);
+  };
+  setArt(art);
+  if (art) form.prepend(row);
+  else isPublic.label.before(row);  // optional: the poem first
   const stop = make('button', 'quiet', 'Cancel');
   stop.onclick = () => {
     if ([title, body].some(({ input }) => input.value !== input.saved) && !confirm('Discard what you typed?')) return;
+    keepDraft(owner, about, null);
     cancel(form);
   };
   form.append(stop);
   return form;
+}
+
+// Find the work a poem is about, without leaving the poem
+function workPicker(pick) {
+  const { label, input } = field('A work it’s about (optional)', 'search');
+  input.placeholder = 'Search: wave, Van Gogh, cat…';
+  input.maxLength = 200;
+  const list = make('div', 'work-choices');
+  list.setAttribute('role', 'status');
+  let timer, asked = 0;
+  input.oninput = () => {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      const mine = ++asked;
+      const q = input.value.trim();
+      const found = q ? await getJSON('/api/search?' + new URLSearchParams({ q, sort: 'best' })).catch(() => null) : { items: [] };
+      if (mine !== asked) return;
+      list.replaceChildren(...(found?.items || []).slice(0, 6).map(work => {
+        const choice = aboutWork({ ...work, title: short(work.title) });
+        choice.lastChild.append(make('span', 'soft', makerOf(work)));
+        choice.setAttribute('aria-label', `Choose ${work.title}, ${makerOf(work)}`);
+        choice.onclick = () => pick({ id: work.id, title: work.title });
+        return choice;
+      }));
+      if (q && !list.firstChild) list.append(make('p', 'soft', found ? 'Nothing found' : 'The search did not answer. Try again.'));
+      // a phone's keyboard hides the lower half: up with the search, so that what it found shows
+      if (list.getBoundingClientRect().bottom > (window.visualViewport?.height ?? innerHeight)) label.scrollIntoView({ block: 'start' });
+    }, TYPING_PAUSE);
+  };
+  input.onkeydown = event => { if (event.key === 'Enter' && !event.isComposing) event.preventDefault(); };  // it would send the poem
+  const box = make('div');
+  box.append(label, list);
+  return box;
 }
 
 // The work a poem is about: click it to see it
@@ -2309,6 +2455,7 @@ function deletePoemButton(poem, then) {
   remove.onclick = async () => {
     if (!confirm(`Delete “${poem.title}”? This cannot be undone.`)) return;
     if (!await postOrToast(`/api/poems/${poem.id}/delete`)) return;
+    keepDraft(me?.username, 'poem' + poem.id, null);
     then();
     toast(`Deleted “${short(poem.title)}”`);
     repaintPoem(poem.art?.id);
@@ -2317,7 +2464,9 @@ function deletePoemButton(poem, then) {
 }
 
 // The poems on a profile, the newest first. A long one is folded until you open it.
-function poemSection({ mine, poems }) {
+const unfolded = new Set();  // the profiles where you pressed "Show more": still so when you come Back from a poem
+function poemSection(profile) {
+  const { mine, poems, username } = profile;
   const section = make('section');
   const poemCard = (poem, open = poem.body.length < 800 && poem.body.split('\n').length < 20) => {
     const card = make('details', 'poem');
@@ -2347,6 +2496,8 @@ function poemSection({ mine, poems }) {
     };
     tools.append(edit, deletePoemButton(poem, () => {
       card.remove();
+      poems.splice(poems.findIndex(({ id }) => id === poem.id), 1);
+      countAgain(profile);
       section.querySelector('.add, input').focus();
     }));
     return card;
@@ -2356,19 +2507,37 @@ function poemSection({ mine, poems }) {
     const form = poemForm(null, 'Add poem', saved => {
       const fresh = poemCard(saved, true);
       form.replaceWith(button, fresh);
+      poems.unshift(saved);
+      countAgain(profile);
       fresh.querySelector('summary').focus();
       toast('Poem added to your profile');
     }, putBack(button));
     return form;
   }));
-  section.append(...poems.map(poem => poemCard(poem)));
+  const first = poems.length > 12 && !unfolded.has(username) ? 10 : poems.length;  // never a button for one or two
+  section.append(...poems.slice(0, first).map(poem => poemCard(poem)));
+  const others = poems.slice(first);  // now: the list changes when you add one
+  if (others.length) {
+    const more = make('button', 'quiet row', `Show ${others.length} more poems`);
+    more.onclick = () => {
+      unfolded.add(username);
+      const rest = others.map(poem => poemCard(poem));
+      more.replaceWith(...rest);
+      rest[0].querySelector('summary').focus({ preventScroll: true });
+    };
+    section.append(more);
+  }
   return section;
 }
 
-// Which voice reads it. shortcut: French or English, by their most common words; a third language needs a field in the form
+// Which voice reads it. shortcut: by its letters, else French or English, by their most common words; a third language needs a field in the form
 const FRENCH = new Set('le la les un une des du de et est dans je tu il elle que qui sur mon ma au l d j n s c m t qu'.split(' '));
 const ENGLISH = new Set('the a an of and is in i you he she it that who on my to with was'.split(' '));
+const SCRIPTS = { ar: /\p{Script=Arabic}/u, he: /\p{Script=Hebrew}/u, ja: /[\p{Script=Hiragana}\p{Script=Katakana}]/u, zh: /\p{Script=Han}/u,
+  ko: /\p{Script=Hangul}/u, ru: /\p{Script=Cyrillic}/u, el: /\p{Script=Greek}/u };  // ja before zh: Japanese has Han letters too
 function voiceOf(body) {
+  const letters = Object.keys(SCRIPTS).find(lang => SCRIPTS[lang].test(body));
+  if (letters) return letters;
   const words = body.toLowerCase().split(/[^\p{L}]+/u);
   const count = known => words.filter(word => known.has(word)).length;
   return count(FRENCH) + words.filter(word => /[àâçèéêîôùûœ]/.test(word)).length > count(ENGLISH) ? 'fr-FR' : 'en-US';
@@ -2410,10 +2579,11 @@ async function posterOf(poem, verses) {
   const room = WIDTH - 2 * SIDE;
   const title = wrap(poem.title, letters(84), room);
   const centred = getComputedStyle(verses).textAlign === 'center';
+  const direction = getComputedStyle(verses).direction;
   const step = centred ? 0 : SIZE * 1.4;
   const rows = [...verses.children].flatMap(line => {
     if (line.className === 'gap') return [{ words: '', height: LINE / 2 }];
-    const start = parseFloat(getComputedStyle(line).marginLeft) ? step : 0;  // the types' own shapes: style.css
+    const start = parseFloat(getComputedStyle(line).marginInlineStart) ? step : 0;  // the types' own shapes: style.css
     return wrap(line.textContent.trimEnd(), letters(SIZE), room - start - step)
       .map((words, i) => ({ words, x: start + (i ? step : 0), height: LINE, first: !i }));
   });
@@ -2430,7 +2600,7 @@ async function posterOf(poem, verses) {
   context.fillStyle = '#fff';
   context.fillRect(0, 0, WIDTH, canvas.height);
   const write = (words, x, y, font, color, align = 'center') => {
-    Object.assign(context, { font, fillStyle: color, textAlign: align });
+    Object.assign(context, { font, fillStyle: color, textAlign: align, direction: align === 'start' ? direction : 'ltr' });
     context.fillText(words, x, y);
   };
   let y = (canvas.height - 100 - content) / 2 + 80;  // in the middle, above the museum's name
@@ -2443,10 +2613,11 @@ async function posterOf(poem, verses) {
   context.fillRect(WIDTH / 2 - 35, y + 30, 70, 2);
   y += 130;
   for (const { words, x, height, first } of rows) {
-    const left = (WIDTH - widest) / 2 + x;
+    const edge = (WIDTH - widest) / 2 + x;
+    const start = direction === 'rtl' ? WIDTH - edge : edge;
     if (centred) write(words, WIDTH / 2, y, letters(SIZE), text);
-    else write(words, left, y, letters(SIZE), text, 'left');
-    if (poem.kind === 'acrostic' && first) write([...words][0], left, y, letters(SIZE), blue, 'left');
+    else write(words, start, y, letters(SIZE), text, 'start');
+    if (poem.kind === 'acrostic' && first && direction === 'ltr' && /^\p{L}/u.test(words)) write([...words][0], start, y, letters(SIZE), blue, 'start');  // not one of Arabic's joined letters, nor half an emoji
     y += height;
   }
   for (const row of about) {
@@ -2458,7 +2629,9 @@ async function posterOf(poem, verses) {
 }
 
 function savePicture(poem, verses) {
-  const button = make('button', '', 'Save as picture');
+  const button = make('button', '', 'Picture');
+  button.title = 'Save it as a picture';
+  button.setAttribute('aria-label', 'Picture: save the poem as one');
   button.onclick = async () => {
     button.disabled = true;
     try {
@@ -2477,13 +2650,21 @@ function savePicture(poem, verses) {
   return button;
 }
 
+// ← and → go through the poems, like through the works in the viewer
+$('account').addEventListener('keydown', event => {
+  if (event.repeat || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  const side = { ArrowLeft: '.previous', ArrowRight: '.next' }[event.key];
+  if (side && !$('account-body').querySelector('.poem-form')) $('account-body').querySelector('.other-poems ' + side)?.click();  // not away from your changes
+});
+
 // The writer's poems before and after this one, in the order of their profile
 function otherPoems({ newer, older }) {
   const nav = make('nav', 'other-poems');
   nav.setAttribute('aria-label', 'More poems');
-  for (const [other, label, icon] of [[newer, 'Previous', 'previous'], [older, 'Next', 'next']]) {
+  for (const [other, label, icon, key] of [[newer, 'Previous', 'previous', '←'], [older, 'Next', 'next', '→']]) {
     if (!other) continue;
     const button = make('button', label.toLowerCase());
+    button.title = `${label} (${key})`;
     const words = make('span');
     words.append(make('span', 'soft', label), make('b', '', other.title));
     button.append(words);
@@ -2505,11 +2686,10 @@ async function showPoem(id) {
   const page = make('article', 'poem-page');
   const verses = versesOf(poem);
   if (poem.art) page.append(aboutWork(poem.art));
-  page.append(make('h2', '', poem.title), make('p', 'soft', `${kindName(poem)} by ${poem.display_name}`), verses);
+  page.append(make('h2', '', poem.title), make('p', 'soft', `${kindName(poem)} by ${poem.display_name}` + (poem.public ? '' : ' · Private, only you can see it')), verses);
   const tools = make('div', 'poem-tools');
   if (window.speechSynthesis) tools.append(listenToPoem(poem, verses));
   if (poem.public) tools.append(shareButton(location.origin + '/#poem/' + id));
-  else tools.append(make('span', 'soft', 'Private: only you can see it'));
   tools.append(savePicture(poem, verses));
   if (poem.mine) {
     const edit = make('button', 'quiet', 'Edit');
@@ -2643,6 +2823,8 @@ function passwordForm() {
   return makeForm('Change password', [old, fresh], 'Change password', async () => {
     await post('/api/password', { old: old.input.value, new: fresh.input.value });
     old.input.value = fresh.input.value = '';
+    document.querySelector('.session-list:not(.activity-list)')?.replaceWith(sessionList());
+    document.querySelector('.activity-list')?.replaceWith(activityList());
     toast('Password changed. Other devices are logged out.');  // good news: not in the red error line
   });
 }
@@ -2652,6 +2834,7 @@ function deleteAccountForm() {
   const form = makeForm('Delete account', [password], 'Delete my account forever', async () => {
     if (!confirm('Delete your account, all your collections, pictures and poems? This cannot be undone.')) return;
     await post('/api/account/delete', { password: password.input.value });
+    keep('drafts', null);
     await refreshMe();
     showLogin();
     toast('Your account and everything in it are deleted');
@@ -2891,6 +3074,7 @@ function logoutButton() {
   button.onclick = async () => {
     try {
       await post('/api/logout');
+      keep('drafts', null);  // the next person here can't read them
       await refreshMe();
     } catch (problem) {
       return toast(problem.message);
@@ -2903,6 +3087,7 @@ function logoutButton() {
   everywhere.onclick = async () => {
     if (!confirm('Log out on every device, this one too?')) return;
     if (!await postOrToast('/api/logout/all')) return;
+    keep('drafts', null);
     await refreshMe();
     showLogin();
     toast('Logged out everywhere');
@@ -2921,7 +3106,7 @@ async function showCollection(id) {
     () => showCollection(id), ['This collection isn’t here', 'It was deleted, or it’s private.']);
   if (!collection) return;
   const again = pageShown === '#collection/' + id && $('account').open;  // the same page, after a change
-  const place = again ? $('account').scrollTop : startOf('#collection/' + id);
+  const place = again ? { top: $('account').scrollTop } : startOf('#collection/' + id);
   editing &&= again;
   // after a change; not if you left during it (a long upload): that would pull you back here
   const reload = async () => {
@@ -3452,9 +3637,10 @@ $('account-close').onclick = () => $('account').close();
 // the first box on the page with text you typed and didn't save
 const unsavedBox = () => [...$('account-body').querySelectorAll('input, textarea')].find(input => 'saved' in input && input.value !== input.saved);
 
-// closing the tab or reloading with a poem half written: the browser asks first
+// closing the tab or reloading with a poem half written, and no draft of it (storage blocked): the browser asks first
 addEventListener('beforeunload', event => {
-  if ($('account').open && unsavedBox()?.closest('.poem-form')) event.preventDefault();
+  const typed = $('account').open && unsavedBox();
+  if (typed && typed.closest('.poem-form') && !isDraft(typed)) event.preventDefault();
 });
 
 // you left a page with text you typed and didn't save: a way back to it
@@ -3463,7 +3649,7 @@ function offerUnsaved() {
   if (!typed || !me) return;
   const [hash, title, owner] = [pageShown, document.title.replace(' · Bleu Museum', ''), me.username];
   const parts = [...$('account-body').children];
-  toast('Your changes weren’t saved', {
+  toast(isDraft(typed) ? 'Your draft is kept' : 'Your changes weren’t saved', {
     label: 'Go back',
     run: async () => {
       if (me?.username !== owner) return;  // someone else's account now

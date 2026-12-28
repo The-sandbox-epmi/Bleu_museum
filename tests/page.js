@@ -335,10 +335,13 @@ async function play() {
   draftsOf(undefined);  // nobody logged in and no draft: it must not break
 
   // easy reading: one press, and one more to go back
-  const letters = () => getComputedStyle($('brand').querySelector('h1')).fontFamily;
+  const letters = () => getComputedStyle(document.documentElement).getPropertyValue('--serif');
+  const logo = () => getComputedStyle($('site-name')).fontFamily;
+  const oldLogo = logo();
   const before = letters();
   $('easy').click();
   check('easy reading changes the letters', letters() !== before && isOn($('easy')));
+  check('but not the logo', logo() === oldLogo && oldLogo.includes('Cormorant'));
   $('easy').click();
   check('and back', letters() === before && !isOn($('easy')));
 
@@ -431,6 +434,12 @@ async function play() {
   const voice = (...asked) => naturalVoice(...asked)?.name;
   check('the most natural voice', voice('en-US') === 'Google US English' && voice('fr-FR') === 'Thomas (Enhanced)' && voice('ar') === undefined);
   check('a private poem: a voice of this device or none, never the choice of the browser', voice('en-US', true) === 'Samantha' && naturalVoice('ja', true) === undefined);
+  voices[1].voiceURI = 'sam';
+  const voicesBefore = listening.voices;
+  listening.voices = { en: 'sam' };
+  check('the voice you chose comes first', voice('en-US') === 'Samantha' && voice('fr-FR') === 'Thomas (Enhanced)');
+  listening.voices = voicesBefore;
+  check('years are said, not only shown', sayable('Van Gogh (1853–1890), ca. 1889', 'en-US') === 'Van Gogh (1853 to 1890), circa 1889' && sayable('1853–1890', 'fr-FR') === '1853 à 1890');
   voices.length = 0;
   check('no list of voices yet: nothing for a private poem', naturalVoice('en-US', true) === undefined && naturalVoice('en-US') === null);
   if (ownVoices) Object.defineProperty(window, 'speechSynthesis', ownVoices);

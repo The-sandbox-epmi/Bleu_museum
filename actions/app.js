@@ -213,7 +213,9 @@ function makeWall(grid) {
     const style = getComputedStyle(grid);
     const gap = parseFloat(style.columnGap);
     const room = grid.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) + gap;
-    const count = Math.min(MAX_COLUMNS, Math.max(1, Math.floor(room / (COLUMN_MIN + gap))));
+    // a collection on a phone: two in a row (8.5rem: with very big letters, one)
+    const least = grid !== $('grid') && room < 2 * COLUMN_MIN ? 8.5 * parseFloat(getComputedStyle(document.documentElement).fontSize) : COLUMN_MIN;
+    const count = Math.min(MAX_COLUMNS, Math.max(1, Math.floor(room / (least + gap))));
     if (count !== columns.length) {  // everyone gets a new place
       grid.style.gridTemplateColumns = `repeat(${count}, minmax(0, 1fr))`;
       columns = Array(count);
@@ -837,7 +839,12 @@ function showText(work) {
 }
 
 // Out loud, in the browser's own voice: easier than reading, for some of us
-let speaking = null;
+let speaking = null;  // { button, parts, lang, secret, at: the part being read, round: null when paused }
+const listening = { speed: kept('speed') || 1, voices: kept('voices') || {} };  // your choices: also for a browser that keeps nothing
+const player = make('div', 'player');
+player.role = 'group';
+player.ariaLabel = t('Reading aloud');
+
 function hush() {
   if (!speaking) return;
   const { button } = speaking;
@@ -845,48 +852,87 @@ function hush() {
   speechSynthesis.cancel();
   window.CSS?.highlights?.delete('spoken');
   button.lastChild.textContent = t('Listen');
+  if (player.contains(document.activeElement)) button.focus({ preventScroll: true });
+  player.remove();
 }
 
-// The most natural voice this browser has for a language. null: the browser's own choice (a Mac's list also has joke voices).
-// Some send the words to Google or Microsoft to be read: never for a private poem, nor after one failed. The browser could
-// choose one of those too, so then it's always a voice of this device, or undefined if it has none.
+const near = secret => secret || !farVoices;
+function voicesFor(lang, secret) {
+  const code = voice => voice.lang.replace('_', '-');
+  return speechSynthesis.getVoices().filter(voice => code(voice).slice(0, 2) === lang.slice(0, 2) && (voice.localService || !near(secret)))
+    .sort((a, b) => (code(b) === lang) - (code(a) === lang));  // French from France before French from Canada
+}
+
+// The voice you chose, or else the most natural one this browser has for a language. null: the browser's own choice (a Mac's
+// list also has joke voices). Some send the words to Google or Microsoft to be read: never for a private poem, nor after one
+// failed. The browser could choose one of those too, so then it's always a voice of this device, or undefined if it has none.
 const NATURAL = [/natural|neural/i, /premium/i, /enhanced|siri/i, /^google/i];
 let farVoices = true;
 function naturalVoice(lang, secret) {
-  const code = voice => voice.lang.replace('_', '-');
-  const all = speechSynthesis.getVoices();
-  const near = secret || !farVoices;
-  const voices = all.filter(voice => code(voice).slice(0, 2) === lang.slice(0, 2) && (voice.localService || !near))
-    .sort((a, b) => (code(b) === lang) - (code(a) === lang));  // French from France before French from Canada
-  for (const kind of NATURAL) {
-    const voice = voices.find(voice => kind.test(voice.name));
+  const voices = voicesFor(lang, secret);
+  const chosen = listening.voices[lang.slice(0, 2)];
+  for (const fits of [voice => chosen && voice.voiceURI === chosen, ...NATURAL.map(kind => voice => kind.test(voice.name))]) {
+    const voice = voices.find(fits);
     if (voice) return voice;
   }
-  if (!near || (all.length && all.every(voice => voice.localService))) return null;  // an empty list (still loading?) promises nothing
+  const all = speechSynthesis.getVoices();
+  if (!near(secret) || (all.length && all.every(voice => voice.localService))) return null;  // an empty list (still loading?) promises nothing
   return voices.find(voice => voice.default) || voices.find(voice => /^(samantha|daniel|thomas)/i.test(voice.name)) || voices[0];
 }
 window.speechSynthesis?.getVoices();  // Chrome only starts to load its list when it's asked
 
-// parts: [{ text (a text node), index, words }], read one at a time: Chrome goes quiet in the middle of a long text
+// what a voice says for "1853–1890" and "ca. 1830"
+function sayable(words, lang) {
+  const to = { en: '$1 to $2', fr: '$1 à $2' }[lang.slice(0, 2)];
+  const plain = words.replaceAll('\u2060', '');
+  return to ? plain.replace(/(\d)\s?–\s?(\d)/g, to).replace(/\bca\. ?(?=\d)/g, 'circa ') : plain;
+}
+
+// parts: [{ text (a text node), index, words }]
 function readAloud(button, parts, lang = 'en-US', secret = false) {
   if (speaking?.button === button) return hush();
   hush();
+  const mine = speaking = { button, parts, lang, secret, at: 0, round: null };
+  button.lastChild.textContent = t('Stop');
+  player.replaceChildren();
+  button.parentElement.after(player);
+  if (speechSynthesis.getVoices().length) return readOn();
+  const begin = () => {  // Chrome's list of voices may still be on its way: a second for it, or else without
+    speechSynthesis.onvoiceschanged = null;
+    clearTimeout(late);
+    if (speaking === mine) readOn();
+  };
+  const late = setTimeout(begin, 1000);
+  speechSynthesis.onvoiceschanged = begin;
+}
+
+// From the part where it was, one at a time: Chrome goes quiet in the middle of a long text
+function readOn() {
+  const { button, parts, lang, secret, at } = speaking;
   const voice = naturalVoice(lang, secret);
-  if (voice === undefined) return toast(t('This device has no voice of its own for this language'));
-  const sentences = parts.map(({ text, index, words }) => {
-    const sentence = new SpeechSynthesisUtterance(words.replaceAll('\u2060', ''));
+  if (voice === undefined) {
+    hush();
+    return toast(t('This device has no voice of its own for this language'));
+  }
+  const round = speaking.round = {};
+  const isOver = () => speaking?.round !== round;  // stopped, paused, or begun again with another voice: its events come late
+  if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
+  round.sentences = parts.slice(at).map(({ text, index, words }, i) => {  // also keeps them from being thrown away before they're read
+    const sentence = new SpeechSynthesisUtterance(sayable(words, lang));
     sentence.lang = voice?.lang || lang;
     sentence.voice = voice;
-    sentence.rate = button === $('listen') ? .95 : .85;  // a poem takes its time
+    sentence.rate = (button === $('listen') ? .95 : .85) * listening.speed;  // a poem takes its time
     sentence.onerror = () => {
-      if (speaking !== mine) return;
-      hush();
-      if (!voice || voice.localService) return;
-      farVoices = false;  // no way to that voice from here: again, with one of this computer
-      readAloud(button, parts, lang, secret);
+      if (isOver()) return;
+      if (!voice || voice.localService) return hush();
+      farVoices = false;  // no way to that voice from here: go on with one of this device
+      speaking.at = at + i;
+      readOn();
     };
     sentence.onstart = () => {  // follow along with your eyes
-      if (speaking !== mine || !window.CSS?.highlights) return;
+      if (isOver()) return;
+      speaking.at = at + i;
+      if (!window.CSS?.highlights) return;
       const range = new Range();
       range.setStart(text, index);
       range.setEnd(text, index + words.length);
@@ -894,11 +940,48 @@ function readAloud(button, parts, lang = 'en-US', secret = false) {
     };
     return sentence;
   });
-  const mine = speaking = { button, sentences };  // also keeps them from being thrown away before they're read
-  function done() { if (speaking === mine) hush(); }
-  sentences.at(-1).onend = done;
-  button.lastChild.textContent = t('Stop');
-  for (const sentence of sentences) speechSynthesis.speak(sentence);
+  round.sentences.at(-1).onend = () => isOver() || hush();
+  for (const sentence of round.sentences) speechSynthesis.speak(sentence);
+  showPlayer();
+}
+
+// under the button while it reads: pause, how fast, which voice. This browser remembers the last two
+function showPlayer() {
+  if (player.isConnected && player.reading === speaking && player.far === farVoices) return;  // it's there: don't take the menu from under your fingers
+  Object.assign(player, { reading: speaking, far: farVoices });
+  const { lang, secret } = speaking;
+  const again = () => speaking.round && readOn();  // paused: it stays paused
+  const pause = make('button', '', t('Pause'));
+  pause.onclick = () => {
+    if (speaking.round) {
+      speaking.round = null;
+      speechSynthesis.cancel();  // not pause(): Android stops for good, and an online voice forgets where it was
+    } else readOn();
+    pause.textContent = speaking?.round ? t('Pause') : t('Go on');
+  };
+  const speed = make('select');
+  speed.ariaLabel = speed.title = t('Speed');
+  speed.append(...[.75, 1, 1.25, 1.5].map(times => new Option(`${times.toLocaleString(LOCALE)}×`, times)));
+  choose(speed, String(listening.speed));
+  speed.onchange = () => {
+    keep('speed', listening.speed = Number(speed.value));
+    again();
+  };
+  const inside = player.contains(document.activeElement);
+  player.replaceChildren(pause, speed);
+  if (inside) pause.focus({ preventScroll: true });
+  const voices = voicesFor(lang, secret);
+  if (voices.length < 2) return;
+  const menu = make('select');
+  menu.ariaLabel = menu.title = t('Voice');
+  menu.append(new Option(t('Automatic voice'), ''), ...voices.map(voice => new Option(voice.localService ? voice.name : t`${voice.name} (online)`, voice.voiceURI)));
+  choose(menu, listening.voices[lang.slice(0, 2)] || '');
+  menu.onchange = () => {
+    listening.voices[lang.slice(0, 2)] = menu.value;
+    keep('voices', listening.voices);
+    again();
+  };
+  player.append(menu);
 }
 
 $('write').onclick = () => {
@@ -1088,6 +1171,7 @@ async function closeViewer() {
 
 async function showView(button, link) {
   for (const other of $('other-views').children) other.setAttribute('aria-current', String(other === button));
+  button.scrollIntoView({ block: 'nearest', inline: 'nearest' });  // it was half under the edge
   $('detail-status').textContent = t('Loading this view…');
   const loaded = await loadPicture(link);
   if (!button.isConnected || button.getAttribute('aria-current') !== 'true') return;  // you picked another one meanwhile
@@ -1120,6 +1204,7 @@ async function goTo(step) {
 
 function startSlideshow() {
   stopSlideshow();
+  hush();  // its Stop button isn't in the slideshow
   if (isZoomed()) resetZoom();  // zoomed in, it would wait and never start
   nextSlideIn($('big-image').classList.contains('changing') ? SLOW_SLIDE : SLIDE_TIME);  // changing = still on its way
   $('play').ariaPressed = 'true';
@@ -1167,6 +1252,16 @@ function showCaption() {
     if (slideTimer) $('viewer-layout').classList.add('idle');
   }, CAPTION_TIME);
 }
+// a tap that brings them back doesn't press the one that was under it, unseen. (detail 0: the keyboard's click)
+let unseen = false;
+$('viewer').addEventListener('pointerdown', () => { unseen = $('viewer-layout').classList.contains('idle'); }, true);
+$('viewer').addEventListener('click', event => {
+  if (unseen && event.detail) {
+    event.stopPropagation();
+    event.preventDefault();
+  }
+  unseen = false;
+}, true);
 for (const event of ['pointermove', 'pointerdown', 'keydown']) $('viewer').addEventListener(event, showCaption);
 
 // during a slideshow the screen stays on (where the browser allows it; nothing happens elsewhere)
@@ -1450,6 +1545,7 @@ async function fillDepartments() {
 // viewer: copy this work's link (its address is #work/id)
 const shareWork = shareButton(() => location.href, t('Copy the address bar'));
 shareWork.id = 'share-work';
+shareWork.prepend(iconOf('share-icon'));
 shareWork.className = 'quiet';
 $('work-details').open = kept('details') === true;
 $('work-details').firstElementChild.onclick = () => keep('details', !$('work-details').open);
@@ -1752,15 +1848,17 @@ async function copyText(text) {
 
 // Copies the link (a function = read it at click time); shows `fallback` (or the link) when there's no clipboard
 function shareButton(link, fallback = link) {
-  const share = make('button', '', t('Share'));
+  const share = make('button');
+  const words = make('span', '', t('Share'));
+  share.append(words);
   share.onclick = async () => {
     try {
       await copyText(typeof link === 'function' ? link() : link);
-      share.textContent = t('Link copied ✓');
+      words.textContent = t('Link copied ✓');
     } catch {
-      share.textContent = fallback;
+      words.textContent = fallback;
     }
-    setTimeout(() => { share.textContent = t('Share'); }, 2000);
+    setTimeout(() => { words.textContent = t('Share'); }, 2000);
   };
   return share;
 }
@@ -2041,15 +2139,15 @@ async function showProfile(username) {
 
   const parts = [head];
   const named = (id, part) => Object.assign(part, { id });  // where the counts at the top take you
-  // the short lists first (collections, artists), then the poems, then what only you see
+  // the short lists first (collections, artists, what you opened last), then the poems, then your taste
   if (profile.mine || profile.collections.length || !(profile.artists.length || profile.poems.length)) {  // a visitor: no empty box under the rest
     parts.push(named('part-collections', make('h3', '', profile.mine ? t('Your collections') : t('Collections'))), collectionList(profile));
   }
   if (profile.mine) parts.push(newCollectionButton());
   if (profile.mine || profile.artists.length) parts.push(named('part-artists', artistSection(profile)));
+  if (profile.mine && profile.recent?.length) parts.push(make('h3', '', t('Recently opened')), recentCard(profile.recent));
   if (profile.mine || profile.poems.length) parts.push(named('part-poems', poemSection(profile)));
   if (profile.liked?.length) parts.push(likedPoems(profile.liked));
-  if (profile.mine && profile.recent?.length) parts.push(make('h3', '', t('Recently opened')), recentCard(profile.recent));
   if (profile.mine && profile.taste?.length) parts.push(make('h3', '', t('Your taste')), tasteCard(profile.taste));
   showPage('#user/' + profile.username, profile.display_name, ...parts);
 }

@@ -706,7 +706,7 @@ async function openWork(position, thumbnail) {
     // inside: closing the viewer can go Back, to the page under it
     if (location.hash !== hash) history.pushState({ inside: true }, '', hash);
   } else {
-    history.replaceState(history.state, '', hash);  // next / previous: one history entry for the whole visit
+    history.replaceState({ ...history.state, poem: undefined }, '', hash);  // next / previous: one history entry for the whole visit
   }
 
   // the feed learns from what you open (not from the slideshow flipping by itself)
@@ -847,14 +847,44 @@ function hush() {
   button.lastChild.textContent = t('Listen');
 }
 
+// The most natural voice this browser has for a language. null: the browser's own choice (a Mac's list also has joke voices).
+// Some send the words to Google or Microsoft to be read: never for a private poem, nor after one failed. The browser could
+// choose one of those too, so then it's always a voice of this device, or undefined if it has none.
+const NATURAL = [/natural|neural/i, /premium/i, /enhanced|siri/i, /^google/i];
+let farVoices = true;
+function naturalVoice(lang, secret) {
+  const code = voice => voice.lang.replace('_', '-');
+  const all = speechSynthesis.getVoices();
+  const near = secret || !farVoices;
+  const voices = all.filter(voice => code(voice).slice(0, 2) === lang.slice(0, 2) && (voice.localService || !near))
+    .sort((a, b) => (code(b) === lang) - (code(a) === lang));  // French from France before French from Canada
+  for (const kind of NATURAL) {
+    const voice = voices.find(voice => kind.test(voice.name));
+    if (voice) return voice;
+  }
+  if (!near || (all.length && all.every(voice => voice.localService))) return null;  // an empty list (still loading?) promises nothing
+  return voices.find(voice => voice.default) || voices.find(voice => /^(samantha|daniel|thomas)/i.test(voice.name)) || voices[0];
+}
+window.speechSynthesis?.getVoices();  // Chrome only starts to load its list when it's asked
+
 // parts: [{ text (a text node), index, words }], read one at a time: Chrome goes quiet in the middle of a long text
-function readAloud(button, parts, lang = 'en-US') {
+function readAloud(button, parts, lang = 'en-US', secret = false) {
   if (speaking?.button === button) return hush();
   hush();
+  const voice = naturalVoice(lang, secret);
+  if (voice === undefined) return toast(t('This device has no voice of its own for this language'));
   const sentences = parts.map(({ text, index, words }) => {
     const sentence = new SpeechSynthesisUtterance(words.replaceAll('\u2060', ''));
-    sentence.lang = lang;
-    sentence.onerror = done;
+    sentence.lang = voice?.lang || lang;
+    sentence.voice = voice;
+    sentence.rate = button === $('listen') ? .95 : .85;  // a poem takes its time
+    sentence.onerror = () => {
+      if (speaking !== mine) return;
+      hush();
+      if (!voice || voice.localService) return;
+      farVoices = false;  // no way to that voice from here: again, with one of this computer
+      readAloud(button, parts, lang, secret);
+    };
     sentence.onstart = () => {  // follow along with your eyes
       if (speaking !== mine || !window.CSS?.highlights) return;
       const range = new Range();
@@ -876,7 +906,8 @@ $('write').onclick = () => {
 };
 
 // from the viewer on to another page: Back comes back to the work
-function leaveViewer(hash) {
+function leaveViewer(hash, poem) {
+  history.replaceState({ ...history.state, poem }, '', location.hash);  // the one you were at among its poems
   stayHere = true;  // on to another page, not a step Back
   $('viewer').close();
   history.pushState({ inside: true }, '', hash);
@@ -1093,6 +1124,7 @@ function startSlideshow() {
   nextSlideIn($('big-image').classList.contains('changing') ? SLOW_SLIDE : SLIDE_TIME);  // changing = still on its way
   $('play').ariaPressed = 'true';
   $('viewer-layout').classList.add('slideshow');
+  moveClose(() => $('viewer-layout').append($('close')));  // out of the caption, to the corner of the screen
   showCaption();
   keepScreenOn();
 }
@@ -1113,8 +1145,15 @@ function stopSlideshow() {
   slideTimer = null;
   $('play').ariaPressed = 'false';
   $('viewer-layout').classList.remove('slideshow', 'idle');
+  moveClose(() => $('play').after($('close')));
   wakeLock?.release().catch(() => {});
   wakeLock = null;
+}
+
+function moveClose(move) {
+  const focused = document.activeElement === $('close');  // moving a button takes its focus away
+  move();
+  if (focused) $('close').focus({ preventScroll: true });
 }
 
 // slideshow: the caption and buttons leave the art alone after a while; each new work, or a move, brings them back
@@ -1153,6 +1192,12 @@ $('search').oninput = () => {
   suggestArtists();
 };
 // Enter: search now. On a phone it also puts the keyboard away, so the results can be seen.
+$('stop-search').onclick = () => {
+  clearTimeout(typingTimer);
+  $('search').value = '';
+  newSearch();
+  if (!matchMedia('(hover: none)').matches) $('search').focus();  // on a phone the keyboard would cover the art
+};
 $('search').onkeydown = event => {
   if (event.key !== 'Enter' || event.isComposing) return;  // composing = picking a Japanese/Chinese character
   clearTimeout(typingTimer);
@@ -1200,6 +1245,7 @@ $('poems-only').onclick = () => {
 
 document.querySelector('header').addEventListener('keydown', event => {
   if (event.key !== 'Escape' || $('more-filters').ariaExpanded !== 'true') return;
+  if (event.target.localName === 'option') return;  // it closes the menu's own list first
   $('more-filters').click();
   $('more-filters').focus();
 });
@@ -1995,13 +2041,13 @@ async function showProfile(username) {
 
   const parts = [head];
   const named = (id, part) => Object.assign(part, { id });  // where the counts at the top take you
-  // what you made first, then what you like, then what only you see
-  if (profile.mine || profile.poems.length) parts.push(named('part-poems', poemSection(profile)));
+  // the short lists first (collections, artists), then the poems, then what only you see
   if (profile.mine || profile.collections.length || !(profile.artists.length || profile.poems.length)) {  // a visitor: no empty box under the rest
     parts.push(named('part-collections', make('h3', '', profile.mine ? t('Your collections') : t('Collections'))), collectionList(profile));
   }
   if (profile.mine) parts.push(newCollectionButton());
   if (profile.mine || profile.artists.length) parts.push(named('part-artists', artistSection(profile)));
+  if (profile.mine || profile.poems.length) parts.push(named('part-poems', poemSection(profile)));
   if (profile.liked?.length) parts.push(likedPoems(profile.liked));
   if (profile.mine && profile.recent?.length) parts.push(make('h3', '', t('Recently opened')), recentCard(profile.recent));
   if (profile.mine && profile.taste?.length) parts.push(make('h3', '', t('Your taste')), tasteCard(profile.taste));
@@ -2039,8 +2085,8 @@ function plural(n, word) {
 // Only what there is: a new profile doesn't start with zeros
 function statsLine({ collections, poems, artists }) {
   const sum = key => collections.reduce((total, c) => total + c[key], 0);
-  const counts = [[poems.length, 'poem', 'part-poems'], [collections.length, 'collection', 'part-collections'],
-    [sum('art_count'), 'work', 'part-collections'], [sum('pic_count'), 'picture', 'part-collections'], [artists.length, 'artist', 'part-artists']];
+  const counts = [[collections.length, 'collection', 'part-collections'], [sum('art_count'), 'work', 'part-collections'],
+    [sum('pic_count'), 'picture', 'part-collections'], [artists.length, 'artist', 'part-artists'], [poems.length, 'poem', 'part-poems']];
   const line = make('p', 'stats');
   for (const [count, what, part] of counts.filter(([count]) => count)) {
     const jump = make('button', 'quiet', plural(count, what));
@@ -2457,8 +2503,8 @@ function cardPoem(poem) {
   const box = make('span', 'card-poem');
   const title = make('b', '', poem.title);
   title.dir = 'auto';
-  box.append(title, versesOf(poem, 'span'),
-    make('span', 'by', t`${kindName(poem)} by ${poem.display_name}` + (poem.likes ? ` · ${plural(poem.likes, 'like')}` : '') + (poem.count > 1 ? t` · ${poem.count - 1} more` : '')));
+  box.append(make('span', 'kind', kindName(poem)), title, versesOf(poem, 'span'),
+    make('span', 'by', t`by ${poem.display_name}` + (poem.likes ? ` · ${plural(poem.likes, 'like')}` : '') + (poem.count > 1 ? t` · ${poem.count - 1} more` : '')));
   return box;
 }
 
@@ -2481,30 +2527,60 @@ async function showWorkPoems(work) {
   if (work.isPicture) return;
   const { poems, count } = await getJSON(`/api/work/${work.id}/poems`).catch(() => ({ poems: [] }));
   if (!poems.length || shown()[current] !== work) return;  // none, or you moved on
-  const cards = poems.map(poem => {
+  const cardOf = poem => {
     const card = make('article');
+    card.poem = poem.id;
     const read = make('button', 'quiet', poem.title);
     read.dir = 'auto';
-    read.onclick = () => leaveViewer('#poem/' + poem.id);
+    read.onclick = () => leaveViewer('#poem/' + poem.id, poem.id);
     const writer = make('button', 'quiet', poem.display_name);
-    writer.onclick = () => leaveViewer('#user/' + poem.username);
+    writer.onclick = () => leaveViewer('#user/' + poem.username, poem.id);
     const by = make('p', 'by', kindName(poem) + t(' by '));
     by.append(writer);
     const heart = likeOf(poem, poem.username === me?.username);
     if (heart) by.append(heart);
     card.append(read, versesOf(poem), by);
     return card;
-  });
-  box.replaceChildren(make('h3', '', count > poems.length ? t`The last ${poems.length} of ${count} poems` : plural(count, 'poem')), cards[0]);
-  if (cards.length > 1) {  // one at a time: a wall of poems would hide the rest of the page
-    const more = make('button', 'quiet more', cards.length === 2 ? t('Show 1 more poem') : t`Show ${cards.length - 1} more poems`);
-    more.onclick = () => {
-      more.replaceWith(...cards.slice(1));
-      cards[1].querySelector('button').focus({ preventScroll: true });
+  };
+  // the button for the next ones: those already here, then 20 at a time from the server
+  const addMore = (ready, left, last) => {
+    const next = ready.length || Math.min(left, 20);
+    const more = make('button', 'quiet more', next === 1 ? t('Show 1 more poem') : t`Show ${next} more poems`);
+    more.onclick = async () => {
+      if (!ready.length) {
+        if (more.ariaBusy === 'true') return;  // pressed twice (disabled would lose the keyboard's place)
+        more.ariaBusy = 'true';
+        const found = await getJSON(`/api/work/${work.id}/poems?before=${last}`).catch(() => null);
+        more.ariaBusy = 'false';
+        if (!more.isConnected) return;  // you moved on
+        if (!found) return toast(SERVER_DOWN);
+        ready = found.poems;
+        left = found.count;
+      }
+      const cards = ready.map(cardOf);
+      more.replaceWith(...cards);
+      if (left > ready.length) addMore([], left - ready.length, ready.at(-1).id);
+      cards[0]?.querySelector('button').focus({ preventScroll: true });
     };
     box.append(more);
-  }
+  };
+  box.replaceChildren(make('h3', '', plural(count, 'poem')), cardOf(poems[0]));
+  if (count > 1) addMore(poems.slice(1), count - 1, poems.at(-1).id);  // one at first: a wall of poems would hide the rest of the page
   box.hidden = false;
+
+  // Back from one of them: the list is open again, and you're where you were
+  const place = history.state?.poem;
+  if (!place) return;
+  const here = () => shown()[current] === work && history.state?.poem === place;
+  while (here() && box.lastChild.matches('button') && box.lastChild.previousSibling.poem > place) {  // the newest first
+    const more = box.lastChild;
+    await more.onclick();
+    if (more.isConnected) return;  // no answer: it said so
+  }
+  const card = here() && [...box.children].find(card => card.poem === place);
+  if (!card) return;  // deleted, or you moved on
+  card.querySelector('button').focus({ preventScroll: true });
+  card.scrollIntoView({ block: 'center' });
 }
 
 // Poems you're writing or changing, kept in this browser until you save or cancel them:
@@ -2890,7 +2966,7 @@ function listenToPoem(poem, verses) {
   button.append(...$('listen').cloneNode(true).childNodes);
   button.lastChild.textContent = t('Listen');
   button.onclick = () => readAloud(button, [...verses.querySelectorAll('.verse')].map(line =>
-    ({ text: line.firstChild, index: 0, words: line.textContent.trimEnd() })), voiceOf(poem.body));
+    ({ text: line.firstChild, index: 0, words: line.textContent.trimEnd() })), voiceOf(poem.body), !poem.public);
   return button;
 }
 
@@ -4032,6 +4108,13 @@ $('account-close').onclick = () => $('account').close();
 
 // the first box on the page with text you typed and didn't save
 const unsavedBox = () => [...$('account-body').querySelectorAll('input, textarea')].find(input => 'saved' in input && input.value !== input.saved);
+
+// the museum's name, with text you didn't save: like the X, with a way back to it. A new page would lose it
+$('account-home').onclick = event => {
+  if (!unsavedBox() || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  event.preventDefault();
+  $('account').close();
+};
 
 // closing the tab or reloading with a poem half written, and no draft of it (storage blocked): the browser asks first
 addEventListener('beforeunload', event => {

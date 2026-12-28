@@ -79,6 +79,7 @@ const FRENCH = {
   'Works with a poem, newest poem first': 'Les œuvres avec un poème, le plus récent d’abord',
   'Not interested': 'Ça ne m’intéresse pas',
   'Listen': 'Écouter',
+  'This device has no voice of its own for this language': 'Cet appareil n’a pas de voix à lui pour cette langue',
   'Write a poem': 'Écrire un poème',
   'More about it': 'Plus de détails',
   'Poems about it': 'Poèmes sur cette œuvre',
@@ -253,7 +254,6 @@ const FRENCH = {
   '{} by {}': '{} par {}',
   ' by ': ' par ',
   ' · {} more': ' · et {} de plus',
-  'The last {} of {} poems': 'Les {} derniers des {} poèmes',
   'Title': 'Titre',
   'Poem': 'Poème',
   'Public: anyone can see it on your profile, and next to the work it’s about': 'Public : tout le monde peut le voir sur votre profil, et à côté de l’œuvre dont il parle',
@@ -570,7 +570,7 @@ if (language === 'fr') {
     const { data } = walk.currentNode;
     if (FRENCH[data.trim()]) walk.currentNode.data = data.replace(data.trim(), () => t(data.trim()));
   }
-  for (const label of ['title', 'aria-label', 'placeholder']) {
+  for (const label of ['title', 'aria-label', 'placeholder', 'label']) {
     for (const element of document.body.querySelectorAll(`[${label}]`)) element.setAttribute(label, t(element.getAttribute(label)));
   }
 }

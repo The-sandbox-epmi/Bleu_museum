@@ -106,11 +106,13 @@ async function play() {
     first.images = new Promise(resolve => { answer = resolve; });
     $('start-slideshow').click();
     check('the slideshow is on', $('viewer').open && slideTimer);
+    check('its X is in the corner, out of the caption', $('close').parentElement === $('viewer-layout'));
     $('close').click();
     await until('the slideshow closes', () => !$('viewer').open && location.hash === '');
     answer(late);
     await wait(100);
     check('a closed slideshow stays closed', !slideTimer && !$('viewer').open);
+    check('the X is back in the toolbar', $('play').nextElementSibling === $('close'));
   }
   first.images = Promise.resolve(known);
 
@@ -420,6 +422,19 @@ async function play() {
     return [...section.querySelectorAll('.star')].map(star => star.ariaPressed).join();
   };
   check('a star on the artists of others', stars(false, { artists: ['Rodin'] }) === 'true,false' && !stars(true, { artists: [] }) && !stars(false, null));
+
+  // the voice that reads: a natural one if there is one, never a joke voice, and a private poem stays on this computer
+  const voices = [['Zarvox', 'en-US', true], ['Samantha', 'en-US', true], ['Google 日本語', 'ja-JP', false], ['Google US English', 'en-US', false], ['Google français', 'fr-FR', false], ['Thomas (Enhanced)', 'fr-FR', true]]
+    .map(([name, lang, localService]) => ({ name, lang, localService }));
+  const ownVoices = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+  Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: { getVoices: () => voices } });
+  const voice = (...asked) => naturalVoice(...asked)?.name;
+  check('the most natural voice', voice('en-US') === 'Google US English' && voice('fr-FR') === 'Thomas (Enhanced)' && voice('ar') === undefined);
+  check('a private poem: a voice of this device or none, never the choice of the browser', voice('en-US', true) === 'Samantha' && naturalVoice('ja', true) === undefined);
+  voices.length = 0;
+  check('no list of voices yet: nothing for a private poem', naturalVoice('en-US', true) === undefined && naturalVoice('en-US') === null);
+  if (ownVoices) Object.defineProperty(window, 'speechSynthesis', ownVoices);
+  else delete window.speechSynthesis;
 
   const thisYear = new Date().getFullYear();
   check('the year only when it is another one', shortDate(`${thisYear - 1}-06-15 12:00:00`).includes(thisYear - 1) && !shortDate(`${thisYear}-06-15 12:00:00`).includes(thisYear));

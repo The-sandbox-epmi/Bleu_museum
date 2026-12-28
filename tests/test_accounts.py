@@ -1214,9 +1214,15 @@ class ArtistsAndPoems(Base):
         about = users_db.poems_about([7])
         self.assertEqual((list(about), about[7]["count"], [p["title"] for p in about[7]["poems"]]), ([7], 2, ["New"]))
         self.assertEqual([p["title"] for p in users_db.poems_about([7], 20)[7]["poems"]], ["New", "Old"])
+        newest = users_db.poems_about([7])[7]["poems"][0]["id"]
+        older = users_db.poems_about([7], 20, before=newest)[7]  # "Show more" goes on from there
+        self.assertEqual(([p["title"] for p in older["poems"]], older["count"]), (["Old"], 1))
         self.assertEqual(users_db.works_with_poems(), [8, 7])
         self.assertEqual(len(server.with_poems([{"id": 7}])[0]["poem"]["body"]), server.POEM_START)
         for uid in (None, self.bob, self.alice):
+            r = FakeRequest(f"/api/work/7/poems?before={newest}")
+            r.answer(lambda u, _: r.get(u, uid))
+            self.assertEqual([p["title"] for p in json.loads(r.wfile.getvalue().split(b"\r\n\r\n")[-1])["poems"]], ["Old"])
             r = FakeRequest("/api/work/7/poems")
             r.answer(lambda u, _: r.get(u, uid))
             self.assertEqual(r.status(), 200)

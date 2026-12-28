@@ -1039,8 +1039,8 @@ class Handler(BaseHTTPRequestHandler):
                 out["taste"] = my_taste(uid)[0]
                 out["recent"] = arts(users_db.recent_views(uid))
             return out
-        if m := re.fullmatch(r"/api/work/(\d{1,9})/poems", u.path):  # everyone's public ones, the newest first
-            return users_db.poems_about([int(m[1])], 20, viewer=uid).get(int(m[1]), {"poems": [], "count": 0})
+        if m := re.fullmatch(r"/api/work/(\d{1,9})/poems", u.path):  # everyone's public ones, the newest first, 20 at a time
+            return users_db.poems_about([int(m[1])], 20, viewer=uid, before=num(parse_qs(u.query), "before")).get(int(m[1]), {"poems": [], "count": 0})
         if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
             return with_art([users_db.poem(int(m[1]), uid)])[0]
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):

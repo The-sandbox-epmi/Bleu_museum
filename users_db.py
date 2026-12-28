@@ -856,9 +856,10 @@ def poem(poem_id, viewer):
     return out
 
 
-def poems_about(art_ids, each=1, kind="", viewer=None, first=()):
+def poems_about(art_ids, each=1, kind="", viewer=None, first=(), before=0):
     """{art id: {"poems": its newest public poems, "count": how many it has}}, for the works that have one.
-    kind = only that type, first = ids of poems to put before the newest (they match a search)."""
+    kind = only that type, first = ids of poems to put before the newest (they match a search),
+    before = only the poems older than this one, counted from there."""
     with closing(connect()) as con:
         rows = con.execute(f"""SELECT * FROM (
                                  SELECT m.id, m.title, m.body, m.kind, m.art_id, u.username, p.display_name, {LIKES},
@@ -866,8 +867,8 @@ def poems_about(art_ids, each=1, kind="", viewer=None, first=()):
                                         row_number() OVER (PARTITION BY m.art_id ORDER BY m.id IN ({','.join('?' * len(first))}) DESC, m.id DESC) AS place
                                  FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
                                  WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))})
-                                       AND (? = '' OR m.kind = ?))
-                               WHERE place <= ? ORDER BY place""", (viewer, *first, *art_ids, kind, kind, each)).fetchall()
+                                       AND (? = '' OR m.kind = ?) AND (? = 0 OR m.id < ?))
+                               WHERE place <= ? ORDER BY place""", (viewer, *first, *art_ids, kind, kind, before, before, each)).fetchall()
     out = {}
     for row in map(dict, rows):
         del row["place"]

@@ -535,7 +535,13 @@ function showEnd(meant, wider = {}) {
   if (offset < total) return box.replaceChildren();
   const highlights = isOn($('highlights'));
   if (!total && $('sort').value.startsWith('poems')) {
-    return box.replaceChildren(make('h2', '', t('No poem like this yet')), make('p', '', t('Yours can be the first: open a work, then “Write a poem about it”.')),
+    const asked = $('search').value.trim();
+    if (asked) {
+      return box.replaceChildren(make('h2', '', t`No poem with “${short(asked)}”`),
+        make('p', '', t('Neither in the poems, nor in the works they are about.')),
+        widenButton(t('Clear the search'), () => { $('search').value = ''; }));
+    }
+    return box.replaceChildren(make('h2', '', t('No poem like this yet')), make('p', '', t('Yours can be the first: open a work, then “Write a poem”.')),
       widenButton(t('See all the art'), () => { $('sort').value = 'best'; }));
   }
   if (total > 0) {
@@ -612,6 +618,32 @@ function rememberSearch() {
   const query = params.toString();
   history.replaceState(history.state, '', (query ? '?' + query : location.pathname) + location.hash);
   searchShown = location.search;
+  showChosen();
+}
+
+// Phones: the filters are behind a button, so the chosen ones show next to it. Press one: it's gone
+function showChosen() {
+  const chip = (text, drop) => {
+    const button = make('button', 'chosen', text);
+    button.setAttribute('aria-label', t`Remove the filter ${text}`);
+    button.append(iconOf('close'));
+    button.onclick = () => {
+      drop();
+      $('more-filters').focus();
+    };
+    return button;
+  };
+  $('poems-only').ariaPressed = String($('sort').value.startsWith('poems'));  // it says so itself: no chip for "All poems"
+  const menus = [['department', ''], ['era', ''], ['sort', 'best']].filter(([id, none]) => ![none, 'poems'].includes($(id).value));
+  const count = menus.length + Number(isOn($('highlights')));
+  $('more-filters').querySelector('span').textContent = t('Filters') + (count ? ' · ' + count : '');
+  $('more-filters').setAttribute('aria-label', count ? t`Filters, ${count} chosen` : t('Filters'));
+  $('chosen').replaceChildren(
+    ...(isOn($('highlights')) ? [chip($('highlights').textContent, () => $('highlights').click())] : []),
+    ...menus.map(([id, none]) => chip($(id).selectedOptions[0].text, () => {
+      $(id).value = none;
+      $(id).onchange();
+    })));
 }
 
 // ...and back: the bar shows the search that's in the address
@@ -622,6 +654,7 @@ function readSearch() {
   choose($('era'), params.get('era') || '');
   choose($('sort'), params.get('sort') || 'best');
   $('highlights').ariaPressed = params.get('hl') === '0' ? 'false' : 'true';
+  showChosen();
   searchShown = location.search;
 }
 let searchShown = location.search;  // the search the wall shows, as in the address
@@ -1127,6 +1160,41 @@ async function suggestArtists(input = $('search'), list = $('suggestions')) {
   list.replaceChildren(...names.filter(name => name !== text).map(name => new Option('', name)));
 }
 
+// little room: Poems and Shuffle stay in sight beside the Filters button, they aren't filters
+const narrow = matchMedia('(max-width: 74em)');
+function placeButtons() {
+  const focused = document.activeElement;  // moving a button takes its focus away
+  if (narrow.matches) $('chosen').before($('poems-only'), $('shuffle'));
+  else $('start-slideshow').before($('poems-only'), $('shuffle'));
+  if (focused !== document.activeElement) focused.focus({ preventScroll: true });
+}
+narrow.addEventListener('change', placeButtons);
+placeButtons();
+
+// how the wall was before you pressed Poems (a variable too: some browsers block storage)
+let beforePoems = kept('beforePoems', 'sessionStorage') || { sort: 'best', highlights: true };
+$('poems-only').onclick = () => {
+  const on = isOn($('poems-only'));
+  if (!on) {
+    beforePoems = { sort: $('sort').value, highlights: isOn($('highlights')) };
+    keep('beforePoems', beforePoems, 'sessionStorage');
+    $('sort').value = 'poems';
+    return $('sort').onchange();
+  }
+  $('sort').value = beforePoems.sort;
+  $('highlights').ariaPressed = String(beforePoems.highlights);
+  newSearch();
+};
+
+document.querySelector('header').addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || $('more-filters').ariaExpanded !== 'true') return;
+  $('more-filters').click();
+  $('more-filters').focus();
+});
+$('more-filters').onclick = () => {
+  const open = document.querySelector('header').classList.toggle('filtering');
+  $('more-filters').ariaExpanded = String(open);
+};
 $('department').onchange = newSearch;
 $('era').onchange = newSearch;
 $('sort').onchange = () => {
@@ -1325,7 +1393,25 @@ async function fillDepartments() {
 const shareWork = shareButton(() => location.href, t('Copy the address bar'));
 shareWork.id = 'share-work';
 shareWork.className = 'quiet';
-$('full-image').before(shareWork);
+$('work-details').open = kept('details') === true;
+$('work-details').firstElementChild.onclick = () => keep('details', !$('work-details').open);
+window.addEventListener('beforeprint', () => {
+  $('work-details').open = true;
+  // paper has no buttons: every poem and collection is there, whole
+  for (const more of document.querySelectorAll('button.more')) more.click();
+  for (const poem of document.querySelectorAll('details.poem:not([open])')) {
+    poem.open = true;
+    poem.classList.add('for-paper');
+  }
+});
+window.addEventListener('afterprint', () => {
+  $('work-details').open = kept('details') === true;
+  for (const poem of document.querySelectorAll('details.for-paper')) {
+    poem.open = false;
+    poem.classList.remove('for-paper');
+  }
+});
+$('work-actions').append(shareWork);
 
 readSearch();  // a shared search, or this one before a reload
 // the page opened while the server was restarting: ask again until it answers, like the gallery does
@@ -1876,15 +1962,17 @@ async function showProfile(username) {
   head.append(profileActions(profile));
 
   const parts = [head, make('p', 'bio', profile.bio || '')];
-  if (profile.mine || profile.artists.length) parts.push(artistSection(profile));
-  if (profile.mine && profile.recent?.length) parts.push(recentCard(profile.recent));
-  if (profile.mine && profile.taste?.length) parts.push(tasteCard(profile.taste));
+  const named = (id, part) => Object.assign(part, { id });  // where the counts at the top take you
+  // what you made first, then what you like, then what only you see
+  if (profile.mine || profile.poems.length) parts.push(named('part-poems', poemSection(profile)));
   if (profile.mine || profile.collections.length || !(profile.artists.length || profile.poems.length)) {  // a visitor: no empty box under the rest
-    parts.push(make('h3', '', profile.mine ? t('Your collections') : t('Collections')), collectionList(profile));
+    parts.push(named('part-collections', make('h3', '', profile.mine ? t('Your collections') : t('Collections'))), collectionList(profile));
   }
   if (profile.mine) parts.push(newCollectionButton());
-  if (profile.mine || profile.poems.length) parts.push(poemSection(profile));
+  if (profile.mine || profile.artists.length) parts.push(named('part-artists', artistSection(profile)));
   if (profile.liked?.length) parts.push(likedPoems(profile.liked));
+  if (profile.mine && profile.recent?.length) parts.push(recentCard(profile.recent));
+  if (profile.mine && profile.taste?.length) parts.push(tasteCard(profile.taste));
   showPage('#user/' + profile.username, profile.display_name, ...parts);
 }
 
@@ -1917,9 +2005,19 @@ function plural(n, word) {
 // Only what there is: a new profile doesn't start with zeros
 function statsLine({ collections, poems, artists }) {
   const sum = key => collections.reduce((total, c) => total + c[key], 0);
-  const counts = [[collections.length, 'collection'], [sum('art_count'), 'work'], [sum('pic_count'), 'picture'],
-    [poems.length, 'poem'], [artists.length, 'favorite artist']];
-  const line = make('p', 'stats', counts.filter(([count]) => count).map(([count, what]) => plural(count, what)).join(' · '));
+  const counts = [[poems.length, 'poem', 'part-poems'], [collections.length, 'collection', 'part-collections'],
+    [sum('art_count'), 'work', 'part-collections'], [sum('pic_count'), 'picture', 'part-collections'], [artists.length, 'favorite artist', 'part-artists']];
+  const line = make('p', 'stats');
+  for (const [count, what, part] of counts.filter(([count]) => count)) {
+    const jump = make('button', 'quiet', plural(count, what));
+    jump.onclick = () => {
+      const title = $(part).matches('h3') ? $(part) : $(part).querySelector('h3');
+      title.tabIndex = -1;
+      title.focus({ preventScroll: true });
+      title.scrollIntoView({ behavior: calm.matches ? 'auto' : 'smooth' });
+    };
+    line.append(jump);
+  }
   line.hidden = !line.textContent;
   return line;
 }
@@ -1981,7 +2079,7 @@ function tasteCard(terms) {
 
 function collectionList(profile) {
   const list = make('ul', 'collections');
-  for (const collection of profile.collections) {
+  const rowOf = collection => {
     const button = make('button', 'quiet');
     const cover = make('img', 'cover');
     cover.alt = '';
@@ -2002,9 +2100,25 @@ function collectionList(profile) {
     button.onclick = () => showCollection(collection.id);
     const item = make('li');
     item.append(button);
+    return item;
+  };
+  const all = [...profile.collections].sort((a, b) => b.id - a.id);  // the newest first, like the poems
+  const key = 'collections:' + profile.username;  // no username has a colon
+  const first = all.length > 10 && !unfolded.has(key) ? 8 : all.length;  // like the poems
+  list.append(...all.slice(0, first).map(rowOf));
+  if (first < all.length) {
+    const more = make('button', 'quiet row more', t`Show ${all.length - first} more collections`);
+    more.onclick = () => {
+      unfolded.add(key);
+      const rest = all.slice(first).map(rowOf);
+      more.parentNode.replaceWith(...rest);
+      rest[0].querySelector('button').focus({ preventScroll: true });
+    };
+    const item = make('li');
+    item.append(more);
     list.append(item);
   }
-  if (profile.collections.length === 0) {
+  if (all.length === 0) {
     list.append(make('li', 'soft', profile.mine
       ? t('No collections yet. Make one, then press Save on any work you like.')
       : t('No public collections yet.')));
@@ -2092,7 +2206,7 @@ function artistSection(profile) {
       const button = make('button', 'quiet');
       button.append(iconOf(icon));
       button.title = label;
-      button.setAttribute('aria-label', `${label}: ${artist.name}`);
+      button.setAttribute('aria-label', t`${label}: ${artist.name}`);
       button.onclick = () => {
         const place = artists.indexOf(artist);
         if (!artists[place + step]) return;
@@ -2300,7 +2414,7 @@ async function showWorkPoems(work) {
   if (work.isPicture) return;
   const { poems, count } = await getJSON(`/api/work/${work.id}/poems`).catch(() => ({ poems: [] }));
   if (!poems.length || shown()[current] !== work) return;  // none, or you moved on
-  box.replaceChildren(make('h3', '', count > poems.length ? t`The last ${poems.length} of ${count} poems` : plural(count, 'poem')), ...poems.map(poem => {
+  const cards = poems.map(poem => {
     const card = make('article');
     const read = make('button', 'quiet', poem.title);
     read.dir = 'auto';
@@ -2313,7 +2427,16 @@ async function showWorkPoems(work) {
     if (heart) by.append(heart);
     card.append(read, versesOf(poem), by);
     return card;
-  }));
+  });
+  box.replaceChildren(make('h3', '', count > poems.length ? t`The last ${poems.length} of ${count} poems` : plural(count, 'poem')), cards[0]);
+  if (cards.length > 1) {  // one at a time: a wall of poems would hide the rest of the page
+    const more = make('button', 'quiet more', cards.length === 2 ? t('Show 1 more poem') : t`Show ${cards.length - 1} more poems`);
+    more.onclick = () => {
+      more.replaceWith(...cards.slice(1));
+      cards[1].querySelector('button').focus({ preventScroll: true });
+    };
+    box.append(more);
+  }
   box.hidden = false;
 }
 
@@ -2321,7 +2444,7 @@ async function showWorkPoems(work) {
 // { owner, poems: { a work's id, "profile" or "poem7": fields } }
 function draftsOf(owner) {
   const drafts = kept('drafts');
-  return drafts?.owner === owner ? drafts.poems : {};
+  return drafts && drafts.owner === owner ? drafts.poems : {};  // no drafts and nobody logged in: not the same thing
 }
 function keepDraft(owner, about, fields) {
   const poems = draftsOf(owner);
@@ -2509,7 +2632,7 @@ function likedPoems(liked) {
   list.append(...liked.slice(0, first).map(tile));
   section.append(make('h3', '', t('Poems you like')), list);
   if (first < liked.length) {
-    const more = make('button', 'quiet row', t`Show ${liked.length - first} more poems`);
+    const more = make('button', 'quiet row more', t`Show ${liked.length - first} more poems`);
     more.onclick = () => {
       unfolded.add('liked:');  // no username has a colon
       const rest = liked.slice(first).map(tile);
@@ -2537,15 +2660,21 @@ function deletePoemButton(poem, then) {
 }
 
 // The poems on a profile, the newest first. A long one is folded until you open it.
+const openPoems = new Map();   // id -> open or folded, the poems where you chose: still so when you come back
 const unfolded = new Set();  // the profiles where you pressed "Show more": still so when you come Back from a poem
 function poemSection(profile) {
   const { mine, poems, username } = profile;
   const section = make('section');
-  const poemCard = (poem, open = poem.body.length < 800 && poem.body.split('\n').length < 20) => {
+  const isShort = poem => poem.body.length < 800 && poem.body.split('\n').length < 20;
+  const poemCard = (poem, open = isShort(poem)) => {
     const card = make('details', 'poem');
-    card.open = open;
-    const summary = make('summary', '', poem.title);
-    summary.append(make('span', 'soft', kindName(poem) + (poem.public ? '' : t(' · Private'))));
+    card.open = openPoems.get(poem.id) ?? open;
+    const summary = make('summary');
+    summary.onclick = () => openPoems.set(poem.id, !card.open);
+    summary.append(make('span', 'title', poem.title), make('span', 'soft', kindName(poem) + (poem.public ? '' : t(' · Private'))));
+    const firstLine = make('span', 'first-line', poem.body.trim().split('\n')[0]);  // folded: enough to know which one it is
+    firstLine.dir = 'auto';
+    summary.append(firstLine);
     card.append(summary, versesOf(poem));
     if (poem.art) card.append(aboutWork(poem.art));
     const page = make('button', 'quiet', t('Open'));
@@ -2590,13 +2719,14 @@ function poemSection(profile) {
     return form;
   }));
   const first = poems.length > 12 && !unfolded.has(username) ? 10 : poems.length;  // never a button for one or two
-  section.append(...poems.slice(0, first).map(poem => poemCard(poem)));
+  // up to 4 poems are all open. More: the 2 newest, and the others as a list of titles, not metres of page
+  section.append(...poems.slice(0, first).map((poem, i) => poemCard(poem, isShort(poem) && (poems.length <= 4 || i < 2))));
   const others = poems.slice(first);  // now: the list changes when you add one
   if (others.length) {
-    const more = make('button', 'quiet row', t`Show ${others.length} more poems`);
+    const more = make('button', 'quiet row more', t`Show ${others.length} more poems`);
     more.onclick = () => {
       unfolded.add(username);
-      const rest = others.map(poem => poemCard(poem));
+      const rest = others.map(poem => poemCard(poem, false));
       more.replaceWith(...rest);
       rest[0].querySelector('summary').focus({ preventScroll: true });
     };
@@ -2759,7 +2889,12 @@ async function showPoem(id) {
   const home = me && !poem.mine && from === '#user/' + me.username;  // from "Poems you like": back there, not to the writer
   const back = make('button', 'quiet back', home ? t('Your profile') : poem.display_name);
   back.prepend(iconOf('previous'));
-  back.onclick = () => (home ? history.back() : showProfile(poem.username));  // back(): to the same place in the list
+  // never history.back(): what's before may be another site
+  const toProfile = username => {
+    pagePlace = placesLeft.get('#user/' + username) || null;  // where you left it, also some poems later
+    showProfile(username);
+  };
+  back.onclick = () => toProfile(home ? me.username : poem.username);
   const writer = make('button', 'quiet', poem.display_name);
   writer.onclick = () => showProfile(poem.username);
   const by = make('p', 'soft', kindName(poem) + t(' by '));
@@ -2786,7 +2921,10 @@ async function showPoem(id) {
       page.replaceWith(form);
       form.querySelector('textarea').focus();
     };
-    tools.append(edit, deletePoemButton(poem, () => showProfile(poem.username)));
+    tools.append(edit, deletePoemButton(poem, () => {
+      history.replaceState(history.state, '', '#user/' + poem.username);  // Back mustn't find the deleted poem
+      toProfile(poem.username);
+    }));
   }
   page.append(tools);
   showPage('#poem/' + id, poem.title, back, page, ...(poem.newer || poem.older ? [otherPoems(poem)] : []));
@@ -3361,7 +3499,7 @@ async function showCollection(id) {
         for (const [label, icon, step] of [[t('Move earlier'), 'previous', -1], [t('Move later'), 'next', 1]]) {
           const move = make('button', 'quiet');
           move.append(iconOf(icon));
-          move.setAttribute('aria-label', `${label}: ${image.alt}`);  // every card has these: say which work
+          move.setAttribute('aria-label', t`${label}: ${image.alt}`);  // every card has these: say which work
           move.title = label;
           move.onclick = event => {
             const other = step < 0 ? card.previousElementSibling : card.nextElementSibling;

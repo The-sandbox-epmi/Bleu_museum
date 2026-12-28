@@ -30,10 +30,13 @@ const FRENCH = {
   'Try cat, Van Gogh, armor, Japan…': 'Essayez chat, Van Gogh, armure, Japon…',
   'Search the collection': 'Chercher dans la collection',
   'Search (press /)': 'Chercher (touche /)',
+  'Filters': 'Filtres',
+  'Chosen filters': 'Filtres choisis',
+  'Remove the filter {}': 'Retirer le filtre {}',
   'Department': 'Département',
   'All departments': 'Tout le musée',
   'Time period': 'Époque',
-  'Any time': 'Toutes les époques',
+  'Any time': 'Toute époque',
   'BCE': 'Avant notre ère',
   '1900 onward': 'Depuis 1900',
   'Order': 'Ordre',
@@ -71,10 +74,14 @@ const FRENCH = {
   'Name of the collection': 'Nom de la collection',
   'Name of the new collection': 'Nom de la nouvelle collection',
   'Create': 'Créer',
-  'Log in to save works to your collections': 'Connectez-vous pour enregistrer des œuvres dans vos collections',
+  'Log in to save it': 'Se connecter pour enregistrer',
+  'Text in English': 'Texte en anglais',
+  'Works with a poem, newest poem first': 'Les œuvres avec un poème, le plus récent d’abord',
+  'Filters, {} chosen': 'Filtres choisis : {}',
   'Not interested': 'Ça ne m’intéresse pas',
   'Listen': 'Écouter',
-  'Write a poem about it': 'Écrire un poème sur cette œuvre',
+  'Write a poem': 'Écrire un poème',
+  'More about it': 'Plus de détails',
   'Poems about it': 'Poèmes sur cette œuvre',
   'Full-size image (public domain)': 'Image en taille réelle (domaine public)',
   'See it on metmuseum.org': 'La voir sur metmuseum.org',
@@ -116,7 +123,7 @@ const FRENCH = {
   'For you learns from what you open and save. For now, a shuffle.': '« Pour vous » apprend de ce que vous ouvrez et enregistrez. Pour l’instant, c’est au hasard.',
   'Log in, and For you learns what you like. For now, a shuffle.': 'Connectez-vous, et « Pour vous » apprendra vos goûts. Pour l’instant, c’est au hasard.',
   'No poem like this yet': 'Pas encore de poème de ce genre',
-  'Yours can be the first: open a work, then “Write a poem about it”.': 'Le vôtre peut être le premier : ouvrez une œuvre, puis « Écrire un poème sur cette œuvre ».',
+  'Yours can be the first: open a work, then “Write a poem”.': 'Le vôtre peut être le premier : ouvrez une œuvre, puis « Écrire un poème ».',
   'See all the art': 'Voir toutes les œuvres',
   'That’s every highlight.': 'Vous avez vu tous les chefs-d’œuvre.',
   'That’s everything.': 'C’est tout.',
@@ -203,6 +210,7 @@ const FRENCH = {
   'No favorite artists yet. Add one here, or press the star next to a name when you look at a work.': 'Pas encore d’artiste préféré. Ajoutez-en un ici, ou touchez l’étoile à côté d’un nom quand vous regardez une œuvre.',
   'Move earlier': 'Avancer',
   'Move later': 'Reculer',
+  '{}: {}': '{} : {}',
   'Remove {} from your favorite artists': 'Retirer {} de vos artistes préférés',
   'Removed “{}”': '« {} » : retiré',
   'Artist': 'Artiste',
@@ -257,6 +265,10 @@ const FRENCH = {
   'Like {}: {}': 'J’aime {} : {}',
   'Like': 'J’aime',
   'Poems you like': 'Poèmes que vous aimez',
+  'No poem with “{}”': 'Aucun poème avec « {} »',
+  'Neither in the poems, nor in the works they are about.': 'Ni dans les poèmes, ni dans les œuvres dont ils parlent.',
+  'Show 1 more poem': 'Afficher l’autre poème',
+  'Show {} more collections': 'Afficher {} autres collections',
   'Show {} more poems': 'Afficher {} autres poèmes',
   'Delete': 'Supprimer',
   'Delete ': 'Supprimer ',
@@ -483,23 +495,52 @@ function fromServer(text) {
   return box && FRENCH[box] ? spaced(`${FRENCH[box]} : ${fromServer(rule)}`) : text;
 }
 
+const MONTHS = { january: 'janvier', february: 'février', march: 'mars', april: 'avril', may: 'mai', june: 'juin', july: 'juillet',
+  august: 'août', september: 'septembre', october: 'octobre', november: 'novembre', december: 'décembre' };
+const DATE_WORDS = new Set(`début fin milieu des du au les le la moitié quart tiers dernier années siècle siècles millénaire millénaires
+  av apr J C vers daté après avant sans doute peut être ou et plus tard tôt à e er re AH`.split(/\s+/).concat(Object.values(MONTHS)));
+
 // The Met's dates: "ca. 332–30 BCE" -> "vers 332–30 av. J.-C.", "late 18th century" -> "fin du 18e siècle".
 // A word it doesn't know: the whole date stays in English, never half and half
-function dateText(date) {
-  if (language !== 'fr' || !date) return date || '';
-  const part = { early: 'début', late: 'fin', mid: 'milieu', first: '1re', second: '2e' };
+function dateText(date, to = language) {
+  if (to !== 'fr' || !date) return date || '';
+  const months = Object.keys(MONTHS).join('|');
+  const part = { early: 'début', late: 'fin', mid: 'milieu' };
+  const rank = { first: '1er', second: '2e', third: '3e', fourth: '4e', last: 'dernier' };
   const french = date
-    .replace(/\b(early|late|mid)[- ](?=\d+s\b)/g, (_, when) => part[when] + ' des ')
-    .replace(/\b(early|late|mid)[- ](?=\d)/g, (_, when) => part[when] + ' du ')
-    .replace(/\b(first|second) half (of the )?/g, (_, which) => part[which] + ' moitié du ')
-    .replace(/\b(\d+0)s\b/g, 'années $1')
+    .replace(/^[A-Z](?=[a-z])/, letter => letter.toLowerCase())
+    .replace(new RegExp(`\\b(${months})(?: (\\d{1,2}))?,? (?=\\d{4}\\b)`, 'gi'), (_, month, day) =>
+      (day ? (day === '1' ? '1er' : day) + ' ' : '') + MONTHS[month.toLowerCase()] + ' ')  // April 5, 1860
+    .replace(/\b(?:CE|A\.D\.?) (\d+(?:th|st|nd|rd)? (?:century|millennium)|\d+(?:[-–‒]\d+)?)\b/g, '$1 CE')  // CE 400
+    .replace(/\b(\d+) (?=century)/g, '$1th ')
+    // "late 1400s": the end of the 15th century, not of ten years
+    .replace(/\b(early|late|mid|middle|half of the|quarter of the)([- ]+)(\d\d)00['’]?s\b/g, (_, when, gap, n) => `${when}${gap}${Number(n) + 1}th century`)
+    .replace(/\b(\d+0)['’]?s( ?[-–⁠]+ ?| or | to )(\d+0)['’]?s\b/g, (_, from, dash, to) => `années ${from}${dash}${to}`)  // 1860s–70s
+    .replace(/\b(\d+0)['’]?s\b/g, 'années $1')
     .replace(/\b(\d+)(st|nd|rd|th)\b/g, (_, n) => n + (n === '1' ? 'er' : 'e'))
-    .replace(/\bcentury\b/g, 'siècle').replace(/\bmillennium\b/g, 'millénaire')
-    .replace(/\bB\.?C\.?(E\.?)?(?!\w)/g, 'av. J.-C.').replace(/\b(CE\b|A\.D\.)/g, 'apr. J.-C.')
+    .replace(/\b(first|second|third|fourth|last) quarter (of )?(the )?/g, (_, which) => rank[which] + ' quart du ')
+    .replace(/\b(first|1er|second|2e|last) half (of )?(the )?/g, (_, which) => ({ first: '1re', '1er': '1re', second: '2e', '2e': '2e', last: '2e' })[which] + ' moitié du ')
+    .replace(/\b(first|second|last) third (of )(the )?/g, (_, which) => rank[which] + ' tiers du ')
+    .replace(/\b(early|late|mid|middle)( to |[-–\/])(early|late|mid)[- ](the )?(?=\d|années)/g, (_, a, between, b) => (part[a] || 'milieu') + (between === ' to ' ? ' à ' : between) + part[b] + ' du ')
+    .replace(/\bmilieu à fin du/g, 'du milieu à la fin du').replace(/\bdébut à (milieu|fin) du/g, (_, end) => `du début ${end === 'fin' ? 'à la fin' : 'au milieu'} du`)
+    .replace(/\b(early|late|mid)[- ]+(the )?(?=\d|années)/g, (_, when) => part[when] + ' du ')
+    .replace(/\bdu (?=années)/g, 'des ')
+    .replace(/\bcentury\b/g, 'siècle').replace(/\bcenturies\b/g, 'siècles')
+    .replace(/\bmillennium\b/g, 'millénaire').replace(/\bmillennia\b/g, 'millénaires')
+    .replace(/\bB\.?C\.?(E\.?)?(?!\w)/g, 'av. J.-C.').replace(/\b(CE\b|A\.D\b\.?)/g, 'apr. J.-C.')
     .replace(/\bca\. ?/g, 'vers ').replace(/\bdated /g, 'daté ').replace(/\bafter /g, 'après ').replace(/\bbefore /g, 'avant ')
-    .replace(/\bprobably /g, 'sans doute ').replace(/ or /g, ' ou ');
-  const known = /début|fin|milieu|des|du|moitié|années|siècle|millénaire|av|apr|vers|daté|après|avant|sans|doute|ou|er|re|AH/g;
-  return /\p{L}{2,}/u.test(french.replace(known, '')) ? date : french;
+    .replace(/\bprobably /g, 'sans doute ').replace(/\bpossibly /g, 'peut-être ')
+    .replace(/ (or|and) (later|after)\b/g, (_, or) => (or === 'or' ? ' ou' : ' et') + ' plus tard').replace(/ or earlier\b/g, ' ou plus tôt')
+    .replace(/ or /g, ' ou ').replace(/ to /g, ' à ').replace(/ à (?=milieu)/g, ' au ')
+    .replace(/\b(vers|après|avant) du début (au milieu|à la fin) du/g, (_, when, end) => `${when} le début ou ${end === 'au milieu' ? 'le milieu' : 'la fin'} du`)
+    .replace(/\b(vers|après|avant) du milieu à la fin du/g, '$1 le milieu ou la fin du')
+    .replace(/\b(vers|après|avant) (the )?(?=fin\b|\d+r?e moitié)/g, '$1 la ')
+    .replace(/\b(vers|après|avant) (the )?(?=années)/g, '$1 les ')
+    .replace(new RegExp(`\\b(vers|après|avant) (?:the )?(?=(?:début|milieu|dernier)\\b|\\d+(?:er|e)\\b|\\d+ (?:${Object.values(MONTHS).join('|')}))`, 'g'), '$1 le ')
+    .replace(/(du \d+er?) siècles/g, '$1 siècle');
+  // "second half or early 20th century" would make no sense, and "1400s" may be ten years or a hundred
+  const lost = /\b(du|des) (ou|et)\b|années \d\d00\b/.test(french);
+  return lost || french.match(/\p{L}+/gu)?.some(word => !DATE_WORDS.has(word)) ? date : french;
 }
 
 // index.html is in English: its words and labels, once, before app.js reads them

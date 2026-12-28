@@ -70,7 +70,7 @@ class French(unittest.TestCase):
         app = read("actions/app.js")
         said = {key.replace("\\'", "'") for key in re.findall(rf"\bt\({text}\)", app)}
         said |= {re.sub(r"\$\{(?:[^{}]|\{[^{}]*\})*\}", "{}", key) for key in re.findall(r"\bt`([^`]*)`", app)}
-        page = re.sub(r"<!--.*?-->|<h1>.*?</h1>", "", read("index.html").split("<body>")[1], flags=re.S)
+        page = re.sub(r"<!--.*?-->|<h1[^>]*>.*?</h1>", "", read("index.html").split("<body>")[1], flags=re.S)
         said |= {key.strip() for key in re.findall(r">([^<>]*[A-Za-z]{2}[^<>]*)<", page)}
         said |= set(re.findall(r'(?:title|aria-label|placeholder)="([^"]+)"', page))
         said |= {key for key in re.findall(r"^    '([A-Z][\w ]+)': ", app.split("const facts = {")[1].split("};")[0], re.M)}

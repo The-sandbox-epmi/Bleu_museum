@@ -853,18 +853,18 @@ def poem(poem_id, viewer):
     return out
 
 
-def poems_about(art_ids, each=1, kind="", viewer=None):
+def poems_about(art_ids, each=1, kind="", viewer=None, first=()):
     """{art id: {"poems": its newest public poems, "count": how many it has}}, for the works that have one.
-    kind = only that type."""
+    kind = only that type, first = ids of poems to put before the newest (they match a search)."""
     with closing(connect()) as con:
         rows = con.execute(f"""SELECT * FROM (
                                  SELECT m.id, m.title, m.body, m.kind, m.art_id, u.username, p.display_name, {LIKES},
                                         count(*) OVER (PARTITION BY m.art_id) AS n,
-                                        row_number() OVER (PARTITION BY m.art_id ORDER BY m.id DESC) AS place
+                                        row_number() OVER (PARTITION BY m.art_id ORDER BY m.id IN ({','.join('?' * len(first))}) DESC, m.id DESC) AS place
                                  FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
                                  WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))})
                                        AND (? = '' OR m.kind = ?))
-                               WHERE place <= ? ORDER BY place""", (viewer, *art_ids, kind, kind, each)).fetchall()
+                               WHERE place <= ? ORDER BY place""", (viewer, *first, *art_ids, kind, kind, each)).fetchall()
     out = {}
     for row in map(dict, rows):
         del row["place"]
@@ -879,6 +879,15 @@ def works_with_poems(kind="", limit=500):
         return [r[0] for r in con.execute("""SELECT art_id FROM poems WHERE public = 1 AND art_id IS NOT NULL
                                              AND (? = '' OR kind = ?)
                                              GROUP BY art_id ORDER BY max(id) DESC LIMIT ?""", (kind, kind, limit))]
+
+
+def poem_texts(art_ids, kind=""):
+    """[(poem id, art id, title + words + writer)] of the public poems about these works, to search in."""
+    with closing(connect()) as con:
+        return [tuple(r) for r in con.execute(f"""SELECT m.id, m.art_id, m.title || ' ' || m.body || ' ' || p.display_name
+                                                  FROM poems m JOIN profiles p ON p.user_id = m.user_id
+                                                  WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))})
+                                                  AND (? = '' OR m.kind = ?)""", (*art_ids, kind, kind))]
 
 
 def add_poem(uid, title, body, public=True, art_id=None, kind="free"):

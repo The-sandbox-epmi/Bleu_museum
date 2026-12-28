@@ -210,7 +210,12 @@ async function play() {
   [...document.querySelectorAll('.toast button')].find(button => button.textContent === 'Undo').click();
   await until('Undo puts it back in its place', () => artists() === 'Rodin,Hokusai');
   const stats = () => $('account-body').querySelector('.stats').textContent;
-  check('the count follows: ' + stats(), stats().endsWith(' · 2 favorite artists') && !/(^| )0 /.test(stats()));
+  const jump = [...$('account-body').querySelectorAll('.stats button')].at(-1);
+  if (jump) {
+    jump.click();
+    check('a count takes you to its part: ' + document.activeElement.textContent, document.activeElement.matches('h3'));
+  }
+  check('the count follows: ' + stats(), stats().endsWith('2 favorite artists') && !/(^|\D)0 /.test(stats()));
   await until('the server has that order', async () => (await getJSON('/api/profile/' + visit)).artists?.map(({ name }) => name).join() === 'Rodin,Hokusai');
   adds.find(button => button.textContent.includes('poem')).click();
   const poem = $('account-body').querySelector('.poem-form');
@@ -264,7 +269,8 @@ async function play() {
   await back('the haiku');
   await until('the haiku is closed for good', () => document.title === 'Bleu Museum');
   await open('Vase');
-  await until('it is in the viewer', () => $('work-poems').textContent.includes('Pond of ' + visit));
+  await until('it is in the viewer', () => !$('work-poems').hidden);
+  [...$('work-poems').children].at(-1).matches('button') && $('work-poems').lastChild.click();
   [...$('work-poems').querySelectorAll('article > button')].find(button => button.textContent === 'Pond of ' + visit).click();
   await until('its page opens', () => $('account').open && location.hash.startsWith('#poem/') && $('account-body').querySelector('.poem-page') && document.title.startsWith('Pond'));
   check('a French poem gets a French voice', voiceOf('La mer s’endort\nsous le ciel d’hiver') === 'fr-FR' && voiceOf('A frog jumps into the pond') === 'en-US');
@@ -287,6 +293,44 @@ async function play() {
   await until('Back to the work', () => $('viewer').open && location.hash === '#work/3');
   $('viewer').close();
   await until('the gallery', () => !document.querySelector('dialog[open]') && location.hash === '');
+
+  // phones: the chosen filters beside the Filters button, one press takes one off
+  const chosen = () => [...$('chosen').children].map(button => button.textContent).join();
+  $('sort').value = 'old';
+  $('sort').onchange();
+  check('the order is shown: ' + chosen(), chosen().endsWith('Oldest first'));
+  $('chosen').lastChild.click();
+  check('one press, and it is gone', $('sort').value === 'best' && !chosen().includes('Oldest'));
+
+  // the poems, one press away
+  $('poems-only').click();
+  check('Poems shows the works with a poem', $('sort').value === 'poems' && isOn($('poems-only')) && !isOn($('highlights')));
+  $('poems-only').click();
+  check('and back', $('sort').value === 'best' && !isOn($('poems-only')));
+
+  $('sort').value = 'old';
+  $('poems-only').click();
+  $('poems-only').click();
+  check('Poems off: the order from before is back', $('sort').value === 'old');
+  $('sort').value = 'best';
+  $('sort').onchange();
+
+  // the Met's dates in French
+  for (const [date, french] of Object.entries({
+    '1860s–70s': 'années 1860–70',
+    'ca. late 1st millennium BCE': 'vers la fin du 1er millénaire av. J.-C.',
+    'Second quarter of the 5th century BCE': '2e quart du 5e siècle av. J.-C.',
+    'second half of the 1790s': '2e moitié des années 1790',
+    'before 16th century': 'avant le 16e siècle',
+    'April 1, 1860': '1er avril 1860',
+    'early to mid-16th century': 'du début au milieu du 16e siècle',
+    '300 BCE–CE 400': '300 av. J.-C.–400 apr. J.-C.',
+    'late 1400s': 'fin du 15e siècle',
+    'ca. first half of the 10th century': 'vers la 1re moitié du 10e siècle',
+    'a rainy day in 1860': 'a rainy day in 1860',
+  })) check(date + ' in French: ' + dateText(date, 'fr'), dateText(date, 'fr') === french);
+
+  draftsOf(undefined);  // nobody logged in and no draft: it must not break
 
   // easy reading: one press, and one more to go back
   const letters = () => getComputedStyle($('brand').querySelector('h1')).fontFamily;

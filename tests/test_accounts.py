@@ -1362,6 +1362,23 @@ class PoemsInTheFeed(TinyMuseum, Base):
 
 
 class PoemView(TinyMuseum, Base):
+    def test_searching_the_words_of_the_poems(self):
+        self.build({"Object ID": 7, "Title": "Vase"}, {"Object ID": 8, "Title": "Bowl of the sea"}, {"Object ID": 9, "Title": "Sea"})
+        users_db.add_poem(self.alice, "La forêt", "Calme et verte", True, 7)
+        users_db.add_poem(self.bob, "Other", "x", True, 8)
+        users_db.add_poem(self.bob, "forêt", "SECRET", False, 8)
+        ask = lambda q: [w["id"] for w in server.poem_view({"q": [q]}, "")["items"]]
+        self.assertEqual((ask("foret verte"), ask("sea"), ask("secret"), ask(""), ask("nothing")), ([7], [8], [], [8, 7], []))
+        users_db.add_poem(self.alice, "Sea", "x", True, 7)
+        self.assertEqual((ask("sea"), server.poem_view({"q": ["sea"]}, "")["total"]), ([7, 8], 2))
+
+    def test_the_card_shows_the_poem_that_was_searched(self):
+        self.build({"Object ID": 7, "Title": "Vase"})
+        for title in ("Forest", "Newest"):
+            users_db.add_poem(self.alice, title, "x", True, 7)
+        card = lambda q: server.poem_view({"q": [q]}, "")["items"][0]["poem"]
+        self.assertEqual([(card(q)["title"], card(q)["count"]) for q in ("forest", "vase", "")], [("Forest", 2), ("Newest", 2), ("Newest", 2)])
+
     def test_works_with_a_poem_of_a_type(self):
         self.build(*({"Object ID": i, "Title": f"Work {i}"} for i in range(1, 61)))
         for art in range(1, 51):

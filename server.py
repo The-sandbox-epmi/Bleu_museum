@@ -490,14 +490,20 @@ def poem_view(p, kind):
     # shortcut: the last 500 works written about, all read for each page. More poems than that: order them in SQL
     ids = users_db.works_with_poems(kind)
     out = search({**p, "sort": ["old"]}, limit=len(ids), offset=0, only=ids)
+    match = {}  # the poems with these words: the card shows one of them
+    if words := plain(param(p, "q")).split():  # the words of the poem count too, not only the work's
+        match = {poem_id: art_id for poem_id, art_id, text in users_db.poem_texts(ids, kind) if all(word in plain(text) for word in words)}
+        said = list(set(match.values()) - {w["id"] for w in out["items"]})
+        more = search({**p, "q": [""], "sort": ["old"]}, limit=len(said), offset=0, only=said)
+        out = {**out, "total": out["total"] + more["total"], "items": out["items"] + more["items"]}
     out["items"].sort(key=lambda w: ids.index(w["id"]))
     start = max(0, num(p, "offset"))
-    return {**out, "items": with_poems(out["items"][start:start + PAGE], kind)}
+    return {**out, "items": with_poems(out["items"][start:start + PAGE], kind, list(match))}
 
 
-def with_poems(works, kind=""):
-    """Each work someone wrote about, with its newest public poem (its start) and how many there are."""
-    about = users_db.poems_about([w["id"] for w in works], kind=kind)
+def with_poems(works, kind="", first=()):
+    """Each work someone wrote about, with its newest public poem (its start; one of `first` goes before) and how many there are."""
+    about = users_db.poems_about([w["id"] for w in works], kind=kind, first=first)
     for w in works:
         if found := about.get(w["id"]):
             newest = found["poems"][0]

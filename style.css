@@ -66,6 +66,7 @@ a {
 /* ========== 0. NAME OF THE GALLERY ========== */
 #brand {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -129,6 +130,11 @@ html.easy #brand h1 {
   color: var(--text);  /* small grey words are the hardest ones */
 }
 
+#brand > :first-child {
+  flex: 1 1 0;
+  min-width: min-content;  /* letters so big that a word fills the line: Aa and the language go under */
+}
+
 #brand h1 {
   margin: 0;
   font: 600 clamp(2rem, 4vw, 2.75rem)/1.05 var(--serif);
@@ -180,7 +186,7 @@ button svg {
 }
 
 /* every button gives a little under the finger (not the works: their picture does, nor the rows of a list: they tint) */
-button:active:not(:disabled, [aria-disabled=true], .work, .open-work, .row, .collections button) {
+button:active:not(:disabled, [aria-disabled=true], .work, .open-work, .row, .collections button:not(.row)) {
   scale: .97;
 }
 
@@ -193,6 +199,7 @@ button[aria-pressed=true],
 .main,
 .stack > button:not(.quiet),
 :is(#save, #new-collection button) {
+  flex-grow: 1;
   background: var(--blue);
   color: #fff;
   font-weight: 600;
@@ -366,15 +373,15 @@ header option {
 }
 
 /* less room: Shuffle and Slideshow keep only their icon (the words stay for screen readers) */
-@media (min-width: 801px) and (max-width: 85em) {
-  :is(#shuffle, #start-slideshow) span {
+@media (max-width: 110em) {
+  #filters :is(#shuffle, #start-slideshow) span {
     position: absolute;
     clip-path: inset(50%);
   }
 }
 
 /* even less: two rows. Search and your account, then the filters: one line that slides sideways */
-@media (max-width: 76.25em) {
+@media (max-width: 96em) {
   #search {
     flex-basis: calc(100% - 200px);
   }
@@ -1010,7 +1017,6 @@ dd {
   object-fit: cover;
 }
 
-#share-work,
 #met-link,
 #full-image {
   display: inline-flex;
@@ -1238,12 +1244,94 @@ button.quiet.row:active {
 }
 
 /* ========== SMALL SCREENS ========== */
-@media (max-width: 800px) {
-  /* first in the sliding row: it decides what you see, so its state stays visible */
+/* the filters behind one button, and the chosen ones beside it (press one: it's gone) */
+#filter-bar {
+  display: none;
+}
+
+/* em: it folds sooner for someone who chose big letters. The same width is in app.js (narrow) */
+@media (max-width: 74em) {
+  #filter-bar {
+    order: 1;
+    display: flex;
+    gap: 6px;
+    width: calc(100% + 2 * var(--side));
+    margin: -4px calc(-1 * var(--side));
+    padding: 4px var(--side);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  #chosen {
+    display: flex;
+    gap: 6px;
+  }
+
+  #filter-bar button {
+    flex: none;
+  }
+
+  #more-filters[aria-expanded=true] {
+    background: var(--fill-hover);
+  }
+
+  #filter-bar .chosen {
+    gap: 6px;
+    color: var(--blue);
+    background: #dcebf3;
+  }
+
+  .chosen svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  header:not(.filtering) #filters {
+    display: none;
+  }
+
+  /* open: nothing slides out of sight, two in a row */
+  .filtering #filters {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 9.5rem), 1fr));
+    overflow: visible;
+  }
+
+  /* big letters on a small screen: taller than the screen, it slides by itself */
+  header.filtering {
+    max-height: 100dvh;
+    overflow-y: auto;
+  }
+
+  .filtering #filters :is(select, button) {
+    width: 100%;
+    max-width: none;
+  }
+
+  .filtering #filters button {
+    justify-content: center;
+  }
+
+  #filters #start-slideshow span {
+    position: static;
+    clip-path: none;
+  }
+
+  #filter-bar #shuffle span {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  #filter-bar > button {
+    position: relative;
+  }
+
   #highlights {
     order: -1;
   }
+}
 
+@media (max-width: 800px) {
   .slideshow #zoom-buttons {
     display: none;  /* the caption needs the room; pinch still zooms */
   }
@@ -1255,7 +1343,9 @@ button.quiet.row:active {
     transition: transform .35s var(--ease);
   }
 
-  header.away:not(:focus-within) {
+  /* not while you type or use the keyboard in it; a menu you only touched doesn't hold it over the art */
+  header.away:not(:focus-within),
+  .pointing header.away:not(:has(#search:focus)) {
     transform: translateY(-100%);
   }
 }
@@ -1648,6 +1738,12 @@ button.danger {
   box-shadow: inset 0 .5px var(--hair);
 }
 
+/* "Show 32 more collections": the last line of the card, not a collection */
+#account .collections button.row {
+  background: none;  /* the line above it shows */
+  border-radius: 0 0 14px 14px;
+}
+
 .collections li.soft {
   display: grid;
   justify-items: center;
@@ -1663,7 +1759,7 @@ button.danger {
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23aeaeb2' stroke-width='1.5' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E") 50% / contain no-repeat;
 }
 
-.collections button.quiet {
+.collections button:not(.row).quiet {
   display: flex;
   width: 100%;
   min-height: 52px;
@@ -1676,7 +1772,7 @@ button.danger {
 }
 
 /* an empty collection: as big as a cover, so the names line up, but quieter */
-.collections button.quiet::before {
+.collections button:not(.row).quiet::before {
   content: "";
   flex: none;
   width: 48px;
@@ -1685,7 +1781,7 @@ button.danger {
   background: var(--wall-light) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='1.8' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E") 50% / 18px no-repeat;
 }
 
-.collections button.quiet::after {
+.collections button:not(.row).quiet::after {
   content: "";
   flex: none;
   width: 8px;
@@ -1694,7 +1790,7 @@ button.danger {
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 14' fill='none' stroke='%23aeaeb2' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 1l6 6-6 6'/%3E%3C/svg%3E") no-repeat;
 }
 
-.collections button.quiet:hover {
+.collections button:not(.row).quiet:hover {
   background: var(--wall-dark);
   text-decoration: none;
 }
@@ -2006,12 +2102,13 @@ button.danger {
 #save-box,
 #new-collection {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   margin: 4px 0 16px;
 }
 
 :is(#save-box select, #new-name) {
-  flex: 1;
+  flex: 1 1 10.5rem;  /* room for "+ Nouvelle collection…": on a very small phone, Save goes under */
   min-width: 0;
 }
 
@@ -2087,12 +2184,36 @@ dd.chips {
   color: #1d1d1f;
 }
 
-#listen,
-#write {
+/* what you can do with the work, together: Listen, Write a poem, Share */
+#work-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+#work-actions button {
   display: flex;
   align-items: center;
   gap: 6px;
-  margin-top: -8px;  /* they belong to the paragraph above */
+  min-height: 44px;
+  margin: 0;
+  padding-inline: 14px;
+  color: var(--text);
+  font-size: .9375rem;
+  font-weight: 500;
+  background: var(--fill);
+}
+
+#work-details summary {
+  min-height: 44px;
+  color: var(--accent-text);
+  font-size: .9375rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+#work-details :is(#full-image, #met-link) {
+  display: flex;
 }
 
 /* the paragraph that explains the work: darker and airier than the facts, it's there to be read */
@@ -2104,6 +2225,17 @@ dd.chips {
   text-wrap: pretty;
 }
 
+/* explain.py only writes English: the French page says so */
+#about-english {
+  display: none;
+}
+
+:root:lang(fr) #work-about:not(:empty) + #about-english {
+  display: block;
+  margin-top: -6px;
+  font-size: .8125rem;
+}
+
 #work-original {
   margin: 0;
   color: var(--text);
@@ -2113,9 +2245,7 @@ dd.chips {
   display: none;
 }
 
-#hide,
-#listen,
-#write {
+#hide {
   flex: none;
   align-self: flex-start;
 }
@@ -2144,8 +2274,25 @@ dd.chips {
   font-variant-numeric: tabular-nums;
 }
 
+/* a count takes you to its part of the page */
+.profile-head .stats {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+
+.stats button {
+  padding: 8px;
+  font-weight: 600;
+}
+
+#account :is(h3, section) {
+  scroll-margin-top: 24px;
+}
+
 .profile-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   justify-content: center;
 }
@@ -2521,6 +2668,30 @@ section > .stack {
   font: 400 .8125rem/1 -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
 }
 
+/* a folded poem shows how it starts */
+.poem summary {
+  flex-wrap: wrap;
+}
+
+.poem summary .title {
+  flex: 1 1 0;  /* a long one takes more lines, beside its arrow */
+  min-width: 0;
+}
+
+.poem .first-line {
+  flex: 0 0 100%;
+  padding-inline-start: 22px;
+  overflow: hidden;
+  color: var(--text-soft);
+  font: 500 1.125rem/1.4 var(--serif);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.poem[open] .first-line {
+  display: none;
+}
+
 .poem p {
   max-width: 60ch;
   margin: 4px 0 20px var(--indent);
@@ -2791,7 +2962,7 @@ section > .stack {
 }
 
 /* collection rows: real cover picture instead of the generic icon */
-.collections button:has(.cover)::before {
+.collections button:not(.row):has(.cover)::before {
   display: none;
 }
 
@@ -2865,6 +3036,7 @@ button.quiet.add,
 
 .collection-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
   padding-top: 16px;
 }
@@ -2950,6 +3122,8 @@ button.quiet.add,
   position: absolute;
   width: 1px;
   height: 1px;
+  padding: 0;
+  overflow: hidden;  /* Safari: its hidden words made the page slide sideways with big letters */
   opacity: 0;
 }
 
@@ -2979,7 +3153,7 @@ button.quiet.add,
 }
 
 /* viewer: a picture you uploaded has no Met page and nothing to save */
-#viewer-layout.picture :is(#save-box, #new-collection, #met-link, #full-image, #hide, #share-work, #login-to-save) {
+#viewer-layout.picture :is(#save-box, #new-collection, #met-link, #full-image, #hide, #share-work, #login-to-save, #work-details) {
   display: none;
 }
 
@@ -3164,7 +3338,7 @@ button.quiet.add,
   body:has(dialog[open]) > :not(dialog[open]),
   body:has(#viewer[open]) > #account,
   #account::before, #account::after,
-  header, #skip, #message, #zoom-buttons, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, .star,
+  header, #skip, #message, #zoom-buttons, #work-actions, #work-details summary, #work-poems > button, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, .star,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
   .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .poem-form, #account .back, .hint, #account-close {
     display: none !important;

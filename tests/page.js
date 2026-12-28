@@ -288,6 +288,14 @@ async function play() {
   $('viewer').close();
   await until('the gallery', () => !document.querySelector('dialog[open]') && location.hash === '');
 
+  // easy reading: one press, and one more to go back
+  const letters = () => getComputedStyle($('brand').querySelector('h1')).fontFamily;
+  const before = letters();
+  $('easy').click();
+  check('easy reading changes the letters', letters() !== before && isOn($('easy')));
+  $('easy').click();
+  check('and back', letters() === before && !isOn($('easy')));
+
   // Settings: a change you didn't save, a page that isn't there, and "Go back"
   showSettings();
   const senders = [...document.querySelectorAll('form')].map(form => [...form.elements].filter(box => box.type === 'submit').length);
@@ -370,7 +378,7 @@ async function play() {
   check('a star on the artists of others', stars(false, { artists: ['Rodin'] }) === 'true,false' && !stars(true, { artists: [] }) && !stars(false, null));
 
   // a long list of poems starts with ten
-  const many = poemSection({ mine: false, username: 'many', poems: Array.from({ length: 30 }, (_, id) => ({ id, title: 'Poem ' + id, body: 'x', kind: 'free', public: 1 })) });
+  const many = poemSection({ mine: false, username: 'many', poems: Array.from({ length: 30 }, (_, id) => ({ id, title: 'Poem ' + id, likes: 0, body: 'x', kind: 'free', public: 1 })) });
   check('ten poems first', many.querySelectorAll('.poem').length === 10);
   many.lastChild.click();
   check('then all of them, in order', [...many.querySelectorAll('.poem summary')].map(title => title.firstChild.textContent).join() === Array.from({ length: 30 }, (_, id) => 'Poem ' + id).join());
@@ -407,6 +415,28 @@ async function play() {
   await fetch('/api/logout', { method: 'POST' });
   await showProfile(visit);
   check('it says you were logged out', !me && document.querySelector('.toast')?.textContent.startsWith(LOGGED_OUT));
+  // someone else likes a poem, and finds it again on their own profile
+  const fan = visit.slice(0, 17) + 'fan';
+  await showProfile(visit);
+  $('account-body').querySelector('.poem .like').click();  // logged out: the login asks who you are, then the like counts
+  const join = () => $('account-body').querySelector('form');
+  await until('the login', () => join()?.querySelector('[type=password]'));
+  [...join().querySelectorAll('button')].find(button => button.textContent.startsWith('New here')).click();
+  join().querySelector('input').value = fan;
+  join().querySelector('[type=password]').value = 'a long pass phrase';
+  join().requestSubmit();
+  await until('liked, once logged in', () => me?.username === fan && $('account-body').querySelector('.poem .like')?.ariaPressed === 'true');
+  const heart = $('account-body').querySelector('.poem .like');
+  heart.click();
+  await until('not any more', () => heart.ariaPressed === 'false' && heart.textContent === '' && !heart.disabled);
+  heart.click();
+  await until('one like', () => heart.ariaPressed === 'true' && heart.textContent === '1' && !heart.disabled);
+  await showProfile(fan);
+  check('it is in the poems you like', $('account-body').querySelectorAll('.poem-link').length === 1);
+  $('account-body').querySelector('.poem-link').click();
+  await until('its page', () => $('account-body').querySelector('.poem-page'));
+  check('the arrow goes back to your list', $('account-body').querySelector('.back').textContent === 'Your profile');
+  await fetch('/api/logout', { method: 'POST' });
   await post('/api/login', { username: visit, password: 'another pass phrase' });
   await refreshMe();
 

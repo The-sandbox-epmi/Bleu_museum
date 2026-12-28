@@ -19,6 +19,7 @@
   <!-- media="print": the page doesn't wait for Google (no answer = a blank site); app.js turns it on -->
   <link id="title-font" rel="stylesheet" media="print" href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600&family=Inter:wght@400..600&display=swap">
   <link rel="stylesheet" href="style.css">
+  <script src="french.js" defer></script>  <!-- before app.js: it uses t() -->
   <script src="app.js" defer></script>
   <script src="zoom.js" defer></script>
 </head>
@@ -29,8 +30,14 @@
 
   <!-- 0. NAME OF THE GALLERY -->
   <div id="brand">
-    <h1>Bleu Museum</h1>
-    <p>Open Access works from The Met</p>
+    <div>
+      <h1>Bleu Museum</h1>
+      <p>Open Access works from The Met</p>
+    </div>
+    <div id="reading">
+      <button id="easy" class="quiet" aria-label="Easy reading" title="Easy reading: bigger, simpler letters, more space" aria-pressed="false">Aa</button>
+      <button id="language" class="quiet"></button>
+    </div>
   </div>
 
   <!-- 1. TOP BAR: search, filters, buttons -->
@@ -119,7 +126,8 @@
         </div>
 
         <span id="star" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z"/></svg></span>
-        <h2 id="work-title"></h2>
+        <span id="heart" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M12 20C5 15 3 12 3 8.7A4.7 4.7 0 0 1 12 6.7 4.7 4.7 0 0 1 21 8.7C21 12 19 15 12 20z"/></svg></span>
+        <h2 id="work-title" lang="en"></h2>
         <p id="work-original"></p>
         <p id="work-maker"></p>
         <p id="work-reason"></p>
@@ -136,7 +144,7 @@
         <button id="login-to-save" class="quiet" hidden>Log in to save works to your collections</button>
         <p id="saved-in"></p>
         <button id="hide" class="quiet" hidden>Not interested</button>
-        <p id="work-about"></p>
+        <p id="work-about" lang="en"></p>
         <button id="listen" class="quiet" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 10v4h4l5 4V6L8 10zM16.5 9a4 4 0 0 1 0 6M19 6.5a8 8 0 0 1 0 11"/></svg><span>Listen</span></button>
         <button id="write" class="quiet" hidden><svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M4 20l1-4L16 5l3 3L8 19zM14 7l3 3"/></svg><span>Write a poem about it</span></button>
         <section id="work-poems" aria-label="Poems about it" hidden></section>

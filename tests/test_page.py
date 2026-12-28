@@ -5,7 +5,9 @@ blocks storage and pinches like an iPad. On a small museum of its own, and offli
 """
 import contextlib
 import json
+import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -58,6 +60,26 @@ class Visited(server.Handler):
         ended.put((u.query, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
 
 
+class French(unittest.TestCase):
+    def test_every_sentence_has_its_french(self):
+        read = lambda name: (server.build_db.ROOT / name).read_text(encoding="utf-8")
+        table = read("actions/french.js").split("const FRENCH = {")[1].split("\n};")[0]
+        text = r"'((?:[^'\\]|\\.)*)'"
+        french = {key.replace("\\'", "'"): value for key, value in re.findall(rf"^  {text}: {text},$", table, re.M)}
+        self.assertEqual(len(french), len(re.findall(r"^  '", table, re.M)))  # none written twice, none missed by this regex
+        app = read("actions/app.js")
+        said = {key.replace("\\'", "'") for key in re.findall(rf"\bt\({text}\)", app)}
+        said |= {re.sub(r"\$\{(?:[^{}]|\{[^{}]*\})*\}", "{}", key) for key in re.findall(r"\bt`([^`]*)`", app)}
+        page = re.sub(r"<!--.*?-->|<h1>.*?</h1>", "", read("index.html").split("<body>")[1], flags=re.S)
+        said |= {key.strip() for key in re.findall(r">([^<>]*[A-Za-z]{2}[^<>]*)<", page)}
+        said |= set(re.findall(r'(?:title|aria-label|placeholder)="([^"]+)"', page))
+        said |= {key for key in re.findall(r"^    '([A-Z][\w ]+)': ", app.split("const facts = {")[1].split("};")[0], re.M)}
+        self.assertGreater(len(said), 300)
+        self.assertEqual(said - set(french) - {"100%", "–", "Aa"}, set())
+        for key, value in french.items():
+            self.assertEqual(key.count("{}"), value.count("{}"), key)
+
+
 class Page(test_accounts.TinyMuseum, test_accounts.Base):
     @unittest.skipUnless(CHROME, "needs Chrome")
     def test_a_visit(self):
@@ -83,7 +105,8 @@ class Page(test_accounts.TinyMuseum, test_accounts.Base):
                  "--use-mock-keychain", "--password-store=basic",  # it must not ask for your keychain
                  "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost",  # offline
                  f"http://localhost:{site.server_port}/?visit={visit}#work/3"],  # a link to a work, as someone shares it
-                stdout=subprocess.DEVNULL, stderr=said[visit])
+                stdout=subprocess.DEVNULL, stderr=said[visit],
+                env={**os.environ, "LANGUAGE": "en", "LANG": "en_US.UTF-8"})  # page.js reads the English page
             self.addCleanup(chrome.wait)
             self.addCleanup(chrome.kill)
         found = {}

@@ -14,6 +14,7 @@ import sqlite3
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -21,9 +22,10 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
 import build_db
@@ -35,6 +37,8 @@ PORT = int(os.environ.get("PORT", 8765))
 # only this computer by default. The lab's attacker VM needs HOST=0.0.0.0 (every network card): then the
 # audit log shows its real address, not 127.0.0.1. Use HTTPS then (README), passwords cross the network.
 HOST = os.environ.get("HOST", "127.0.0.1")
+# a copy of every account, poem and picture each day, next to the project. BACKUPS=/media/usb: there instead. BACKUPS= : none
+BACKUPS = os.environ.get("BACKUPS", str(build_db.ROOT.with_name(build_db.ROOT.name + "-backups")))
 PAGE = 40
 MAX_IDS = 60  # most works one /api/images request may ask for
 FEW = 2  # a search with this many works or less may be a typo ("portait" is on 2)
@@ -54,6 +58,7 @@ API = "https://collectionapi.metmuseum.org/public/collection/v1/objects/{}"
 FILES = {
     "/": ("index.html", "text/html"),
     "/style.css": ("style.css", "text/css"),
+    "/french.js": ("actions/french.js", "text/javascript"),
     "/app.js": ("actions/app.js", "text/javascript"),
     "/zoom.js": ("actions/zoom.js", "text/javascript"),
     "/icon.png": ("icon.png", "image/png"),
@@ -960,7 +965,7 @@ class Handler(BaseHTTPRequestHandler):
                 out["recent"] = arts(users_db.recent_views(uid))
             return out
         if m := re.fullmatch(r"/api/work/(\d{1,9})/poems", u.path):  # everyone's public ones, the newest first
-            return users_db.poems_about([int(m[1])], 20).get(int(m[1]), {"poems": [], "count": 0})
+            return users_db.poems_about([int(m[1])], 20, viewer=uid).get(int(m[1]), {"poems": [], "count": 0})
         if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
             return with_art([users_db.poem(int(m[1]), uid)])[0]
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
@@ -1139,6 +1144,8 @@ class Handler(BaseHTTPRequestHandler):
             f = form()
             return {"id": users_db.add_poem(uid, *poem_form(f))}
         with denials_logged(uid, ip, u.path):  # someone else's collection, picture or poem answers 404
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(like|unlike)", u.path):
+                return {"likes": users_db.like_poem(uid, int(m[1]), m[2] == "like")}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(edit|delete)", u.path):
                 if m[2] == "delete":
                     users_db.delete_poem(uid, int(m[1]))
@@ -1193,9 +1200,30 @@ class Handler(BaseHTTPRequestHandler):
                             f'"{esc(headers.get("Referer"))}" "{esc(headers.get("User-Agent"))}"')
 
 
+def trial():
+    """The whole start of the code on disk, on another port and with a copy of users.db: "import server" alone would miss
+    a mistake at the end of this file, and a refused version mustn't change your data. Returns what went wrong, or ""."""
+    with tempfile.TemporaryDirectory() as folder:  # only yours to read, and gone after it
+        try:
+            check = subprocess.run([sys.executable, "server.py"], cwd=build_db.ROOT, capture_output=True, text=True, timeout=180,
+                                   env={**os.environ, "PORT": "0", "TRIAL": folder})
+        except subprocess.TimeoutExpired:  # met.db takes 30 s to build
+            return "It didn't start in 3 minutes."
+    return "" if check.returncode == 0 else check.stderr or "It stopped without a word."
+
+
+def use_copies(folder):
+    """For trial(): users.db, uploads/, logs/ and a met.db to build are in that folder, not here."""
+    with closing(sqlite3.connect(users_db.DB_PATH)) as con, closing(sqlite3.connect(folder / "users.db")) as copy:
+        con.backup(copy)
+    users_db.DB_PATH, users_db.UPLOADS, users_db.AUDIT_LOG = folder / "users.db", folder / "uploads", folder / "logs" / "auth.log"
+    if not build_db.up_to_date():
+        build_db.DB = folder / "met.db"
+
+
 def restart_when_changed(every=2):
     """The code changed: start again with it, in the same terminal. Not in the middle of an edit (the files must stay
-    still for one round), and not with code that doesn't load: then this version stays up. Logins are in users.db: kept."""
+    still for one round), and not with code that doesn't start: then this version stays up. Logins are in users.db: kept."""
     stamps = lambda: {file.name: file.stat().st_mtime_ns for file in build_db.ROOT.glob("*.py")}
     running = before = stamps()
     while True:
@@ -1205,16 +1233,42 @@ def restart_when_changed(every=2):
         except OSError:  # an editor swaps the file at this moment
             continue
         if now != running and now == before:
-            check = subprocess.run([sys.executable, "-c", "import server"], cwd=build_db.ROOT, capture_output=True, text=True)
-            if check.returncode == 0:
+            problem = trial()
+            if stamps() != now:  # saved again meanwhile: that version needs its own trial
+                before = None
+                continue
+            if not problem:
                 print("The code changed: restarting", flush=True)
                 os.execv(sys.executable, [sys.executable, "-u", *sys.argv])
-            print("The code changed but doesn't load, so the version before stays up:\n" + check.stderr, file=sys.stderr, flush=True)
+            print("The code changed but doesn't start, so the version before stays up:\n" + problem, file=sys.stderr, flush=True)
             running = now  # said once, until the next change
         before = now
 
 
+def backup_every_day():
+    """Looks every hour, so a computer that sleeps at night gets its backup too, and a USB stick may be plugged in later."""
+    said = None
+    while True:
+        try:
+            if "BACKUPS" not in os.environ:  # a folder you chose isn't made: its disk may not be plugged in
+                os.makedirs(BACKUPS, mode=0o700, exist_ok=True)
+            if made := users_db.daily_backup(BACKUPS):
+                print(f"Backup made: {made}", flush=True)
+                if "BACKUPS" in os.environ and users_db.on_this_disk(BACKUPS):
+                    print("Careful: that folder is on the same disk as the site. Is the USB stick plugged in?", flush=True)
+            said = None
+        except Exception as e:  # never the end of the site, nor of the backups to come
+            if str(e) != said:  # once, not every hour
+                said = str(e)
+                with suppress(OSError):  # a full disk: even saying it fails
+                    print(f"No backup made. {e}", file=sys.stderr, flush=True)
+                    users_db.audit("backup_failed", None, "server", reason=said)
+        time.sleep(3600)
+
+
 if __name__ == "__main__":
+    if "TRIAL" in os.environ:
+        use_copies(Path(os.environ["TRIAL"]))
     if not build_db.up_to_date():
         print("Building the database (about 30 s, only once)...")
         build_db.build()
@@ -1235,7 +1289,11 @@ if __name__ == "__main__":
     print(f"Open {'https' if HTTPS else 'http'}://{here}:{PORT}   (Ctrl+C to stop)")
     if HOST != "127.0.0.1":
         print(f"Listening on {HOST}: other computers on the network can reach it" + ("" if HTTPS else ", over plain HTTP"))
-    threading.Thread(target=restart_when_changed, daemon=True).start()
+    jobs = [threading.Thread(target=job, daemon=True) for job in (restart_when_changed, *([backup_every_day] if BACKUPS else []))]
+    if "TRIAL" in os.environ:  # it starts: that's all we wanted to know
+        sys.exit()
+    for job in jobs:
+        job.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

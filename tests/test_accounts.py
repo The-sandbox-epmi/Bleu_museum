@@ -13,6 +13,7 @@ import io
 import itertools
 import http.client
 import json
+import os
 import re
 import shutil
 import socket
@@ -220,6 +221,50 @@ class TinyMuseum:
             out.writerows({"Is Public Domain": "True", **work} for work in works)
         with contextlib.redirect_stdout(io.StringIO()):
             server.build_db.build()
+
+
+class Start(TinyMuseum, unittest.TestCase):
+    def test_the_real_thing_starts_and_makes_its_backup(self):
+        """python3 server.py itself: the other tests only import it, and a site that is up restarts with new code by itself."""
+        self.build({"Object ID": 1, "Title": "Wave"})
+        site = server.build_db.DB.parent / "site"
+        site.mkdir()
+        for file in (*server.build_db.ROOT.glob("*.py"), server.build_db.DB):
+            shutil.copy(file, site)
+        with socket.socket() as free:
+            free.bind(("127.0.0.1", 0))
+            port = free.getsockname()[1]
+        env = {name: value for name, value in os.environ.items() if name not in ("HOST", "BACKUPS")}
+        run = subprocess.Popen([sys.executable, "-u", "server.py"], cwd=site, env={**env, "PORT": str(port)},
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.addCleanup(run.stdout.close)
+        self.addCleanup(run.wait)
+        self.addCleanup(run.kill)
+        stop = threading.Timer(40, run.kill)  # never a test that hangs
+        stop.start()
+        self.addCleanup(stop.cancel)
+        said = [run.stdout.readline() for _ in range(2)]
+        self.assertTrue(said[0].startswith("Open http") and said[1].startswith("Backup made: "), said)
+        self.assertEqual(len(list((site.parent / "site-backups").iterdir())), 1)
+        # new code that doesn't start, with its mistake where "import server" can't see it: the version before stays up
+        code = (site / "server.py").read_text(encoding="utf-8")
+        for change, answer in (("    users_db.connect().execute('CREATE TABLE refused (x)')\n    a_name_nobody_knows\n", "The code changed but doesn't start"), ("", "The code changed: restarting")):
+            (site / "server.py").write_text(code.replace("    users_db.init()\n", "    users_db.init()\n" + change) + "\n", encoding="utf-8")
+            line = run.stdout.readline()
+            while line and not line.startswith("The code"):
+                line = run.stdout.readline()
+            self.assertTrue(line.startswith(answer), line)
+            status = None
+            for _ in range(50):  # it takes a moment to come back
+                with contextlib.suppress(OSError, http.client.HTTPException), \
+                        contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as con:
+                    con.request("GET", "/api/me")
+                    status = con.getresponse().status
+                    break
+                time.sleep(.1)
+            self.assertEqual(status, 200)
+            with contextlib.closing(sqlite3.connect(site / "users.db")) as con:  # and it hasn't touched your data
+                self.assertEqual(con.execute("SELECT count(*) FROM sqlite_master WHERE name = 'refused'").fetchone()[0], 0)
 
 
 class Build(TinyMuseum, unittest.TestCase):
@@ -997,7 +1042,7 @@ class KeepAlive(Base):
         # a plain GET keeps the connection for the next one
         con = http.client.HTTPConnection(*httpd.server_address, timeout=5)
         for _ in range(2):
-            con.request("GET", "/")
+            con.request("GET", "/api/me")
             r = con.getresponse()
             r.read()
             self.assertEqual((r.status, r.getheader("Connection")), (200, None))
@@ -1139,6 +1184,29 @@ class ArtistsAndPoems(Base):
             self.assertEqual(near(first, viewer), ["Last", None])
             self.assertEqual(near(last, viewer), [None, "First"])
 
+    def test_likes(self):
+        poem = users_db.add_poem(self.alice, "Sea", "Words")
+        secret = users_db.add_poem(self.alice, "SECRET", "Words", False)
+        path = f"/api/poems/{poem}/"
+        for action, count in (("like", 1), ("like", 1), ("unlike", 0), ("unlike", 0), ("like", 1)):  # twice is once
+            r = FakeRequest(path + action, "POST", b"{}")
+            r.answer(lambda u, _: r.post(u, self.bob))
+            self.assertIn(b'{"likes": %d}' % count, r.wfile.getvalue().replace(b'":', b'": ').replace(b":  ", b": "))
+        self.assertRefused(400, users_db.like_poem, self.alice, poem, True)
+        for hidden in (secret, 999):
+            self.assertRefused(404, users_db.like_poem, self.bob, hidden, True)
+        for viewer, liked in ((self.bob, 1), (self.alice, 0), (None, 0)):
+            seen = users_db.poem(poem, viewer)
+            self.assertEqual((seen["likes"], seen["liked"]), (1, liked))
+        liked = lambda: [p["title"] for p in users_db.profile("bob", self.bob)["liked"]]
+        self.assertEqual(liked(), ["Sea"])
+        self.assertNotIn("liked", users_db.profile("bob", self.alice))  # nobody else sees what bob likes
+        self.assertEqual(len(users_db.export_data(self.bob)["liked_poems"]), 1)
+        users_db.edit_poem(self.alice, poem, "Sea", "Words", False, None)  # private now: gone from bob's list too
+        self.assertEqual(liked(), [])
+        users_db.delete_poem(self.alice, poem)
+        self.assertEqual(users_db.export_data(self.bob)["liked_poems"], [])
+
     def test_artists_in_your_order(self):
         for name in ("Monet", "Hokusai", "Degas"):
             users_db.add_artist(self.alice, name)
@@ -1208,12 +1276,45 @@ class Backup(Base):
             self.assertEqual([f.name for f in (made / "uploads").iterdir()], [f.name for f in users_db.UPLOADS.iterdir()])
             with mock.patch.object(users_db, "DB_PATH", made / "users.db"):
                 self.assertEqual(users_db.profile("alice", self.alice)["poems"][0]["title"], "Blue")
-            with mock.patch.object(users_db.shutil, "copy2", side_effect=OSError("disk full")), self.assertRaises(OSError):
+            photo = next((made / "uploads").iterdir()).name  # the next backup has it too, and no second copy
+            old = made.rename(folder / "bleu-museum-2026-02-01-120000")
+            made = users_db.backup(folder)
+            self.assertEqual((made / "uploads" / photo).stat().st_ino, (old / "uploads" / photo).stat().st_ino)
+            (made / "uploads" / photo).write_bytes(b"")  # damaged there: the next backup has the good one
+            made = made.rename(folder / "bleu-museum-2026-02-02-120000")
+            with mock.patch.object(Path, "chmod", side_effect=PermissionError("a USB stick")):
+                made = users_db.backup(folder)
+            self.assertEqual((made / "uploads" / photo).read_bytes(), (users_db.UPLOADS / photo).read_bytes())
+            left = sorted(d.name for d in folder.iterdir())
+            with mock.patch.object(users_db.shutil, "copyfile", side_effect=OSError("disk full")), \
+                    mock.patch.object(users_db.os, "link", side_effect=OSError("no links here")), self.assertRaises(OSError):
                 users_db.backup(folder)
             self.assertEqual(sorted(d.name for d in folder.iterdir()), left)  # a failed one leaves nothing, and deletes nothing
             self.assertRefused(404, users_db.backup, folder / "not plugged in")
             for inside in (users_db.ROOT, users_db.ROOT / "tests"):
                 self.assertRefused(400, users_db.backup, inside)
+
+
+    def test_a_backup_a_day(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            first = users_db.daily_backup(folder)
+            self.assertIsNone(users_db.daily_backup(folder))
+            stale = folder / "bleu-museum-2026-01-01-000000.partial"
+            stale.mkdir()
+            yesterday = time.time() - 90000
+            for old in (first, stale):
+                os.utime(old, (yesterday, yesterday))
+            first = first.rename(folder / "bleu-museum-2026-01-01-120000")
+            with mock.patch.object(users_db, "MIN_FREE", 10**18):
+                self.assertRefused(507, users_db.daily_backup, folder)
+            second = users_db.daily_backup(folder)
+            self.assertEqual(sorted(folder.iterdir()), [first, second])  # and the one stopped halfway is gone
+            self.assertRefused(404, users_db.daily_backup, folder / "not plugged in")
+            next_year = time.time() + 3e7  # the clock was wrong that day
+            second = second.rename(folder / "bleu-museum-2026-01-02-120000")
+            os.utime(second, (next_year, next_year))
+            self.assertIsNotNone(users_db.daily_backup(folder))
 
 
 class People(Base):

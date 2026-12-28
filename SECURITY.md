@@ -122,7 +122,8 @@ Wazuh agent (`ossec.conf`), with the real path:
 | `recovery_codes_renewed`, `recovery_codes_failed` | new recovery codes made (the old ones stop working), or a try with the wrong password or app code |
 | `mfa_failed` | the password was right but the code wasn't: **someone has the password** |
 | `admin_reset_2fa`, `admin_reset_password`, `admin_reset_sessions` | done from the server's console (`ip`: console): a locked-out user, or (`sessions`) throwing an attacker out of a taken-over account. Unexpected ones = someone has the server |
-| `backup_made` | a copy of every account, poem and picture was made from the console (`folder`: where). One you didn't make: someone on this computer has the whole database |
+| `backup_made` | a copy of every account, poem and picture was made (`folder`: where). `ip` = `server`: the one of each day. `ip` = `console`: made by hand; if it wasn't you, someone on this computer has the whole database |
+| `backup_failed` | the backup of the day wasn't made (`reason`: a full disk, a USB stick that isn't there). It tries again every hour |
 | `too_many_connections` | one address tried to hold more than 32 connections: a slowloris or a flood |
 | `data_exported` | the user downloaded their data. Normal once in a while; right after a login from a new IP, it looks like a stolen session grabbing everything |
 | `upload_rejected` | a file that isn't a JPEG or PNG, or is too big, or a disk with less than 5 GB left (`reason`: someone may be filling it). `head` = its first 8 bytes in hex: `3c3f706870` is `<?php`, `3c68746d6c` is `<html` |

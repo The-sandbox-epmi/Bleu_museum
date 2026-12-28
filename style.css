@@ -65,9 +65,68 @@ a {
 
 /* ========== 0. NAME OF THE GALLERY ========== */
 #brand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   padding: clamp(14px, 1.75vw, 22px) var(--side);
   background: var(--blue);
   color: #fff;
+}
+
+:lang(fr) {
+  --drop: "Déposez pour ajouter à cette collection";
+}
+
+/* easy reading and the other language, at the end of the name's line */
+#reading {
+  display: flex;
+  flex: none;
+  gap: 4px;
+  margin-right: -12px;  /* the letters line up with the page's edge, not the button around them */
+}
+
+#reading button {
+  min-width: 44px;
+  padding-inline: 8px;
+  color: #fff;
+  text-decoration: none;
+  font-size: .9375rem;
+}
+
+#reading #easy {
+  font-size: 1.0625rem;
+  font-weight: 600;
+}
+
+#reading #easy[aria-pressed=true] {
+  color: var(--blue);
+  background: #fff;
+}
+
+/* ---------- EASY READING (the Aa button): one plain font, bigger, with air between letters, words and lines ---------- */
+html.easy {
+  --serif: Inter, -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  font-size: 118.75%;
+}
+
+.easy body {
+  letter-spacing: .02em;
+  word-spacing: .08em;
+  line-height: 1.6;
+}
+
+html.easy .verses {
+  font-size: 1.125rem;  /* plain letters look bigger than the book's */
+  line-height: 1.75;
+}
+
+html.easy #brand h1 {
+  font-size: clamp(1.5rem, 4vw, 2.5rem);
+}
+
+.easy .soft {
+  color: var(--text);  /* small grey words are the hardest ones */
 }
 
 #brand h1 {
@@ -263,12 +322,12 @@ header button svg {
 }
 
 header select {
-  max-width: 200px;
+  max-width: 12.5rem;  /* rem: wider with bigger text */
 }
 
 /* its width once app.js has added the departments: without it, everything beside it jumped at each start */
 #department {
-  width: clamp(161px, 100vw - 214px, 200px);  /* on a phone the next menu shows its edge: the row slides */
+  width: clamp(10.0625rem, 100vw - 214px, 12.5rem);  /* on a phone the next menu shows its edge: the row slides */
   padding-right: 32px;
 }
 
@@ -861,6 +920,12 @@ aside {
   box-shadow: inset .5px 0 var(--hair);
 }
 
+@media (max-width: 340px) {
+  :lang(fr) #play {
+    font-size: 0;  /* its icon alone, or Close goes to a line of its own. A screen reader still says it */
+  }
+}
+
 #play[aria-pressed=true] .when-off,
 #play[aria-pressed=false] .when-on {
   display: none;
@@ -978,6 +1043,7 @@ summary::-webkit-details-marker {
 
 summary::before {
   content: "";
+  flex: none;  /* a long title would squash it */
   width: 7px;
   height: 7px;
   margin-right: 2px;
@@ -1023,7 +1089,12 @@ summary::before {
 }
 
 .session-list li {
+  flex-wrap: wrap;  /* very big text: what's at the end goes under it */
   min-height: 48px;
+}
+
+.session-list li > span:first-child {
+  flex: 1 1 9rem;
 }
 
 .session-list li:last-child {
@@ -2438,6 +2509,7 @@ section > .stack {
 
 .poem summary {
   min-height: 44px;
+  padding-block: 6px;  /* a title on two lines keeps its distance too */
   font: 600 1.625rem/1.2 var(--serif);
   overflow-wrap: anywhere;
   cursor: pointer;
@@ -2460,6 +2532,7 @@ section > .stack {
 
 .poem-tools {
   display: flex;
+  flex-wrap: wrap;  /* very big text */
   gap: 20px;
 }
 
@@ -2488,11 +2561,13 @@ section > .stack {
 
 /* the main button, and Cancel beside it */
 .poem-form {
-  grid-template-columns: auto minmax(0, 1fr);
+  display: flex;
+  flex-wrap: wrap;  /* or under it: very big text */
 }
 
 .poem-form > :not(button) {
-  grid-column: 1 / -1;
+  flex: 0 0 100%;
+  min-width: 0;
 }
 
 /* the work a poem is about */
@@ -2643,6 +2718,62 @@ section > .stack {
   margin: auto 0;
   width: 18px;
   height: 18px;
+}
+
+/* the heart, and how many like it: words, not a filled button */
+.like,
+.like[aria-pressed=true] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 44px;
+  padding: 0 4px;
+  color: var(--text-soft);
+  font-size: .9375rem;
+  background: none;
+}
+
+.like svg {
+  margin: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linejoin: round;
+}
+
+.like[aria-pressed=true] {
+  color: var(--blue);
+}
+
+.like[aria-pressed=true] svg {
+  fill: currentColor;
+}
+
+.poem .like {
+  order: 1;  /* at the end of the line, away from Delete */
+  margin: -4px 0 -4px auto;
+}
+
+#work-poems .by {
+  display: flex;
+  align-items: center;
+  gap: .3em;
+}
+
+#work-poems .like {
+  margin: -12px -4px -12px auto;
+}
+
+/* the poems you like, on your profile: white like the other cards there */
+#account .poem-link {
+  max-width: 100%;
+  height: auto;
+  min-height: 72px;
+  background: #fff;
+}
+
+#account .poem-link .soft {
+  font: 400 .8125rem/1.4 -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
 }
 
 .poem-page .listen {
@@ -2800,7 +2931,7 @@ button.quiet.add,
 
 /* a file held over the page: let go anywhere */
 #account-body.dropping::after {
-  content: "Drop to add to this collection";
+  content: var(--drop, "Drop to add to this collection");
   position: fixed;
   z-index: 2;
   inset: 12px;

@@ -13,7 +13,7 @@ import threading
 import time
 import unicodedata
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -49,6 +49,9 @@ VIEW_WEIGHT = 1     # you opened it (counted up to 3 times)
 HIDE_WEIGHT = 1     # you said "not interested": pushes its artist/tags away (less than a save)
 HALF_LIFE = 30      # days: a save from a month ago counts half as much as one from today
 MAX_VIEWS = 500     # only the most recent views are kept
+# for a SELECT from poems m: how many like it, and does this viewer (or None)? Who they are is never sent
+LIKES = """(SELECT count(*) FROM poem_likes WHERE poem_id = m.id) AS likes,
+           EXISTS (SELECT 1 FROM poem_likes WHERE poem_id = m.id AND user_id = ?) AS liked"""
 # first bytes of a real JPEG / PNG file: we trust these, not the file name
 KINDS = {b"\xff\xd8\xff": ".jpg", b"\x89PNG\r\n\x1a\n": ".png"}
 
@@ -151,6 +154,13 @@ CREATE TABLE IF NOT EXISTS poems (
     kind    TEXT NOT NULL DEFAULT 'free'  -- one of POEM_KINDS
 );
 CREATE INDEX IF NOT EXISTS poems_user ON poems(user_id);
+CREATE TABLE IF NOT EXISTS poem_likes (
+    poem_id INTEGER NOT NULL REFERENCES poems(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    added   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (poem_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS likes_user ON poem_likes(user_id);
 """
 
 def connect():
@@ -696,8 +706,12 @@ def profile(username, viewer):
             c["cover_pic"] = value if kind == "pic" else None
         out["artists"] = artists_of(con, p["id"])
         out["poems"] = [dict(r) for r in con.execute(
-            "SELECT id, title, body, public, art_id, kind FROM poems WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC",
-            (p["id"], mine))]
+            f"SELECT id, title, body, public, art_id, kind, {LIKES} FROM poems m WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC",
+            (viewer, p["id"], mine))]
+        if mine:  # only you see what you like
+            out["liked"] = [dict(r) for r in con.execute("""SELECT m.id, m.title, m.kind, w.display_name
+                FROM poem_likes l JOIN poems m ON m.id = l.poem_id JOIN profiles w ON w.user_id = m.user_id
+                WHERE l.user_id = ? AND m.public = 1 ORDER BY l.rowid DESC""", (viewer,))]
     del out["id"]
     out["mine"] = mine
     return out
@@ -739,6 +753,8 @@ def export_data(uid):
             "collections": collections,
             "favorite_artists": rows("SELECT name, added FROM favorite_artists WHERE user_id = ? ORDER BY rowid"),
             "poems": rows("SELECT title, body, kind, public, art_id, created FROM poems WHERE user_id = ? ORDER BY id"),
+            "liked_poems": rows("""SELECT l.poem_id, CASE WHEN m.public THEN m.title END AS title, l.added  -- private now: its title too
+                                   FROM poem_likes l JOIN poems m ON m.id = l.poem_id WHERE l.user_id = ? ORDER BY l.rowid"""),
             "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
             "not_interested": rows("SELECT art_id, added FROM hidden WHERE user_id = ? ORDER BY added DESC"),
             "security_events": activity(uid, limit=1000),  # the audit log keeps your IPs too: that's your data
@@ -824,9 +840,9 @@ def poem_fields(title, body, public, art_id, kind):
 def poem(poem_id, viewer):
     """One poem and who wrote it. A private one is only for its writer."""
     with closing(connect()) as con:
-        row = con.execute("""SELECT m.id, m.title, m.body, m.public, m.art_id, m.kind, m.user_id = ? AS mine, u.username, p.display_name
+        row = con.execute(f"""SELECT m.id, m.title, m.body, m.public, m.art_id, m.kind, m.user_id = ? AS mine, u.username, p.display_name, {LIKES}
                              FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
-                             WHERE m.id = ? AND (m.public = 1 OR m.user_id = ?)""", (viewer or 0, poem_id, viewer or 0)).fetchone()
+                             WHERE m.id = ? AND (m.public = 1 OR m.user_id = ?)""", (viewer or 0, viewer, poem_id, viewer or 0)).fetchone()
         if not row:
             raise Bad(404, "No such poem")
         out = dict(row)
@@ -837,18 +853,18 @@ def poem(poem_id, viewer):
     return out
 
 
-def poems_about(art_ids, each=1, kind=""):
+def poems_about(art_ids, each=1, kind="", viewer=None):
     """{art id: {"poems": its newest public poems, "count": how many it has}}, for the works that have one.
     kind = only that type."""
     with closing(connect()) as con:
         rows = con.execute(f"""SELECT * FROM (
-                                 SELECT m.id, m.title, m.body, m.kind, m.art_id, u.username, p.display_name,
+                                 SELECT m.id, m.title, m.body, m.kind, m.art_id, u.username, p.display_name, {LIKES},
                                         count(*) OVER (PARTITION BY m.art_id) AS n,
                                         row_number() OVER (PARTITION BY m.art_id ORDER BY m.id DESC) AS place
                                  FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
                                  WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))})
                                        AND (? = '' OR m.kind = ?))
-                               WHERE place <= ? ORDER BY place""", (*art_ids, kind, kind, each)).fetchall()
+                               WHERE place <= ? ORDER BY place""", (viewer, *art_ids, kind, kind, each)).fetchall()
     out = {}
     for row in map(dict, rows):
         del row["place"]
@@ -886,6 +902,22 @@ def delete_poem(uid, poem_id):
     with closing(connect()) as con, con:
         if not con.execute("DELETE FROM poems WHERE id = ? AND user_id = ?", (poem_id, uid)).rowcount:
             raise Bad(404, "No such poem")
+
+
+def like_poem(uid, poem_id, on):
+    """Like it, or not any more. Returns how many like it now. Your own: no. A private one: it doesn't exist for you."""
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # it can't be deleted or made private in between
+        row = con.execute("SELECT user_id FROM poems WHERE id = ? AND (public = 1 OR user_id = ?)", (poem_id, uid)).fetchone()
+        if not row:
+            raise Bad(404, "No such poem")
+        if row["user_id"] == uid:
+            raise Bad(400, "You can't like your own poem")
+        if on:
+            con.execute("INSERT OR IGNORE INTO poem_likes (poem_id, user_id) VALUES (?, ?)", (poem_id, uid))
+        else:
+            con.execute("DELETE FROM poem_likes WHERE poem_id = ? AND user_id = ?", (poem_id, uid))
+        return con.execute("SELECT count(*) FROM poem_likes WHERE poem_id = ?", (poem_id,)).fetchone()[0]
 
 
 def save_upload(data):
@@ -1226,9 +1258,14 @@ def admin_reset(username, what, new_password=None):
     audit(f"admin_reset_{what}", username, "console")
 
 
-def backup(folder):
+def backups_in(folder):
+    """The finished ones, the oldest first."""
+    return sorted(d for d in Path(folder).iterdir() if re.fullmatch(r"bleu-museum-\d{4}-\d\d-\d\d-\d{6}", d.name))
+
+
+def backup(folder, by="console"):
     """A copy of users.db and uploads/ in a new folder there, safe while the site runs. Returns its path.
-    shortcut: every backup has all the pictures again; hard links to the one before when uploads/ gets big."""
+    A picture never changes, so one that is in the backup before is linked, not copied: it takes no more room."""
     folder = Path(folder)
     if not folder.is_dir():  # never made here: it may be a disk that isn't plugged in, and the copy would land on this one
         raise Bad(404, f"No such folder: {folder}")
@@ -1236,28 +1273,53 @@ def backup(folder):
         raise Bad(400, "Choose a folder outside the project: git could publish this one")
     new = folder / f"bleu-museum-{datetime.now():%Y-%m-%d-%H%M%S}"
     half = new.with_name(new.name + ".partial")  # stopped halfway, it never looks like a good one
+    for left in folder.glob("bleu-museum-*.partial"):  # the computer went off in the middle of one
+        if time.time() - left.stat().st_mtime > 3600:
+            shutil.rmtree(left, ignore_errors=True)
+    before = backups_in(folder)[-1:]
     half.mkdir(mode=0o700)  # it has the two-step keys and the private pictures, like the originals
     try:
         with closing(connect()) as con, closing(sqlite3.connect(half / "users.db")) as copy:
             con.backup(copy)
             if copy.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise Bad(500, "users.db is damaged: the backups before are kept")
-        (half / "users.db").chmod(0o600)
+        with suppress(OSError):  # most USB sticks (FAT, exFAT) have no permissions at all
+            (half / "users.db").chmod(0o600)
         (half / "uploads").mkdir(mode=0o700)
         for file in UPLOADS.iterdir():
             try:
-                shutil.copy2(file, half / "uploads")
+                last = before[0] / "uploads" / file.name
+                if last.stat().st_size == file.stat().st_size:  # else it was damaged there: a good copy, not the bad one for ever
+                    os.link(last, half / "uploads" / file.name)
+                    continue
+            except (IndexError, OSError):  # the first backup, a new picture, or a USB stick without links
+                pass
+            try:
+                shutil.copyfile(file, half / "uploads" / file.name)
             except FileNotFoundError:  # deleted by its owner just now
                 pass
         half.rename(new)
     except BaseException:
         shutil.rmtree(half, ignore_errors=True)
         raise
-    done = sorted(d for d in folder.iterdir() if re.fullmatch(r"bleu-museum-\d{4}-\d\d-\d\d-\d{6}", d.name))
-    for old in done[:-KEEP_BACKUPS]:
-        shutil.rmtree(old)
-    audit("backup_made", None, "console", folder=str(new))
+    for old in backups_in(folder)[:-KEEP_BACKUPS]:
+        shutil.rmtree(old, ignore_errors=True)  # the new one is good, whatever happens to this one
+    audit("backup_made", None, by, folder=str(new))
     return new
+
+
+def on_this_disk(folder):
+    return Path(folder).is_dir() and Path(folder).stat().st_dev == DB_PATH.stat().st_dev
+
+
+def daily_backup(folder):
+    """A backup, if the last one there is a day old. Returns its path, or None."""
+    done = backups_in(folder) if Path(folder).is_dir() else []
+    if done and abs(time.time() - done[-1].stat().st_mtime) < 86400:  # abs: one from "next year" (a wrong clock) doesn't count
+        return None
+    if on_this_disk(folder) and shutil.disk_usage(folder).free < MIN_FREE:
+        raise Bad(507, "Less than 5 GB free on this disk")  # the site needs the rest
+    return backup(folder, "server")
 
 
 if __name__ == "__main__":

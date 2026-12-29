@@ -31,7 +31,7 @@ from urllib.parse import parse_qs, quote, urlparse
 import build_db
 import users_db
 from explain import NOBODY, explain
-from french import in_english
+from french import in_english, phrases_in_english
 
 PORT = int(os.environ.get("PORT", 8765))
 # only this computer by default. The lab's attacker VM needs HOST=0.0.0.0 (every network card): then the
@@ -45,6 +45,12 @@ FEW = 2  # a search with this many works or less may be a typo ("portait" is on 
 # words that say nothing about the art: "the cat" is a search for cat (alone, "a" still searches for a)
 LITTLE_WORDS = set("the a an of and in on to with by for from at s le la les l un une du des de d et en au aux avec dans sur".split())
 ALSO = {"african": "africa", "armour": "armor", "jewellery": "jewelry", "colour": "color", "grey": "gray"}  # as the Met says it
+# "ancient greece", "suit of armor": hardly any work has these words, so where the Met keeps them (or the words)
+KEPT_IN = {r"\b((ancient )?gree(ce|k) and rom(e|an)|grece et rome)\b": 'department : "greek and roman"',
+           r"\b(ancient gree(ce|ks?)|grece a(ntique|ncienne))\b": 'department : "greek and roman" AND culture : greek',
+           r"\b(ancient rom(e|ans?)|rome antique)\b": 'department : "greek and roman" AND culture : roman',
+           r"\b(ancient egypt(ians?)?|egypte a(ntique|ncienne))\b": 'department : egyptian',
+           r"\bsuits? of armou?r\b": 'department : "arms and armor" AND title : armor'}
 MAX_WORDS = 10  # most words one search looks for: more than anyone types. 200 cost the server 3 s
 # the feed doesn't look at the department: a taste for "Prints" isn't one for all of Drawings and Prints
 ABOUT_THE_ART = "{title artist culture medium kind classification tags}"
@@ -153,11 +159,20 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None)
     get = lambda k: param(p, k)
     where, args, source = [], [], "art"
     start, end, text = century_of(get("q").lower())
+    if (english := phrases_in_english(plain(text))) != plain(text).replace("\u2019", "'"):
+        text = english
+    kept_in = []
+    for named, query in KEPT_IN.items():
+        if found := re.search(named, plain(text)):
+            text = re.sub(named, " ", plain(text))
+            typed = " AND ".join(f'"{w}"*' for w in words_of(found[0]))
+            kept_in.append(f"({query}) OR ({typed})")  # a print of "Ancient Rome" is kept elsewhere
     words = words_of(text)
     # "cats" finds "cat" too, "armour" finds "armor", and "épée" finds swords
     also = lambda w: "".join(f' OR "{other}"' for other in (singular(w), ALSO.get(w),
                                                             *(form for e in in_english(plain(w)) for form in (e, e + "s"))) if other)
     fts = [" AND ".join(f'("{w}"*{also(w)})' for w in words)] if words else []
+    fts += kept_in
     if match:
         fts.append(match)
     if fts:  # one MATCH per query: the typed words AND the feed's taste
@@ -203,8 +218,11 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None)
         order = "bm25(fts, 8, 8, 3, 1, 3, 1, 2, .5, 2) - highlight * 4, art.id"
         if words and not match:
             # whole words first: "cat" also finds Catherine and catalogues, but cats (or a cat) go before them
-            order = "art.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?), " + order
+            # and the masterpieces before the rest
+            order = "art.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?), highlight DESC, " + order
             order_args = [" AND ".join(f'("{w}" OR "{w}s"{also(w)})' for w in words)]
+    elif sort == "best" and kept_in:  # all as good as each other, except the masterpieces
+        order, order_args = "highlight DESC, (art.id * ?) % 999983, art.id", [max(1, num(p, "seed"))]
     else:  # shuffle: same seed = same order, so paging works
         order, order_args = "(art.id * ?) % 999983, art.id", [max(1, num(p, "seed"))]
 

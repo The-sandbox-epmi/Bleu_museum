@@ -418,11 +418,15 @@ header option {
     display: none;  /* ours is in the background */
   }
 
+  html:has(select:open) {
+    scroll-padding-top: 0;  /* it's for cards under the bar: an open list isn't one, and the page jumped to make room for it */
+  }
+
   ::picker(select) {
     margin-block: 6px;
     max-width: min(24rem, 100vw - 2 * var(--side));  /* a long name of a collection: on more lines */
     padding: 6px;
-    max-height: min(26rem, 100% - 12px);  /* the room there is, less the margins: a phone held sideways has little */
+    max-height: min(26rem, 100% - 12px, 100dvh - 12px);  /* the room there is, less the margins: a phone held sideways has little */
     border: 0;
     border-radius: 16px;
     background: #fff;
@@ -1409,9 +1413,19 @@ button.quiet.row:active {
   margin: 0;
 }
 
-/* only the buttons, the title and the maker */
-.slideshow aside > :not(.buttons, #work-title, #work-maker) {
+/* only the buttons, the title, the maker, and Listen */
+.slideshow aside > :not(.buttons, #work-title, #work-maker, #work-actions),
+.slideshow #work-actions:not(:has(#listen:not([hidden]))),
+.slideshow #work-actions > :not(#listen) {
   display: none;
+}
+
+.slideshow #work-actions #listen {
+  flex: none;
+  flex-direction: row;
+  gap: 8px;
+  min-height: 44px;
+  padding: 8px 16px;
 }
 
 /* ========== SMALL SCREENS ========== */
@@ -2508,8 +2522,12 @@ dd.chips {
   font-weight: 600;
 }
 
+.artists.folded > :nth-child(n + 16) {
+  display: none;
+}
+
 #account :is(h3, section) {
-  scroll-margin-top: 24px;
+  scroll-margin-top: 72px;  /* "Edit" beside it: not under the ✕ */
 }
 
 .profile-actions {
@@ -3021,12 +3039,13 @@ section > .stack {
 }
 
 /* the main button, and Cancel beside it */
-.poem-form {
+.poem-form,
+.can-close {
   display: flex;
   flex-wrap: wrap;  /* or under it: very big text */
 }
 
-.poem-form > :not(button) {
+:is(.poem-form, .can-close) > :not(button) {
   flex: 0 0 100%;
   min-width: 0;
 }
@@ -3120,12 +3139,12 @@ section > .stack {
   width: fit-content;
   max-width: 100%;
   margin: 28px auto 40px;
-  font-size: 1.5rem;
+  font-size: clamp(1.25rem, .5rem + 3.4vw, 1.5rem);  /* a phone: a line of 8 syllables fits */
 }
 
 /* the smallest poems: each line in the middle */
 .poem-page :is(.haiku, .tanka, .cinquain) {
-  font-size: 1.75rem;
+  font-size: clamp(1.25rem, .5rem + 3.8vw, 1.75rem);
   text-align: center;
 }
 
@@ -3814,6 +3833,10 @@ button.quiet.add,
 .card-poem b {
   margin: 2px 0 10px;
   font-size: 1.5rem;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;  /* 100 letters may be more lines than the poem */
 }
 
 #grid .card-poem .by {

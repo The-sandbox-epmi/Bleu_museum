@@ -573,7 +573,7 @@ def where(culture, department):
     first, *rest = culture.split(", ")
     if first in ADJECTIVES:
         rest = [r for r in rest if r not in ADJECTIVES or r in REGIONS]
-        if any(re.search(r"market|probabl|possibl|\?|fabric|mount| or |[a-z]$(?<=ern)", r) for r in rest):
+        if rest and re.match("(in|after|for|by|made) ", rest[0]) or any(re.search(r"market|probabl|possibl|\?|fabric|mount| or |[a-z]$(?<=ern)", r) for r in rest):
             return "", f"({culture.replace(' (', ', ').replace(')', '')})"
         return first, "from " + ", ".join(REGIONS.get(r, r) for r in rest) if rest else ""
     if PLACES.match(culture) and not re.search(r"\?|;| or |market", culture):
@@ -592,7 +592,9 @@ def explain(work):
     name, several = thing(work)
     before, after = where(culture, department)
     words = f"{before} {name}".strip()
-    article = "" if several or NO_ARTICLE.fullmatch(name) else \
+    if m := re.match("one of (a |the )?(pair|set) of ", name):  # "one of a pair of German pistols", not "a German one of"
+        words = f"{m[0]}{before} {name[m.end():]}".replace("  ", " ")
+    article = "" if several or NO_ARTICLE.fullmatch(name) or words.startswith("one of ") else \
         "an " if re.match(r"[aeiouéāō]|x-ray|heir|hour", words, re.I) and not re.match("eu|ew|uni|us|one|ute", words, re.I) else "a "
     makers = [re.sub(r"\s*[(\[][^)\]]*[)\]]", "", m.split("\u3000")[0]).strip(" .") for m in work["makers"]]
     makers = [m for m in makers if m and not NOBODY.match(m) and "century" not in m]

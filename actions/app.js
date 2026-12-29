@@ -211,7 +211,7 @@ function makeWall(grid) {
   // How many columns fit now. Gives their width.
   function countColumns() {
     const style = getComputedStyle(grid);
-    const gap = parseFloat(style.columnGap);
+    const gap = parseFloat(style.columnGap) || 0;  // "normal" while style.css is on its way: Safari can start us before it
     const room = grid.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) + gap;
     // a collection on a phone: two in a row (8.5rem: with very big letters, one)
     const least = grid !== $('grid') && room < 2 * COLUMN_MIN ? 8.5 * parseFloat(getComputedStyle(document.documentElement).fontSize) : COLUMN_MIN;
@@ -450,14 +450,6 @@ async function loadMore() {
   try {
     const page = await getJSON(searchURL(), searchAbort.signal);
     if (isOld()) return;
-    if (offset === 0 && page.wider?.hl && widening === 'may' && $('search').value.trim()) {  // not among the highlights: look everywhere
-      widening = 'did';
-      $('highlights').ariaPressed = 'false';
-      toast(page.wider.hl === 1 ? t('Nothing among the highlights: here is the only work with it')
-        : t`Nothing among the highlights: here are all ${page.wider.hl.toLocaleString(LOCALE)} works with it`);
-      return newSearch();
-    }
-
     if (offset === 0) clearGrid();  // first page of a new search: now swap the old results out
     total = page.total;
     offset += page.page;
@@ -470,7 +462,7 @@ async function loadMore() {
     const learning = $('sort').value === 'foryou' && !page.taste && !$('search').value.trim();  // nothing to learn from yet
     $('count').textContent = page.taste ? t`For you · because you like ${page.taste.slice(0, 5).join(', ')}`
       : learning ? ''  // explainFeed() says it, where everyone sees it
-        : plural(total, 'work');
+        : plural(total, 'work') + (widening === 'did' && $('sort').value === 'best' && works[0]?.highlight ? t(' · highlights first') : '');
     if (learning && offset === page.page) explainFeed();
     showEnd(page.meant, page.wider, page.withheld);
   } catch {
@@ -601,11 +593,15 @@ function loadIfNearBottom() {
 }
 
 // Search again. The old results stay (dimmed) until the new ones arrive: no blank flash.
+// A search looks everywhere, the highlights first (search() in server.py). Without one, the wall is the highlights
 let widening = 'may';  // 'did' = we turned "Highlights only" off ourselves, 'no' = you chose. Until the search is cleared
 function newSearch() {
   if (!$('search').value.trim()) {
-    if (widening === 'did') $('highlights').ariaPressed = 'true';
+    if (widening === 'did' && !/^(foryou|poems)/.test($('sort').value)) $('highlights').ariaPressed = 'true';
     widening = 'may';
+  } else if (widening !== 'no' && isOn($('highlights'))) {
+    widening = 'did';
+    $('highlights').ariaPressed = 'false';
   }
   rememberSearch();
   searchNumber++;
@@ -614,6 +610,7 @@ function newSearch() {
   loading = false;
   clearTimeout(retryTimer);    // the old search's retry isn't needed either
   retryTimer = null;
+  if ($('viewer').open) viewing ||= works;  // a work opened just before its search began: it keeps its neighbours
   works = [];
   offset = 0;
   total = 0;
@@ -629,7 +626,7 @@ function rememberSearch() {
   if ($('department').value) params.set('dept', $('department').value);
   if ($('era').value) params.set('era', $('era').value);
   if ($('sort').value !== 'best') params.set('sort', $('sort').value);
-  if (!isOn($('highlights'))) params.set('hl', '0');
+  if (isOn($('highlights')) === params.has('q')) params.set('hl', params.has('q') ? '1' : '0');  // off is the usual with a search, on without
   const query = params.toString();
   history.replaceState(history.state, '', (query ? '?' + query : location.pathname) + location.hash);
   searchShown = location.search;
@@ -667,7 +664,9 @@ function readSearch() {
   choose($('department'), params.get('dept') || '');
   choose($('era'), params.get('era') || '');
   choose($('sort'), params.get('sort') || 'best');
-  $('highlights').ariaPressed = params.get('hl') === '0' ? 'false' : 'true';
+  const asked = $('search').value.trim();
+  $('highlights').ariaPressed = String(params.has('hl') ? params.get('hl') !== '0' : !asked);
+  widening = !asked ? 'may' : isOn($('highlights')) ? 'no' : 'did';
   showChosen();
   searchShown = location.search;
 }
@@ -811,7 +810,10 @@ function showText(work) {
   $('work-reason').textContent = fromServer(work.reason || '');  // feed: why it's here
   $('work-about').textContent = (work.about || '').replace(/–/g, '–\u2060');  // a paragraph that explains it (explain.py)
   hush();
+  const atListen = document.activeElement === $('listen');
   $('listen').hidden = !work.about || !window.speechSynthesis;
+  if (atListen && $('listen').hidden) $('play').focus({ preventScroll: true });  // a hidden button loses the keyboard
+  if (guide && !$('listen').hidden) readWork();
   $('write').hidden = Boolean(work.isPicture);
   showWorkPoems(work);
   $('met-link').href = 'https://www.metmuseum.org/art/collection/search/' + work.id;
@@ -839,6 +841,7 @@ function showText(work) {
 }
 
 // Out loud, in the browser's own voice: easier than reading, for some of us
+let guide = false;  // an audio guide: Listen in the slideshow reads every work, until you press Stop
 let speaking = null;  // { button, parts, lang, secret, at: the part being read, round: null when paused }
 const listening = { speed: kept('speed') || 1, voices: kept('voices') || {} };  // your choices: also for a browser that keeps nothing
 const player = make('div', 'player');
@@ -851,7 +854,7 @@ function hush() {
   speaking = null;
   speechSynthesis.cancel();
   window.CSS?.highlights?.delete('spoken');
-  button.lastChild.textContent = t('Listen');
+  button.lastChild.textContent = t(guide && button === $('listen') ? 'Stop' : 'Listen');
   if (player.contains(document.activeElement)) button.focus({ preventScroll: true });
   player.remove();
 }
@@ -881,11 +884,20 @@ function naturalVoice(lang, secret) {
 }
 window.speechSynthesis?.getVoices();  // Chrome only starts to load its list when it's asked
 
-// what a voice says for "1853–1890" and "ca. 1830"
+// what a voice says for "1853–1890", "1200–50" (1200 to 1250), "15th–early 16th century", "690 AH/1291 CE" and "ca. 1830"
 function sayable(words, lang) {
-  const to = { en: '$1 to $2', fr: '$1 à $2' }[lang.slice(0, 2)];
+  const to = { en: ' to ', fr: ' à ' }[lang.slice(0, 2)];
   const plain = words.replaceAll('\u2060', '');
-  return to ? plain.replace(/(\d)\s?–\s?(\d)/g, to).replace(/\bca\. ?(?=\d)/g, 'circa ') : plain;
+  if (!to) return plain;
+  return plain
+    .replace(/\b(\d{4})–(\d\d?)\b(?! BCE)/g, (all, from, end) => {
+      const until = from.slice(0, -end.length) + end;
+      return until > from ? `${from}–${until}` : all;  // not "1050–30", nor "1200–30 BCE": those go down
+    })
+    .replace(/(\d)\s?–\s?(?=\d|ca\.)|(\d(?:st|nd|rd|th)|\d0s|CE)–(?=\d|early|mid|late|first|second)/g, (all, digit, word) => (digit || word) + to)
+    .replace(/\bAH\/(?=\d)/g, 'AH, ')
+    .replace(/(\d(?:st|nd|rd|th)|century|BCE)\/(?=\d|early|mid|late)/g, '$1 or ')  // "late 6th/early 5th century"
+    .replace(/\bca\. ?(?=\d)/g, 'circa ');
 }
 
 // parts: [{ text (a text node), index, words }]
@@ -911,10 +923,20 @@ function readOn() {
   const { button, parts, lang, secret, at } = speaking;
   const voice = naturalVoice(lang, secret);
   if (voice === undefined) {
+    guide = false;  // or it would say so at every work
     hush();
     return toast(t('This device has no voice of its own for this language'));
   }
   const round = speaking.round = {};
+  // some voices never start, or never say they're done: well after its time, on to the next sentence
+  const watch = words => {
+    clearTimeout(round.timer);
+    round.timer = setTimeout(() => {
+      if (isOver()) return;
+      if (!round.began || ++speaking.at === parts.length) hush();
+      else readOn();
+    }, 10000 + 200 * words.length / listening.speed);
+  };
   const isOver = () => speaking?.round !== round;  // stopped, paused, or begun again with another voice: its events come late
   if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel();
   round.sentences = parts.slice(at).map(({ text, index, words }, i) => {  // also keeps them from being thrown away before they're read
@@ -932,6 +954,8 @@ function readOn() {
     sentence.onstart = () => {  // follow along with your eyes
       if (isOver()) return;
       speaking.at = at + i;
+      round.began = true;
+      watch(words);
       if (!window.CSS?.highlights) return;
       const range = new Range();
       range.setStart(text, index);
@@ -942,6 +966,7 @@ function readOn() {
   });
   round.sentences.at(-1).onend = () => isOver() || hush();
   for (const sentence of round.sentences) speechSynthesis.speak(sentence);
+  watch('');
   showPlayer();
 }
 
@@ -998,9 +1023,23 @@ function leaveViewer(hash, poem) {
 }
 
 $('listen').onclick = () => {
-  const text = $('work-about').firstChild;
-  readAloud($('listen'), [...text.data.matchAll(/\S.*?[.?!](?= |$)/g)].map(({ 0: words, index }) => ({ text, index, words })));
+  if (guide || speaking) {
+    guide = false;
+    hush();
+    return endGuide();
+  }
+  guide = Boolean(slideTimer);
+  readWork();
 };
+function endGuide() {
+  guide = false;
+  if (!speaking) $('listen').lastChild.textContent = t('Listen');
+}
+function readWork() {
+  const text = $('work-about').firstChild;
+  // a sentence doesn't end at the "E." of "Carleton E. Watkins", nor at "St.", "Dr." and "ca."
+  readAloud($('listen'), [...text.data.matchAll(/\S.*?(?:(?!St|\b(?:ca|Dr)\.)[^\s.]{2}[.?!](?= )|$)/g)].map(({ 0: words, index }) => ({ text, index, words })));
+}
 $('viewer').addEventListener('close', hush);
 addEventListener('pagehide', hush);
 
@@ -1028,6 +1067,7 @@ function searchFor(text) {
   $('sort').value = 'best';
   $('department').value = $('era').value = '';
   $('highlights').ariaPressed = 'false';
+  widening = 'did';
   setTitle();
   scrollTo({ top: 0 });
   newSearch();
@@ -1204,7 +1244,8 @@ async function goTo(step) {
 
 function startSlideshow() {
   stopSlideshow();
-  hush();  // its Stop button isn't in the slideshow
+  guide = Boolean(speaking);  // you were listening: it goes on
+  if (speaking && !speaking.round) readOn();  // it was paused, and that button isn't in the slideshow
   if (isZoomed()) resetZoom();  // zoomed in, it would wait and never start
   nextSlideIn($('big-image').classList.contains('changing') ? SLOW_SLIDE : SLIDE_TIME);  // changing = still on its way
   $('play').ariaPressed = 'true';
@@ -1219,8 +1260,8 @@ function startSlideshow() {
 function nextSlideIn(time) {
   clearTimeout(slideTimer);
   slideTimer = setTimeout(() => {
-    const busy = isZoomed() || document.hidden;  // looking closely, or in another tab: it waits for you
-    nextSlideIn(busy ? SLIDE_TIME : SLOW_SLIDE);
+    const busy = isZoomed() || document.hidden || speaking;  // looking closely, in another tab or listening: it waits for you
+    nextSlideIn(speaking ? 3000 : busy ? SLIDE_TIME : SLOW_SLIDE);
     if (!busy) goTo(1);
   }, time);
 }
@@ -1228,6 +1269,7 @@ function nextSlideIn(time) {
 function stopSlideshow() {
   clearTimeout(slideTimer);
   slideTimer = null;
+  endGuide();
   $('play').ariaPressed = 'false';
   $('viewer-layout').classList.remove('slideshow', 'idle');
   moveClose(() => $('play').after($('close')));
@@ -1328,7 +1370,7 @@ let beforePoems = kept('beforePoems', 'sessionStorage') || { sort: 'best', highl
 $('poems-only').onclick = () => {
   const on = isOn($('poems-only'));
   if (!on) {
-    beforePoems = { sort: $('sort').value, highlights: isOn($('highlights')) };
+    beforePoems = { sort: $('sort').value, highlights: isOn($('highlights')) || widening === 'did' };
     keep('beforePoems', beforePoems, 'sessionStorage');
     $('sort').value = 'poems';
     return $('sort').onchange();
@@ -1773,11 +1815,17 @@ function route(back = false) {
   if ($('viewer').open) closeViewer();  // Back from a work
   if ($('account').open && pageHash && pageHash === location.hash) return;  // the page under it, as you left it
   if (back === true && placesLeft.has(location.hash)) pagePlace = placesLeft.get(location.hash);
-  const match = location.hash.match(/^#(user|collection|poem|write)\/(\w+)$/);
+  const write = location.hash.match(/^#write\/(\d+)(?:\/([^/]*))?\/?$/);  // #write/39799/haiku: a link for a theme
+  if (write) {  // typed by hand: "Haïku" and "acrostiche" too. URLSearchParams decodes, and never throws
+    const typed = new URLSearchParams('kind=' + (write[2] || '')).get('kind').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+    const [id, kind] = [Number(write[1]), Object.keys(KINDS).find(kind => typed.startsWith(kind))];
+    history.replaceState(history.state, '', `#write/${id}${kind ? '/' + kind : ''}`);  // else the page adds a step: Back would come here again
+    return showWriting(id, kind);
+  }
+  const match = location.hash.match(/^#(user|collection|poem)\/(\w+)$/);
   if (match?.[1] === 'user') showProfile(match[2]);
   else if (match?.[1] === 'collection') showCollection(Number(match[2]));
   else if (match?.[1] === 'poem') showPoem(Number(match[2]));
-  else if (match?.[1] === 'write') showWriting(Number(match[2]));
   else if (location.hash === '#settings') me ? showSettings() : showLogin(showSettings);  // log in, then on to Settings
   else {
     leavePage();  // Back while a page was loading
@@ -2027,7 +2075,8 @@ function makeForm(title, fields, buttonText, action) {
 
 // then = what to do once you're in (default: your profile)
 let onceLoggedIn;  // what you pressed that needs an account: done as soon as you're in
-function showLogin(then = () => showProfile(me.username)) {
+// why: what the account is for, under the title
+function showLogin(then = () => showProfile(me.username), why = '') {
   const wish = onceLoggedIn;
   onceLoggedIn = null;  // for this login only, not for one tomorrow
   const name = field(t('Username'));
@@ -2073,6 +2122,7 @@ function showLogin(then = () => showProfile(me.username)) {
 
   let joining = false;
   const form = makeForm(t('Log in'), [name, password, code], t('Log in'), () => enter(joining ? '/api/signup' : '/api/login'));
+  if (why ||= wish?.why) form.querySelector('h3').after(make('p', 'soft', why));
   const rules = [addRule(name, t('3 to 20 letters, numbers or _')), addRule(password, t('8 characters or more'))];
 
   // the same form makes accounts too: what you typed stays
@@ -2114,6 +2164,8 @@ async function showProfile(username) {
     await refreshMe();
     if (was && !me) toast(LOGGED_OUT);
   }
+
+  if (!profile.mine) profile.collections = profile.collections.filter(c => c.art_count + c.pic_count);  // an empty one is only for who fills it
 
   const head = make('div', 'profile-head');
   const names = make('div');
@@ -2308,6 +2360,22 @@ function addButton(text, makeIt) {
   const button = make('button', 'quiet row add', text);
   button.onclick = () => {
     const form = makeIt(button);
+    if (!form.matches('.poem-form')) {  // that one has its own
+      const stop = make('button', 'quiet', t('Cancel'));
+      stop.type = 'button';
+      stop.onclick = () => {
+        if ([...form.querySelectorAll('input:not([type=checkbox])')].some(input => input.value) && !confirm(t('Discard what you typed?'))) return;
+        form.replaceWith(button);
+        button.focus();
+      };
+      form.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || event.isComposing) return;
+        event.preventDefault();  // or the whole profile closes
+        stop.click();
+      });
+      form.classList.add('can-close');
+      form.append(stop);
+    }
     button.replaceWith(form);
     form.querySelector('input').focus();
   };
@@ -2323,6 +2391,7 @@ function artistSection(profile) {
   const card = make('div', 'taste');
   const list = make('ul', 'artists');
   const edit = make('button', 'quiet', t('Edit'));
+  const key = 'artists:' + profile.username;  // no username has a colon
   const tiles = new Map();  // kept, so that a picture that is here stays here
   const tileOf = artist => {
     if (!tiles.has(artist)) {
@@ -2350,6 +2419,10 @@ function artistSection(profile) {
     }
   };
   const draw = () => {
+    // a long list is folded, like the poems: 15 fills the last row, on a phone (3) and on a computer (5).
+    // Only hidden: the order that is saved is the one of the tiles in the list
+    const folded = artists.length > 18 && !unfolded.has(key) && edit.ariaPressed !== 'true';
+    list.classList.toggle('folded', folded);
     glide(() => list.replaceChildren(...artists.map(tileOf)));
     card.replaceChildren(artists.length ? list
       : make('p', 'soft', t('No favorite artists yet. Add one here, or press the star next to a name when you look at a work.')));
@@ -2357,6 +2430,15 @@ function artistSection(profile) {
     if (!artists.length) edit.ariaPressed = 'false';
     list.classList.toggle('editing', edit.ariaPressed === 'true');
     edit.textContent = edit.ariaPressed === 'true' ? t('Done') : t('Edit');
+    if (folded) {
+      const more = make('button', 'quiet more', t`Show ${artists.length - 15} more artists`);
+      more.onclick = () => {
+        unfolded.add(key);
+        draw();
+        list.children[15].querySelector('button').focus({ preventScroll: true });
+      };
+      card.append(more);
+    }
     if (mine && artists.length > 1) {
       enableDragging(list.children, { isOneColumn: () => false, reorder() {} }, () => {
         artists.splice(0, artists.length, ...[...list.children].map(tile => tile.artist));
@@ -2372,6 +2454,7 @@ function artistSection(profile) {
   const add = async (name, place = artists.length) => {
     const artist = await setFavorite(name, true);
     artists.splice(place, 0, artist);
+    unfolded.add(key);  // the new one is the last
     draw();
     countAgain(profile);
     if (place < artists.length - 1) saveOrder();
@@ -2559,10 +2642,47 @@ const KINDS = {
   acrostic: { name: t('Acrostic'), hint: t('The first letters of the lines spell a word.') },
 };
 
-// shortcut: groups of vowels, right for most English and French words but not all ("poem" has 2). A dictionary would be exact
-function syllablesIn(line) {
-  const words = line.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f’']/g, '').match(/[a-z]+/g) || [];  // l’eau is one
-  return words.reduce((sum, word) => sum + Math.max(1, (word.replace(/([^aeiouyl])e$/, '$1').match(/[aeiouy]+/g) || []).length), 0);
+// French: you don't hear "-ent" in a verb ("elles tombent"), but you do in these, and after an "m" ("doucement") except in a few verbs
+const HEARD = new Set(('absent accent accident adolescent agent antecedent apparent ardent argent arpent auvent avent cent chiendent client coherent competent concurrent '
+  + 'confident conscient consent consequent content continent contingent convalescent convent convergent corpulent couvent decent dent different diligent '
+  + 'dissident divergent dolent effervescent eloquent eminent engoulevent equivalent escient evanescent evident excellent fervent fluorescent frequent gent '
+  + 'imminent impatient impertinent imprudent impudent incandescent incident inconscient inconvenient indifferent indolent ingredient inherent innocent '
+  + 'insolent intelligent latent lent luminescent negligent occident omnipotent onguent opulent orient parent patient penitent permanent pertinent '
+  + 'phosphorescent precedent present president prudent quotient recent recipient redolent regent resident serpent somnolent souvent strident succulent '
+  + 'talent torrent transparent trident truculent turbulent urgent vent violent virulent').split(' '));
+const MENT_VERBS = /^s?(?:ai|ani|allu|ar|cal|char|consu|dor|endor|enfer|enflam|esti|expri|fer|for|fu|parfu|ra|ri|se|transfor)ment$/;
+const isVerb = word => word.endsWith('ent') && (word.endsWith('ment') ? MENT_VERBS.test(word) : !HEARD.has(word.normalize('NFD').replace(/\p{M}/gu, '')));
+
+// How many syllables, as you say them. shortcut: spelling patterns, right for about 9 words in 10. A dictionary would be exact
+function syllablesIn(line, lang) {
+  const words = line.toLowerCase().normalize('NFC').replace(/[’']/g, '').replace(/[œæ]/g, 'e').match(/[a-zà-ÿ]+/g) || [];  // l’eau is one
+  // an ending you don't hear goes away, unless it's the "le" of "little"
+  const drop = (word, ending) => word.replace(ending, (all, before) => (/[^aeiouyl]l/.test(all) ? all : before));
+  return words.reduce((sum, word) => {
+    let sounds = word.replace(/qu/g, 'k').replace(/gu(?=[eiéè])/g, 'g').replace(/^y(?=[aeiou])/, '').replace(/^eve(?=ning|ry)/, 'ev');
+    // a "-" goes between two vowels that you hear one after the other
+    if (lang === 'fr-FR') {
+      sounds = sounds.replace(/^pay(?=s)/, 'pa-y')
+        .replace(/([aeou])ill?(?=[aeéèi]|s?$)|([aeou])y(?=[aeéèiou])/g, '$1$2j')  // feuille, soleil, voyage
+        .replace(isVerb(word) ? /ent$/ : /es?$/, '')  // tombent; lune, étoiles, année
+        .replace(/é(?=[aeiouâêîôû])|[aou](?=[éè])|[aeiou](?=[ïëü])|u(?=a)/g, '$&-');  // océan, poème, Noël, nuage
+    } else {
+      sounds = drop(sounds, /(.[^aeiouytd])ed$/);  // loved; not "wanted"
+      sounds = drop(sounds, /(.[^aeiouyszxcgh]|.th)es$/);  // leaves; not "roses"
+      sounds = drop(sounds, /(.[^aeiouy])e(?=$|ly$|less$|ful$|ness$)/)  // silence, lonely
+        .replace(/([^tscgx]|^)i(?=[ao])|i(?=et|er$|est$|um)|e(?=o(?!p)|um)|cre(?=at[ei])|(?:id|ar)e(?=as?$)|o(?=e[mt])|u(?=[ae]l)|[aeiouy](?=ing)/g, '$&-');  // lion, quiet, idea, poem, being; not "station"
+    }
+    return sum + Math.max(1, (sounds.match(/[aeiouyà-ÿ]+/g) || []).length);
+  }, 0);
+}
+
+// In French verse a final "e" counts before a consonant, and "es" and the "ent" of a verb always: "la neige tombe sans bruit" is 5 as you say it,
+// 7 as you're taught it. Both are right: "5–7"
+function versesCount(line, lang) {
+  const spoken = syllablesIn(line, lang);
+  const silent = lang === 'fr-FR' ? line.normalize('NFC').match(/[aeiouyà-ÿœ][a-zà-ÿœ]*[b-df-hj-np-tv-xzç](?:e(?=[ ,]+[b-df-gj-np-tv-xzç])|es(?=[ ,]+[a-zà-ÿœ]))/gi)?.length || 0 : 0;
+  const verbs = lang === 'fr-FR' ? (line.toLowerCase().normalize('NFC').match(/[a-zà-ÿ]+(?=[ ,]+[a-zà-ÿœ])/g) || []).filter(word => /[^aiou]ent$/.test(word) && isVerb(word)).length : 0;
+  return silent + verbs ? `${spoken}–${spoken + silent + verbs}` : spoken;
 }
 
 // How far a poem is along its type's rules: "2 of 3 lines · about 5, 6 syllables"
@@ -2572,8 +2692,9 @@ function progressOf(kind, body) {
   if (!written.length) return '';
   if (kind === 'acrostic') return t('It spells ') + written.map(line => (line.match(/[\p{L}\p{N}]/u) || [''])[0].toUpperCase()).join('');
   const count = lines ? t`${written.length} of ${lines} lines` : plural(written.length, 'line');
-  // only our letters: "about 0 syllables" would be wrong for Arabic
-  return syllables && !/(?=\p{L})\P{Script=Latin}/u.test(body) ? t`${count} · about ${written.map(syllablesIn).join(', ')} syllables` : count;
+  if (!syllables || /(?=\p{L})\P{Script=Latin}/u.test(body)) return count;  // only our letters: "about 0 syllables" would be wrong for Arabic
+  const counts = written.map(line => versesCount(line, voiceOf(body))).join(', ');
+  return t`${count} · about ${counts} syllables` + (counts.includes('–') ? ' ' + t('(spoken / in verse)').replaceAll(' ', '\u00a0') : '');
 }
 
 function kindField(kind = 'free') {
@@ -2838,6 +2959,7 @@ function likeOf(poem, mine) {
   heart.title = t('Like');
   const logInFirst = () => {
     onceLoggedIn = () => post(`/api/poems/${poem.id}/like`).catch(() => {});  // it's yours, or it's gone: the page says so
+    onceLoggedIn.why = t`To like the poem “${short(poem.title)}”`;
     logInAgain();
   };
   heart.onclick = async () => {
@@ -2960,7 +3082,9 @@ function poemSection(profile) {
     const about = make('span', 'soft');
     const pinned = () => Boolean(poems.find(({ id }) => id === poem.id)?.pinned);  // an edit makes a new object
     cards.set(poem.id, card);
-    summary.append(make('span', 'title', poem.title), about);
+    const title = make('span', 'title', poem.title);
+    title.dir = 'auto';  // Arabic and Hebrew start on the right, like their lines
+    summary.append(title, about);
     const firstLine = make('span', 'first-line', poem.body.trim().split('\n')[0]);  // folded: enough to know which one it is
     firstLine.dir = 'auto';
     summary.append(firstLine);
@@ -3071,10 +3195,10 @@ function listenToPoem(poem, verses) {
 // The poem as a picture to keep or send: 1080 wide, as tall as it needs. Without the photo of its work: the Met's
 // server doesn't let a page copy those into a new picture.
 async function posterOf(poem, verses) {
-  const [WIDTH, SIDE, SIZE, LINE] = [1080, 120, 46, 68];
+  const [WIDTH, SIDE] = [1080, 120];
   const letters = size => `600 ${size}px "Cormorant Garamond", Georgia, serif`;
   const small = '400 28px Inter, sans-serif';
-  await Promise.allSettled([letters(SIZE), small].map(font => document.fonts.load(font)));
+  await Promise.allSettled([letters(46), small].map(font => document.fonts.load(font)));
   const canvas = make('canvas');
   const context = canvas.getContext('2d');
   const wrap = (words, font, width) => {
@@ -3096,11 +3220,24 @@ async function posterOf(poem, verses) {
   const title = wrap(poem.title, letters(84), room);
   const centred = getComputedStyle(verses).textAlign === 'center';
   const direction = getComputedStyle(verses).direction;
+  const lines = [...verses.children].map(line => ({
+    words: line.className === 'gap' ? '' : line.textContent.trimEnd(),
+    indent: !centred && parseFloat(getComputedStyle(line).marginInlineStart) ? 1.4 : 0,  // the types' own shapes: style.css
+  }));
+  // the letters are as big as the longest line allows, and a short poem fills its picture. Lines too long for small letters break
+  context.font = letters(100);
+  const wide = Math.max(...lines.map(({ words, indent }) => context.measureText(words).width / 100 + indent));
+  const high = lines.reduce((sum, { words }) => sum + (words ? 1.48 : .74), 0);
+  const fits = Math.floor(Math.min(64, room / wide, Math.max(46, (790 - title.length * 92) / high)));
+  const SIZE = fits < 34 ? 46 : fits;
+  const LINE = Math.round(SIZE * 1.48);
   const step = centred ? 0 : SIZE * 1.4;
-  const rows = [...verses.children].flatMap(line => {
-    if (line.className === 'gap') return [{ words: '', height: LINE / 2 }];
-    const start = parseFloat(getComputedStyle(line).marginInlineStart) ? step : 0;  // the types' own shapes: style.css
-    return wrap(line.textContent.trimEnd(), letters(SIZE), room - start - step)
+  const rows = lines.flatMap(({ words: line, indent }) => {
+    if (!line) return [{ words: '', height: LINE / 2 }];
+    const start = SIZE * indent;
+    context.font = letters(SIZE);
+    const whole = context.measureText(line).width <= room - start;
+    return (whole ? [line] : wrap(line, letters(SIZE), room - start - step))
       .map((words, i) => ({ words, x: start + (i ? step : 0), height: LINE, first: !i }));
   });
   context.font = letters(SIZE);
@@ -3242,13 +3379,14 @@ async function showPoem(id) {
 }
 
 // "Write a poem about it", from the viewer
-async function showWriting(id) {
+async function showWriting(id, kind = '') {
+  const hash = `#write/${id}${kind && '/' + kind}`;
   await refreshMe().catch(() => {});  // another tab may have changed the account: a draft is only for who wrote it
-  if (!me) return showLogin(() => showWriting(id));
-  const work = await fetchPage('/api/work/' + id, '#write/' + id, () => showWriting(id),
+  const work = await fetchPage('/api/work/' + id, hash, () => showWriting(id, kind),
     [t('That work isn’t here'), t('So there is nothing to write about.')]);
   if (!work) return;
-  const form = poemForm({ art: { id: work.id, title: work.title } }, t('Add poem'), saved => {
+  if (!me) return showLogin(() => showWriting(id, kind), t`To write a poem about “${short(work.title)}”`);
+  const form = poemForm({ kind: kind || undefined, art: { id: work.id, title: work.title } }, t('Add poem'), saved => {
     form.remove();  // saved: nothing for offerUnsaved()
     history.replaceState(history.state, '', '#poem/' + saved.id);  // Back goes to the work, not to an empty form
     showPoem(saved.id);
@@ -3259,7 +3397,7 @@ async function showWriting(id) {
     if (history.state?.inside) history.back();  // to the work
     else $('account').close();
   });
-  showPage('#write/' + id, t('New poem'), make('h2', '', t('New poem')), form);
+  showPage(hash, t('New poem'), make('h2', '', t('New poem')), form);
   form.querySelector('.field input').focus();
 }
 
@@ -3753,7 +3891,7 @@ async function showCollection(id) {
   if (touch && collection.mine && everything.length) {
     const edit = make('button');
     const show = () => {
-      edit.textContent = editing ? t('Done') : t('Edit');
+      edit.textContent = editing ? t('Done') : t('Arrange');  // not "Edit": Settings is beside it
       grid.classList.toggle('editing', editing);
       hint.hidden = !editing;
     };
@@ -3763,6 +3901,18 @@ async function showCollection(id) {
     };
     show();
     actions.append(edit);
+  }
+
+  // its name, who sees it and your own pictures: under the wall, which can be very long
+  if (collection.mine && everything.length) {
+    const settings = make('button', '', t('Settings'));
+    settings.onclick = () => {
+      const details = $('account-body').querySelector('.edit-collection');
+      details.open = true;
+      details.previousElementSibling.scrollIntoView();  // the box for your pictures
+      details.firstChild.focus({ preventScroll: true });
+    };
+    actions.append(settings);
   }
 
   showPage('#collection/' + id, collection.name, owner, make('h2', '', collection.name), make('p', 'bio', collection.description || ''),

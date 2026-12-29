@@ -78,7 +78,7 @@ async function play() {
   await until('the page knows nobody is logged in', () => !$('account-button').classList.contains('asking'));
 
   set('search', 'cat', 'input');
-  await until('the search finds the cats', () => wall() === 'Sleeping cat, Two cats');
+  await until('the search finds the cats', () => wall() === 'Cat in the snow, Sleeping cat, Two cats');
   check('the address has the search', new URLSearchParams(location.search).get('q') === 'cat');
 
   // one work, the next one, and Back to the wall
@@ -98,6 +98,15 @@ async function play() {
   set('search', '', 'input');
   await until('everything is back', () => document.querySelectorAll('#grid img.loaded').length === 4);
 
+  // a work opened before the answer to what you typed: it stays, with its neighbours
+  await open('Sleeping cat');
+  newSearch();
+  check('a search leaves the open work alone', shown()[current]?.id === 1);
+  await until('the search behind it is done', () => works.length && !loading);
+  await back('the viewer over a search');
+  check('the wall has the new search', shown() === works);
+  await until('the wall is drawn', () => document.querySelectorAll('#grid img.loaded').length === 4);
+
   // the slideshow, closed while it asks for its first picture: it must not come back by itself, picture or not
   const first = works.find(work => !work.gone);
   const known = await first.images;
@@ -115,6 +124,29 @@ async function play() {
     check('the X is back in the toolbar', $('play').nextElementSibling === $('close'));
   }
   first.images = Promise.resolve(known);
+
+  // an audio guide: Listen in the slideshow reads this work, then the next one, until Stop
+  if (window.speechSynthesis) {
+    const ownSpeech = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+    const read = [];
+    Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: { getVoices: () => [{ name: 'Samantha', lang: 'en-US', localService: true }], cancel() {}, speak: sentence => read.push(sentence.text) } });
+    $('start-slideshow').click();
+    showText({ ...first, about: 'About one.' });
+    check('the slideshow is silent until you press Listen', !read.length && !$('listen').hidden);
+    $('listen').click();
+    showText({ ...first, about: 'About two.' });
+    check('the audio guide goes on with the next work', read.join() === 'About one.,About two.' && $('listen').textContent.trim() === 'Stop');
+    $('listen').click();
+    showText({ ...first, about: 'About three.' });
+    check('Stop ends it', read.length === 2 && $('listen').textContent.trim() === 'Listen');
+    $('listen').focus();
+    showText({ ...first, about: '' });
+    check('no text, no Listen: the keyboard goes to the button beside it', $('listen').hidden && document.activeElement === $('play'));
+    $('close').click();
+    await until('the slideshow closes again', () => !$('viewer').open && location.hash === '');
+    if (ownSpeech) Object.defineProperty(window, 'speechSynthesis', ownSpeech);
+    else delete window.speechSynthesis;
+  }
 
   // a picture that never comes: said in the middle of its plate, which keeps its size
   const failed = card('Bowl');
@@ -195,6 +227,14 @@ async function play() {
   location.hash = '#user/' + visit;
   await until('the profile has its forms', () => $('account-body').querySelectorAll('.add').length === 3);
   const adds = [...$('account-body').querySelectorAll('.add')];
+  for (const add of adds.slice(0, 2)) {
+    add.click();
+    const stop = () => [...$('account-body').querySelectorAll('.can-close button')].at(-1);
+    stop().dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    check('Escape closes only the form', add.isConnected && $('account').open);
+    add.click();
+    check('Cancel closes the form of ' + add.textContent, !add.isConnected && (stop().click(), add.isConnected && document.activeElement === add && !$('account-body').querySelector('.can-close')));
+  }
   adds.find(button => button.textContent.includes('artist')).click();
   const artist = $('account-body').querySelector('input[list=artist-names]');
   artist.value = 'Hokusai';
@@ -246,10 +286,10 @@ async function play() {
 
   // a haiku about a work: beside it on the wall at once, and in the viewer
   await until('the page is closed for good', () => document.title === 'Bleu Museum');  // its close event comes a moment later
-  location.hash = '#write/3';
+  location.hash = '#write/3/Haïku';
   await until('the poem form', () => $('account-body').querySelector('.poem-form select'));
   const haiku = $('account-body').querySelector('.poem-form');
-  haiku.querySelector('select').value = 'haiku';
+  check('the link chose the haiku', haiku.querySelector('select').value === 'haiku');
   haiku.querySelector('select').dispatchEvent(new Event('change'));
   haiku.querySelector('input').value = 'Pond of ' + visit;
   haiku.querySelector('textarea').value = 'An old silent pond\nA frog jumps into the pond\nSplash! Silence again';
@@ -281,10 +321,18 @@ async function play() {
   check('an Arabic poem starts on the right, with an Arabic voice', getComputedStyle(arabic).direction === 'rtl' && voiceOf(arabic.textContent) === 'ar');
   check('a Japanese voice, a Chinese one', voiceOf('古池や蛙飛びこむ') === 'ja' && voiceOf('床前明月光') === 'zh');
   check('no syllables counted in Arabic', progressOf('haiku', 'البحر\nالليل') === '2 of 3 lines' && progressOf('haiku', 'l’été').includes('syllables'));
+  const syllables = (lang, words) => words.split(' ').map(word => syllablesIn(word, lang)).join('');
+  check('syllables in French', syllables('fr-FR', 'été liberté feuilles océan poème soleil l’eau étoiles cœur tombent dorment pleurent souvent doucement accident') === '231322121111233');
+  check('and in verse', ['La neige tombe sans bruit', 'les roses ont froid', 'le vent, la mer', 'des pays', 'elles tombent une à une'].map(line => versesCount(line, 'fr-FR')).join() === '5–7,4–5,4,3,5–7' && versesCount('the rose falls', 'en-US') === 3);
+  check('syllables in English', syllables('en-US', 'leaves loved wanted roses little poem quiet sea station idea') === '1122222123');
+  check('a double count is explained', progressOf('haiku', 'La neige tombe sans bruit').endsWith('5–7 syllables (spoken\u00a0/\u00a0in\u00a0verse)') && progressOf('haiku', 'le vent').endsWith('2 syllables'));
   arabic.remove();
   const verses = $('account-body').querySelector('.poem-page .verses');
   const poster = await createImageBitmap(await posterOf({ title: 'Pond', kind: 'haiku', display_name: 'V' }, verses));
   check(`its picture is a portrait: ${poster.width} x ${poster.height}`, poster.width === 1080 && poster.height === 1350);
+  const alexandrines = 'D’une femme inconnue, et que j’aime, et qui m’aime,\n'.repeat(14).trim();
+  const tall = await createImageBitmap(await posterOf({ title: 'Mon rêve', kind: 'sonnet', display_name: 'V' }, versesOf({ kind: 'sonnet', body: alexandrines })));
+  check(`a sonnet's lines don't break in its picture: ${tall.height} high`, tall.height < 1600);
   const long = await posterOf({ title: 'Long', kind: 'free', display_name: 'V' }, versesOf({ kind: 'free', body: 'la\n'.repeat(400) })).catch(problem => problem.message);
   check('a very long one says so', long === 'This poem is too long for one picture');
   $('account-body').querySelector('.other-poems .next').click();
@@ -375,6 +423,29 @@ async function play() {
   set('search', 'sword', 'input');
   await until('the sword is found', () => wall() === 'Sword' && !loading);
   check('highlights are off', !isOn($('highlights')));
+  check('the address is only the word', location.search === '?q=sword');
+  set('search', 'cat', 'input');
+  await until('the cats, the highlights first', () => !loading && wall().includes('Cat in the snow'));
+  check('no other cat goes before a highlight: ' + wall(), works.every((work, i) => !i || !work.highlight || works[i - 1].highlight) && works[0].highlight);
+  check('it says so', $('count').textContent.endsWith('highlights first'));
+  $('highlights').click();
+  await until('only the highlights, if you ask', () => !loading && !wall().includes('Cat in the snow') && location.search === '?q=cat&hl=1');
+  $('highlights').click();
+  await until('and all of them again', () => !loading && wall().includes('Cat in the snow'));
+  set('search', '', 'input');
+  await until('nothing is asked', () => !loading);
+  if (!isOn($('highlights'))) $('highlights').click();
+  set('search', 'sword', 'input');
+  await until('the sword again', () => wall() === 'Sword' && !loading);
+  $('poems-only').click();
+  await until('the poem about the sword', () => !loading && location.search === '?q=sword&sort=poems' && wall() === 'Sword');
+  set('search', '', 'input');
+  await until('all the poems, not only the highlights', () => !loading && works.length > 1 && !isOn($('highlights')));
+  $('poems-only').click();
+  await until('back on the wall of highlights', () => !loading && works.length);
+  check('the highlights are on again', isOn($('highlights')));
+  set('search', 'sword', 'input');
+  await until('the sword, once more', () => wall() === 'Sword' && !loading);
   set('search', '', 'input');
   await until('the highlights are back', () => isOn($('highlights')) && !loading && !wall().includes('Sword') && works.length);
   $('sort').value = 'poems:haiku';
@@ -439,6 +510,8 @@ async function play() {
   listening.voices = { en: 'sam' };
   check('the voice you chose comes first', voice('en-US') === 'Samantha' && voice('fr-FR') === 'Thomas (Enhanced)');
   listening.voices = voicesBefore;
+  check('short years and centuries are said in full', sayable('1200–50, 1704–9, 1200–30 BCE, 27 BCE–14 CE, 1868–ca. 1870', 'en-US') === '1200 to 1250, 1704 to 1709, 1200 to 30 BCE, 27 BCE to 14 CE, 1868 to circa 1870'
+    && sayable('late 15th–early 16th century, late 6th/early 5th century, 690 AH/1291 CE', 'en-US') === 'late 15th to early 16th century, late 6th or early 5th century, 690 AH, 1291 CE');
   check('years are said, not only shown', sayable('Van Gogh (1853–1890), ca. 1889', 'en-US') === 'Van Gogh (1853 to 1890), circa 1889' && sayable('1853–1890', 'fr-FR') === '1853 à 1890');
   voices.length = 0;
   check('no list of voices yet: nothing for a private poem', naturalVoice('en-US', true) === undefined && naturalVoice('en-US') === null);
@@ -489,9 +562,21 @@ async function play() {
   fresh.value = 'another pass phrase';
   change.requestSubmit();
   await until('one device', () => devices() === 1);
+  // Safari can run app.js before style.css is there: no gap between the columns yet, but the works
+  const bare = document.body.appendChild(make('div'));
+  let drawn = true;
+  try { makeWall(bare).add([]); } catch { drawn = false; }
+  bare.remove();
+  check('the wall draws before its styles are there', drawn);
+  // an empty collection: you see it, a visitor doesn't
+  await post('/api/collections', { name: 'Empty shelf', public: true });
+  const shelf = () => $('account-body').querySelector('.collections')?.textContent.includes('Empty shelf') === true;
+  await showProfile(visit);
+  check('you see your empty collection', shelf());
   // logged out from another device: your profile says so, instead of showing you a visitor's view
   await fetch('/api/logout', { method: 'POST' });
   await showProfile(visit);
+  check('a visitor does not see an empty collection', !shelf() && $('account').open);
   check('it says you were logged out', !me && document.querySelector('.toast')?.textContent.startsWith(LOGGED_OUT));
   // someone else likes a poem, and finds it again on their own profile
   const fan = visit.slice(0, 17) + 'fan';

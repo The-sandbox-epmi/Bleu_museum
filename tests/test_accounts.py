@@ -152,6 +152,21 @@ class Search(unittest.TestCase):
             self.assertEqual((work["title"], work.get("original")), (want, original))
         self.assertEqual(server.as_work({"title": "", "date": "ca.1796"})["date"], "ca. 1796")
 
+    def test_french_words_people_type(self):
+        from french import in_english, phrases_in_english
+        self.assertEqual([in_english(w) for w in ("squelettes", "samourai", "œil", "vitraux", "grande")],
+                         [["skeleton"], ["samurai"], ["eye"], ["stained-glass"], ["great", "large"]])
+        self.assertEqual([phrases_in_english(p) for p in ("nature morte", "moyen-age", "boucles d\u2019oreilles", "chat de michel-ange", "nature", "tete de femme", "tete-a-tete", "robe de mariee", "nympheas")],
+                         ["still life", "medieval", "earring", "chat de michelangelo", "nature", "head de femme", "tete-a-tete", "wedding dress", "water lilies"])
+        self.assertEqual([in_english(w) for w in ("dore", "brun", "freres", "fontaine", "tete", "robe", "pain", "nez")], [[]] * 8)  # artists, and English words
+
+    def test_explains_in_whole_sentences(self):
+        from explain import explain
+        first = lambda **work: explain({"makers": [], **work}).split(". ")[0].rstrip(".")
+        self.assertEqual(first(kind="Tazza", culture="British, after Italian original"), "This is a tazza (British, after Italian original)")
+        self.assertEqual(first(kind="Goblet", culture="British, London"), "This is a British goblet from London")
+        self.assertEqual(first(kind="One of a pair of pistols", culture="German, Saxony"), "This is one of a pair of German pistols from Saxony")
+
     def test_a_paragraph_explains_each_work(self):
         def about(**facts):
             return server.as_work({"title": "x", "department": "Asian Art", **facts})["about"]
@@ -389,6 +404,18 @@ class Build(TinyMuseum, unittest.TestCase):
         self.assertEqual(found("e\u0301pe\u0301e"), [1, 2])  # accents that are a character of their own
         self.assertEqual(found("le chat noir japonais"), [3])
         self.assertEqual(found("tissue"), [4])  # an English word is only itself
+
+    def test_old_worlds_are_where_the_met_keeps_them(self):
+        old = {"Department": "Greek and Roman Art"}
+        self.build({"Object ID": 1, "Title": "Jar", "Culture": "Greek, Attic", **old}, {"Object ID": 2, "Title": "Coin", "Culture": "Roman", **old},
+                   {"Object ID": 3, "Title": "Greek girls", "Culture": "American"}, {"Object ID": 4, "Title": "Vase with romantic scenes"},
+                   {"Object ID": 5, "Title": "Cat", "Department": "Egyptian Art"}, {"Object ID": 6, "Title": "Field Armor", "Department": "Arms and Armor"},
+                   {"Object ID": 7, "Title": "Map of Ancient Rome"}, {"Object ID": 8, "Title": "Bust", "Culture": "Roman", "Is Highlight": "True", **old})
+        found = lambda q: sorted(w["id"] for w in server.search({"q": [q]})["items"])
+        self.assertEqual([found(q) for q in ("Ancient Greece", "grèce antique", "ancient greek jar", "ancient rome", "map of ancient rome", "greece and rome", "égypte ancienne", "suits of armour")],
+                         [[1], [1], [1], [2, 7, 8], [7], [1, 2, 8], [5], [6]])
+        best = server.search({"q": ["ancient rome"], "sort": ["best"], "seed": ["7"]})["items"]
+        self.assertEqual((best[0]["id"], len(best)), (8, 3))  # the masterpiece first
 
     def test_an_artist_the_met_keeps_to_itself(self):
         hidden = {"Is Public Domain": "False"}
@@ -2290,7 +2317,7 @@ class Feed(Base):
                              # spelled the way it sounds
                              ("elefant", "elephant"), ("vaze", "vase"), ("sfinx", "sphinx"), ("rodan", "rodin"),
                              ("croun", "crown"), ("bote", "boat"),
-                             ("vangogh", "van gogh"), ("greatwave", "great wave"), ("ancient greek vase", "greek vase"), ("rembrandt", ""), ("zzzzqq", ""), ("", ""), ('"NEAR( or', "")):
+                             ("vangogh", "van gogh"), ("greatwave", "great wave"), ("ancient greek vase", ""), ("rembrandt", ""), ("zzzzqq", ""), ("", ""), ('"NEAR( or', "")):
             self.assertEqual(server.did_you_mean(typed), meant, typed)
 
     @needs_met

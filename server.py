@@ -20,6 +20,7 @@ import time
 import unicodedata
 import urllib.error
 import urllib.request
+from array import array
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, suppress
@@ -164,7 +165,7 @@ def in_rounds(query, args, museum):
     for score, oid, maker in works:
         rounds.append((before[maker] // 2, score, oid))
         before[maker] += 1
-    return tuple(oid for *_, oid in sorted(rounds))
+    return array("i", (oid for *_, oid in sorted(rounds)))  # 4 bytes each: 64 long lists stay small
 
 
 def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None, just_ids=False):
@@ -602,8 +603,7 @@ def with_poems(works, kind="", first=()):
     about = users_db.poems_about([w["id"] for w in works], kind=kind, first=first)
     for w in works:
         if found := about.get(w["id"]):
-            newest = found["poems"][0]
-            w["poem"] = {**newest, "body": newest["body"][:POEM_START], "count": found["count"]}
+            w["poem"] = {**found["poems"][0], "count": found["count"]}
     return works
 
 
@@ -768,12 +768,13 @@ def feed(p, uid):
     mixed = [w for w in out["items"] if w["id"] not in {m["art_id"] for m in here}]
     for i, m in enumerate(here):
         if m["art_id"]:
-            m = {**works[m["art_id"]], "reason": "It inspired a poem"}
+            m = {**works[m["art_id"]], "reason": "It inspired a story" if m["kind"] == "story" else "It inspired a poem"}
         mixed.insert(2 + i * (PAGE // MADE_PER_PAGE + 1), m)
     out["items"], out["made"] = [], []
     for thing in mixed:
         if "what" in thing:
-            out["made"].append({**thing, "text": (thing["text"] or starts.get(thing["id"] if thing["what"] == "poem" else None, ""))[:POEM_START], "at": len(out["items"])})
+            text = thing["text"] or starts.get(thing["id"] if thing["what"] == "poem" else None, "")
+            out["made"].append({**thing, "text": text[:POEM_START], "cut": len(text) > POEM_START, "at": len(out["items"])})
         else:
             out["items"].append(thing)
     return out
@@ -1166,7 +1167,7 @@ class Handler(BaseHTTPRequestHandler):
         if not re.fullmatch(r"[0-9]{1,15}", size):  # isdigit() says yes to "²", and int() then crashes
             raise users_db.Bad(400, "bad Content-Length")
         size = int(size)
-        picture = u.path.endswith(("/pics", "/avatar"))
+        picture = u.path.endswith(("/pics", "/avatar", "/small"))
         if sound := u.path == "/api/recordings":
             if not uid:  # before reading 20 MB from a stranger
                 raise users_db.Bad(401, "Log in first")
@@ -1375,9 +1376,11 @@ class Handler(BaseHTTPRequestHandler):
                     else:
                         users_db.remove_art(uid, cid, art_id)
                 return {"ok": True}
-            if m := re.fullmatch(r"/api/pics/(\d{1,9})/(delete|caption)", u.path):
+            if m := re.fullmatch(r"/api/pics/(\d{1,9})/(delete|caption|small)", u.path):
                 if m[2] == "delete":
                     users_db.delete_pic(uid, int(m[1]))
+                elif m[2] == "small":
+                    users_db.add_small(uid, int(m[1]), body)
                 else:
                     users_db.caption_pic(uid, int(m[1]), form().get("title"))
                 return {"ok": True}

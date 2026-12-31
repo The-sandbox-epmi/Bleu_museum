@@ -346,7 +346,7 @@ function makeCard(work) {
 
 // In the feed: a poem, a picture, a collection, a song or a book someone shares. Not a work: the viewer and the slideshow don't walk
 // through these, a click opens its own page. In "works" they would need an exception everywhere
-function madeCard({ what, id, title, text, kind, file, collection, maker, username, display_name }) {
+function madeCard({ what, id, title, text, cut, kind, file, collection, maker, username, display_name }) {
   const card = make('button', 'work made');
   card.work = { id: `${what}-${id}`, title: title || t('Picture') };
   if (SHELF[what]) {  // a song or a book: on the profile of whoever likes it
@@ -361,7 +361,7 @@ function madeCard({ what, id, title, text, kind, file, collection, maker, userna
     return card;
   }
   if (what === 'poem') {
-    card.work.poem = { title, body: text, kind, display_name };
+    card.work.poem = { title, body: text, cut, kind, display_name };
     card.append(cardPoem(card.work.poem));
     card.onclick = () => showPoem(id);
     return card;
@@ -1149,13 +1149,13 @@ async function loadPicture(link) {
   return picture.naturalWidth > 0 ? picture : null;
 }
 
-// Show the small image right away, then swap in the full-size one.
 // the links of a picture someone uploaded, like the ones getImages() gives for a work
 function uploaded(file) {
   return { small: `/uploads/${file}?small`, large: '/uploads/' + file, extra: [] };
 }
 
 let fullDetail = () => {};  // zoom.js: you zoom in, so the full-size picture is needed
+// Show the small image right away, then swap in the full-size one.
 function showBigImage(work, images) {
   fullDetail = () => {};
   const bigImage = $('big-image');
@@ -1344,8 +1344,9 @@ function startSlideshow() {
 function nextSlideIn(time) {
   clearTimeout(slideTimer);
   slideTimer = setTimeout(() => {
-    const busy = isZoomed() || document.hidden || speaking;  // looking closely, in another tab or listening: it waits for you
-    nextSlideIn(speaking ? 3000 : busy ? SLIDE_TIME : SLOW_SLIDE);
+    const listening = speaking || [...document.querySelectorAll('#viewer audio')].some(sound => !sound.paused);
+    const busy = isZoomed() || document.hidden || listening;  // looking closely, in another tab or listening: it waits for you
+    nextSlideIn(listening ? 3000 : busy ? SLIDE_TIME : SLOW_SLIDE);
     if (!busy) goTo(1);
   }, time);
 }
@@ -1807,15 +1808,30 @@ const OTHER_ACCOUNT = t('Another account logged in from another tab: reload this
 
 let wallIsOld = false;         // you made or changed something: the wall behind doesn't show it yet
 
+// fetch() can't say how much of a big file is sent: this does, onSent(0 to 1)
+function upload(url, { method, headers, body, signal }, onSent) {
+  return new Promise((done, fail) => {
+    const request = new XMLHttpRequest();
+    request.open(method, url);
+    for (const [name, value] of Object.entries(headers)) request.setRequestHeader(name, value);
+    request.upload.onprogress = ({ loaded, total }) => onSent(total ? loaded / total : 0);
+    request.onload = () => done(new Response(request.responseText, { status: request.status }));
+    request.onerror = request.onabort = fail;
+    signal?.addEventListener('abort', () => request.abort());
+    request.send(body);
+  });
+}
+
 // POST to the server. body = an object (sent as JSON) or a picture file (sent as it is).
-async function post(url, body = {}, headers = {}) {
+async function post(url, body = {}, headers = {}, onSent, signal) {
   const isFile = body instanceof Blob;
-  const response = await fetch(url, {
+  const response = await (onSent ? upload : fetch)(url, {
     method: 'POST',
     // who this page thinks you are: the server refuses if another tab changed the account
     headers: { 'Content-Type': isFile ? body.type : 'application/json', ...me && { 'X-Account': me.username }, ...headers },
     body: isFile ? body : JSON.stringify(body),
-  }).catch(() => { throw new Error(SERVER_DOWN); });  // not the browser's "Failed to fetch"
+    signal,
+  }, onSent).catch(() => { throw new Error(SERVER_DOWN); });  // not the browser's "Failed to fetch"
   const answer = await response.json().catch(() => ({}));
   if (response.status === 401 && me) {  // the session ended elsewhere ("Log out everywhere", expired)
     refreshMe().catch(() => {});        // the header shows "Log in" again
@@ -1846,6 +1862,20 @@ async function postPicture(url, file) {
   const small = isFace || clean === file ? new Blob([]) : await smallCopy(clean);
   if (clean.size + small.size > MAX_PICTURE) throw new Error(t('Pictures must be under 5 MB'));
   return post(url, new Blob([clean, small], { type: clean.type }), small.size ? { 'X-Small': small.size } : {});
+}
+
+// your pictures from before the small copies: this page makes theirs, one after the other, while you look at the collection
+let makingSmall = false;
+async function makeSmallOnes(pictures) {
+  if (makingSmall) return;
+  makingSmall = true;
+  try {
+    for (const { id, filename } of pictures) {
+      const small = await smallCopy(await (await fetch('/uploads/' + filename)).blob());
+      if (small.size) await post(`/api/pics/${id}/small`, small);
+    }
+  } catch {}  // the next visit goes on
+  makingSmall = false;
 }
 
 async function smallCopy(picture) {
@@ -2286,35 +2316,58 @@ async function showProfile(username) {
   if (profile.bio) {
     const bio = make('p', 'bio', profile.bio);
     names.append(bio);
-    if (profile.bio.length > 330 || profile.bio.split('\n').length > 6) {  // the page is about what they made: a long one starts folded
-      bio.classList.add('folded');
-      const more = make('button', 'quiet more', t('Read the whole bio'));  // "more": opened on paper too
-      more.onclick = () => {
-        bio.classList.remove('folded');
-        more.remove();
-        bio.tabIndex = -1;
-        bio.focus({ preventScroll: true });
-      };
-      names.append(more);
-    }
+    if (profile.bio.length > 330 || profile.bio.split('\n').length > 6) names.append(fold(bio, t('Read the whole bio')));  // the page is about what they made
   }
   head.append(makeAvatar('avatar', profile.avatar), names, statsLine(profile));
   head.append(profileActions(profile));
 
   const parts = [head];
   const named = (id, part) => Object.assign(part, { id });  // where the counts at the top take you
-  // the short lists first (collections, artists, what you opened last), then the poems, then your taste
+  // the short lists first (collections, artists, songs), then the poems. What only you see comes last
   if (profile.mine || profile.collections.length || !(profile.artists.length || profile.poems.length || profile.shelf.length)) {  // a visitor: no empty box under the rest
-    parts.push(named('part-collections', make('h3', '', profile.mine ? t('Your collections') : t('Collections'))), collectionList(profile));
+    const card = cardWith(collectionList(profile));
+    if (profile.mine) card.append(newCollectionButton());
+    parts.push(named('part-collections', sectionOf(profile.mine ? t('Your collections') : t('Collections'), card)));
   }
-  if (profile.mine) parts.push(newCollectionButton());
   if (profile.mine || profile.artists.length) parts.push(named('part-artists', artistSection(profile)));
   if (profile.mine || profile.shelf.length) parts.push(named('part-shelf', shelfSection(profile)));
-  if (profile.mine && profile.recent?.length) parts.push(make('h3', '', t('Recently opened')), recentCard(profile.recent));
   if (profile.mine || profile.poems.length) parts.push(named('part-poems', poemSection(profile)));
   if (profile.liked?.length) parts.push(likedPoems(profile.liked));
-  if (profile.mine && profile.taste?.length) parts.push(make('h3', '', t('Your taste')), tasteCard(profile.taste));
+  if (profile.mine && profile.recent?.length) parts.push(sectionOf(t('Recently opened'), recentCard(profile.recent)));
+  if (profile.mine && profile.taste?.length) parts.push(sectionOf(t('Your taste'), tasteCard(profile.taste)));
   showPage('#user/' + profile.username, profile.display_name, ...parts);
+}
+
+// Each part of a profile has the same shape: a title, then one white card with its rows
+function sectionOf(title, ...parts) {
+  const section = make('section');
+  section.append(make('h3', '', title), ...parts);
+  return section;
+}
+function cardWith(...rows) {
+  const card = make('div', 'card');
+  card.append(...rows);
+  return card;
+}
+
+// Nothing in this part yet: what could be here, beside the same grey square as in a full list. what = its icon in style.css
+function emptyRow(what, text, tag = 'div') {
+  const row = make(tag, 'empty');
+  row.append(make('span', 'tile ' + what), make('p', '', text));
+  return row;
+}
+
+// A long text starts folded: the button that opens it. "more": opened on paper too
+function fold(text, words) {
+  text.classList.add('folded');
+  const more = make('button', 'quiet more', words);
+  more.onclick = () => {
+    text.classList.remove('folded');
+    more.remove();
+    text.tabIndex = -1;
+    text.focus({ preventScroll: true });
+  };
+  return more;
 }
 
 // SQLite writes UTC as "2026-12-18 17:35:18" (no zone): say so, or the browser reads it as local time
@@ -2355,9 +2408,11 @@ function statsLine({ collections, poems, artists, shelf }) {
     [poems.filter(isStory).length, 'story', 'part-poems']];
   const line = make('p', 'stats');
   for (const [count, what, part] of counts.filter(([count]) => count)) {
-    const jump = make('button', 'quiet', plural(count, what));
+    const [, number, word] = plural(count, what).match(/^([^ ]+)( .+)$/);
+    const jump = make('button', 'quiet');
+    jump.append(make('b', '', number), make('span', '', word));
     jump.onclick = () => {
-      const title = $(part).matches('h3') ? $(part) : $(part).querySelector('h3');
+      const title = $(part).querySelector('h3');
       title.tabIndex = -1;
       title.focus({ preventScroll: true });
       title.scrollIntoView({ behavior: calm.matches ? 'auto' : 'smooth' });
@@ -2425,17 +2480,14 @@ function tasteCard(terms) {
 function collectionList(profile) {
   const list = make('ul', 'collections');
   const rowOf = collection => {
-    const button = make('button', 'quiet');
+    const button = make('button', 'quiet open-row');
     const cover = make('img', 'cover');
     cover.alt = '';
-    cover.onerror = () => cover.remove();  // dead picture link: the plain icon comes back
-    if (collection.cover_art) {
-      getImages({ id: collection.cover_art }).then(images => { cover.src = images.small; }).catch(() => {});
-      button.append(cover);
-    } else if (collection.cover_pic) {
-      cover.src = uploaded(collection.cover_pic).small;
-      button.append(cover);
-    }
+    const plain = make('span', 'tile collection');
+    cover.onerror = () => cover.replaceWith(plain);  // dead picture link
+    if (collection.cover_art) getImages({ id: collection.cover_art }).then(images => { cover.src = images.small; }).catch(() => {});
+    else if (collection.cover_pic) cover.src = uploaded(collection.cover_pic).small;
+    button.append(collection.cover_art || collection.cover_pic ? cover : plain);
     const meta = [plural(collection.art_count, 'work')];
     if (collection.pic_count) meta.push(plural(collection.pic_count, 'picture'));
     if (!collection.public) meta.push(t('Private'));
@@ -2464,9 +2516,9 @@ function collectionList(profile) {
     list.append(item);
   }
   if (all.length === 0) {
-    list.append(make('li', 'soft', profile.mine
+    list.append(emptyRow('collection', profile.mine
       ? t('No collections yet. Make one, then press Save on any work you like.')
-      : t('No public collections yet.')));
+      : t('No public collections yet.'), 'li'));
   }
   return list;
 }
@@ -2505,14 +2557,22 @@ function addButton(text, makeIt) {
   };
   return button;
 }
-const newCollectionButton = () => addButton(t('+ New collection…'), newCollectionForm);
+const newCollectionButton = () => addButton(t('+ New collection'), newCollectionForm);
+
+// "Edit" beside a title, "Done" while you edit: what you see and what a screen reader says
+function sayEditing(edit, list, [off, on]) {
+  const editing = edit.ariaPressed === 'true';
+  edit.textContent = editing ? t('Done') : t('Edit');
+  edit.setAttribute('aria-label', editing ? on : off);
+  list.classList.toggle('editing', editing);
+}
 
 // Favorite artists: click one to see their works. This section and the poems redraw only themselves:
 // what you are typing in another form of the page stays.
 function artistSection(profile) {
   const { mine, artists } = profile;
   const section = make('section');
-  const card = make('div', 'taste');
+  const card = make('div', 'artist-card');
   const list = make('ul', 'artists');
   const edit = make('button', 'quiet', t('Edit'));
   const key = 'artists:' + profile.username;  // no username has a colon
@@ -2549,11 +2609,10 @@ function artistSection(profile) {
     list.classList.toggle('folded', folded);
     glide(() => list.replaceChildren(...artists.map(tileOf)));
     card.replaceChildren(artists.length ? list
-      : make('p', 'soft', t('No favorite artists yet. Add one here, or press the star next to a name when you look at a work.')));
+      : emptyRow('person', t('No favorite artists yet. Add one here, or press the star next to a name when you look at a work.')));
     edit.hidden = !artists.length;
     if (!artists.length) edit.ariaPressed = 'false';
-    list.classList.toggle('editing', edit.ariaPressed === 'true');
-    edit.textContent = edit.ariaPressed === 'true' ? t('Done') : t('Edit');
+    sayEditing(edit, list, [t('Edit your favorite artists'), t('Done with your favorite artists')]);
     if (folded) {
       const more = make('button', 'quiet more', t`Show ${artists.length - 15} more artists`);
       more.onclick = () => {
@@ -2678,7 +2737,6 @@ function artistSection(profile) {
     return adding;
   };
   edit.ariaPressed = 'false';
-  edit.setAttribute('aria-label', t('Edit your favorite artists'));
   edit.onclick = () => {
     edit.ariaPressed = String(edit.ariaPressed !== 'true');
     draw();
@@ -2687,8 +2745,9 @@ function artistSection(profile) {
   const title = make('div', 'section-title');
   title.append(make('h3', '', t('Favorite artists')));
   if (mine) title.append(edit);
-  section.append(title, card);
-  if (mine) section.append(addButton(t('+ Add an artist…'), form));
+  const box = cardWith(card);
+  if (mine) box.append(addButton(t('+ Add an artist'), form));
+  section.append(title, box);
   return section;
 }
 
@@ -2705,7 +2764,7 @@ function artistTile({ name, works, cover }) {
       face.replaceChildren(image);
     }).catch(() => {});  // the initial stays
   }
-  tile.append(face, make('b', '', name), make('span', 'soft', works ? plural(works, 'work') : t('Not in the museum')));
+  tile.append(face, make('b', /[^\s-]{13}/.test(name) ? 'long-word' : '', name), make('span', 'soft', works ? plural(works, 'work') : t('Not in the museum')));
   if (works) tile.onclick = () => searchFor(name);
   return tile;
 }
@@ -2836,7 +2895,8 @@ const isStory = ({ kind }) => kind === 'story';
 const kindName = poem => (KINDS[poem.kind] || KINDS.free).name;
 
 // A poem's lines, a box each: a long one goes on a little to the right, like in a book. style.css knows the types
-function versesOf({ kind, body }, tag = 'p') {
+function versesOf({ kind, body, cut }, tag = 'p') {
+  if (cut) body += '…';  // only its start came
   const verses = make(tag, 'verses ' + kind);
   verses.lang = voiceOf(body);  // the right letters for Japanese or Chinese, and the right voice for a screen reader
   verses.dir = 'auto';  // Arabic and Hebrew start on the right
@@ -2890,7 +2950,7 @@ async function showWorkPoems(work) {
     const verses = versesOf(poem);
     card.append(read, verses, by);
     requestAnimationFrame(() => {  // cut after 14 lines (style.css): the rest is on its page
-      if (verses.scrollHeight <= verses.clientHeight + 4) return;
+      if (!poem.cut && verses.scrollHeight <= verses.clientHeight + 4) return;
       const whole = make('button', 'quiet', t('Read it all'));
       whole.setAttribute('aria-label', t`Read it all: ${poem.title}`);
       whole.onclick = read.onclick;
@@ -3005,26 +3065,11 @@ function poemForm(poem, buttonText, done, cancel) {
     note.setAttribute('role', 'status');
     form.prepend(note);
   }
-  // the work it's about, or a search for one
-  const row = make('div');
-  const setArt = work => {
+  const row = aboutRow(art, t('A work it’s about (optional)'), work => {
     art = work;
-    row.className = art ? 'poem-about' : '';
-    if (!art) return row.replaceChildren(workPicker(picked => {
-      setArt(picked);
-      saveDraft();
-      ([title, body].find(({ input }) => !input.value)?.input || form.querySelector('[type=submit]')).focus();  // on to what's missing
-    }));
-    const drop = make('button', 'quiet', t('Remove'));
-    drop.setAttribute('aria-label', t`Remove the link to ${art.title}`);
-    drop.onclick = () => {
-      setArt(null);
-      saveDraft();
-      row.querySelector('input').focus();
-    };
-    row.replaceChildren(aboutWork(art), drop);
-  };
-  setArt(art);
+    saveDraft();
+    if (art) ([title, body].find(({ input }) => !input.value)?.input || form.querySelector('[type=submit]')).focus();  // on to what's missing
+  });
   if (art) form.prepend(row);
   else isPublic.label.before(row);  // optional: the poem first
   const stop = make('button', 'quiet', t('Cancel'));
@@ -3033,12 +3078,17 @@ function poemForm(poem, buttonText, done, cancel) {
     keepDraft(owner, about, null);
     cancel(form);
   };
+  form.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || event.isComposing) return;
+    event.preventDefault();  // or the whole page closes
+    stop.click();
+  });
   form.append(stop);
   return form;
 }
 
 // Find the work a poem is about, without leaving the poem
-function workPicker(pick, text = t('A work it’s about (optional)')) {
+function workPicker(pick, text) {
   const { label, input } = field(text, 'search');
   input.placeholder = t('Search: wave, Van Gogh, cat…');
   input.maxLength = 200;
@@ -3070,6 +3120,28 @@ function workPicker(pick, text = t('A work it’s about (optional)')) {
   return box;
 }
 
+// In a form: the work it goes with and "Remove", or a search for one. changed(work or null) = you chose, or removed it
+function aboutRow(art, text, changed) {
+  const row = make('div');
+  const show = work => {
+    row.className = work ? 'poem-about' : '';
+    if (!work) return row.replaceChildren(workPicker(picked => {
+      show(picked);
+      changed(picked);
+    }, text));
+    const drop = make('button', 'quiet', t('Remove'));
+    drop.setAttribute('aria-label', t`Remove the link to ${work.title}`);
+    drop.onclick = () => {
+      show(null);
+      changed(null);
+      row.querySelector('input').focus();
+    };
+    row.replaceChildren(aboutWork(work), drop);
+  };
+  show(art);
+  return row;
+}
+
 // The work a poem is about: click it to see it
 function aboutWork(art) {
   const button = make('button', 'quiet about-work');
@@ -3085,9 +3157,9 @@ function aboutWork(art) {
 
 // ---------- songs and books: on your profile, and next to the work or the artist they go with ----------
 const SHELF = {
-  song: { name: t('Song'), maker: t('Singer or composer (optional)'), add: t('+ Add a song…'), title: t('Add a song'), open: t('Listen on ') },
-  book: { name: t('Book'), maker: t('Author (optional)'), add: t('+ Add a book…'), title: t('Add a book'), open: t('See it on ') },
-  recording: { name: t('Recording'), maker: t('Who plays or sings (optional)'), add: t('+ Add a recording…'), title: t('Add a recording') },  // your own sound
+  song: { name: t('Song'), maker: t('Singer or composer (optional)'), add: t('+ Song'), title: t('Add a song'), login: work => t`To add a song to “${work}”`, open: t('Listen on ') },
+  book: { name: t('Book'), maker: t('Author (optional)'), add: t('+ Book'), title: t('Add a book'), login: work => t`To add a book to “${work}”`, open: t('See it on ') },
+  recording: { name: t('Recording'), maker: t('Who plays or sings (optional)'), add: t('+ Recording'), title: t('Add a recording'), login: work => t`To add a recording to “${work}”` },  // your own sound
 };
 
 function stopSounds(but) {
@@ -3095,54 +3167,187 @@ function stopSounds(but) {
 }
 for (const id of ['account', 'viewer']) $(id).addEventListener('close', () => stopSounds());
 
-// One song or book. In the viewer it says who likes it; on a profile, what it goes with. tools = Edit and Delete, on yours
+// 75 -> "1:15"
+const clock = seconds => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
+
+// Our own player, the same in every browser: play, a bar to move in, the time. The browser's <audio> is behind it.
+// seconds = its length, counted by the server. None: the sound is asked for its first bytes ("metadata"), to know it
+function soundPlayer({ title, file, seconds }) {
+  const box = make('div', 'sound');
+  const sound = make('audio');
+  const button = make('button');
+  const icons = ['.when-off', '.when-on'].map(name => $('play').querySelector(name).cloneNode(true));  // ▶ and ⏸
+  const bar = make('input');
+  const time = make('span', 'soft');
+  Object.assign(bar, { type: 'range', min: 0, max: 0, step: 'any', value: 0, disabled: true });
+  bar.setAttribute('aria-label', t`Position in ${title}`);
+  let held = false;  // your finger is on the bar: it's yours, not the sound's
+  let start = 0;     // where you put the bar before the sound is here
+  const lengthNow = () => Number.isFinite(sound.duration) && sound.duration || seconds || 0;  // the server counted it: nothing is downloaded before you play
+  const show = () => {
+    const length = lengthNow();
+    const at = held ? Number(bar.value) : sound.readyState ? sound.currentTime : start;
+    bar.disabled = !length;
+    bar.max = length;
+    bar.value = at;
+    bar.style.setProperty('--played', length ? at / length : 0);
+    time.textContent = at ? clock(at) + (length ? ` / ${clock(length)}` : '') : length ? clock(length) : '';
+    bar.setAttribute('aria-valuetext', length ? t`${clock(at)} of ${clock(length)}` : '');
+    button.replaceChildren(icons[Number(!sound.paused)]);
+    button.setAttribute('aria-label', sound.paused ? t`Play ${title}` : t`Pause ${title}`);
+  };
+  for (const event of ['loadedmetadata', 'durationchange', 'timeupdate', 'seeked', 'pause', 'ended']) sound.addEventListener(event, show);
+  const load = () => { sound.src ||= '/uploads/' + file; };
+  let place = 0;  // where you are in it, also when the line is cut
+  let watch, still = 0;  // while it plays: the seconds without a sound
+  const play = () => {
+    if (sound.error) reset();
+    load();
+    sound.play().catch(problem => ['AbortError', 'NotAllowedError'].includes(problem.name) ? show() : broken());  // Abort: you pressed pause at once
+  };
+  // as before the first press, but at the same place
+  const reset = () => {
+    seconds ||= lengthNow();
+    start = place;
+    sound.pause();
+    sound.removeAttribute('src');
+    sound.load();
+    show();
+  };
+  // no sound comes any more: the sound itself doesn't say why, the server does
+  const broken = async cut => {
+    const status = await fetch('/uploads/' + file, { headers: { Range: 'bytes=0-0' } }).then(answer => answer.status, () => 0);
+    if (cut && sound.paused && !sound.ended) return;  // you pressed pause meanwhile
+    reset();
+    if (cut && status && status < 400) return play();  // it's back already
+    toast(status === 404 ? t('This recording is no longer here') : status && status < 500 ? t('This browser can’t play it') : SERVER_DOWN);
+  };
+  sound.addEventListener('timeupdate', () => {  // cut, Firefox jumps to the end: that isn't where you were
+    if (!sound.error || Math.abs(sound.currentTime - place) < 2) place = sound.currentTime;
+  });
+  sound.addEventListener('ended', () => sound.error && place < lengthNow() - 2 && broken(true));
+  sound.addEventListener('progress', () => { still = 0; });  // slow, but it comes
+  sound.addEventListener('play', () => {  // Chrome and Safari's engine wait without a word, for ever
+    clearInterval(watch);
+    let last = still = 0;
+    watch = setInterval(() => {
+      if (sound.paused) return clearInterval(watch);
+      still = sound.currentTime === last ? still + 1 : 0;
+      last = sound.currentTime;
+      if (still < 4) return;
+      clearInterval(watch);
+      broken(true);
+    }, 1000);
+  });
+  const moveTo = seconds => {
+    place = seconds;
+    if (sound.readyState) sound.currentTime = seconds;
+    else start = seconds;
+    show();
+  };
+  sound.addEventListener('loadedmetadata', () => {
+    if (start) sound.currentTime = start;
+    start = 0;
+  });
+  sound.oncanplay = () => {  // Safari's engine: ready, it sometimes still says 0, and the length comes without a word
+    if (!sound.duration) for (const later of [300, 1500, 4000]) setTimeout(show, later);
+  };
+  sound.onplay = () => {  // one at a time
+    hush();
+    stopSounds(sound);
+    show();
+  };
+  const toggle = () => sound.paused ? play() : sound.pause();
+  button.onclick = toggle;
+  bar.oninput = () => {
+    held = true;
+    show();
+  };
+  bar.onchange = () => {
+    held = false;
+    moveTo(Number(bar.value));
+  };
+  bar.onkeydown = event => {
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const step = { ArrowLeft: -5, ArrowDown: -5, ArrowRight: 5, ArrowUp: 5, PageDown: -30, PageUp: 30 }[event.key];
+    if (event.key !== ' ' && !step) return;
+    event.preventDefault();
+    if (!step) return event.repeat || toggle();
+    moveTo(Math.min(Math.max(0, (sound.readyState ? sound.currentTime : start) + step), lengthNow()));
+  };
+  sound.preload = 'metadata';
+  if (!seconds) load();  // else only when you press play: Safari's engine takes all of it, even with preload="none"
+  show();
+  box.append(button, bar, time, sound);
+  return box;
+}
+
+// One song, book or recording: the work it goes with, its title, then where it takes you.
+// In the viewer it says who likes it. tools = Edit and Delete, on yours
 function thingRow(thing, tools = []) {
   const row = make('li', 'thing');
   row.id = 'thing-' + thing.id;
+  const text = make('div', 'thing-text');
   const title = make('b', '', thing.title);
   title.dir = 'auto';
-  row.append(make('span', 'soft', SHELF[thing.kind].name + (thing.maker ? t` by ${thing.maker}` : '') + (thing.public ? '' : t(' · Private'))), title);
+  text.append(title, make('span', 'soft', SHELF[thing.kind].name + (thing.maker ? t` by ${thing.maker}` : '') + (thing.public ? '' : t(' · Private'))));
   if (thing.note) {
-    const note = make('p', '', thing.note);
+    const note = make('p', 'note', thing.note);
     note.dir = 'auto';
-    row.append(note);
+    text.append(note);
+    if (thing.note.length > 150 || thing.note.split('\n').length > 3) text.append(fold(note, t('Read the whole note')));
   }
-  if (thing.file) {
-    const sound = make('audio');
-    Object.assign(sound, { controls: true, preload: 'none', src: '/uploads/' + thing.file });
-    sound.setAttribute('aria-label', thing.title);
-    sound.onerror = () => toast(t('This browser can’t play it'));
-    sound.onplay = () => {  // one at a time
-      hush();
-      stopSounds(sound);
-    };
-    row.append(sound);
-  }
-  const links = make('div', 'poem-tools');
+  if (thing.file) text.append(soundPlayer(thing));
+  const links = make('div', 'thing-links');
+  const linkTo = (words, open, box = links) => {
+    const link = make('button', 'quiet');
+    link.append(make('span', '', words));
+    link.onclick = open;
+    box.append(link);
+    return link;
+  };
   const site = thing.link.split('/')[2]?.replace(/^www\./, '');  // where it goes, before you click
   if (site) {
     const link = make('a', 'quiet', SHELF[thing.kind].open + site);
     Object.assign(link, { href: thing.link, target: '_blank', rel: 'noopener noreferrer nofollow' });
+    link.append(iconOf('met-link'));  // the same arrow: another site
     links.append(link);
   }
+  let picture = make('span', 'tile ' + thing.kind);
   if (thing.display_name) {
-    const who = make('button', 'quiet', (thing.file ? t`Shared by ${thing.display_name}` : t`Liked by ${thing.display_name}`));
-    who.onclick = () => leaveViewer('#user/' + thing.username);
-    links.append(who);
-  } else {
-    if (thing.art) row.append(aboutWork(thing.art));
+    linkTo(thing.file ? t`Shared by ${thing.display_name}` : t`Liked by ${thing.display_name}`, () => leaveViewer('#user/' + thing.username));
+  } else if (thing.art || thing.artist) {
+    const goes = make('div', 'goes-with');  // one line: the work, which gives up some of its title, and the artist
+    links.append(goes);
+    if (thing.art) {
+      const { id, title } = thing.art;
+      const open = () => openLinkedWork(id);
+      const work = linkTo(title, open, goes);
+      work.title = title;
+      work.setAttribute('aria-label', t('See the work: ') + title);
+      const cover = make('img', 'cover');
+      cover.alt = '';
+      cover.onclick = open;  // for a finger or a mouse: the words beside it are the real button
+      getImages({ id }).then(images => { cover.src = images.small || images.large; }).catch(() => {});
+      cover.onerror = () => cover.replaceWith(make('span', 'tile ' + thing.kind));
+      picture = cover;
+    }
     if (thing.artist) {
-      const artist = make('button', 'quiet', t`Goes with ${thing.artist}`);
-      artist.onclick = () => searchFor(thing.artist);
-      links.append(artist);
+      const words = t`Goes with ${thing.artist}`;
+      linkTo(thing.art ? thing.artist : words, () => searchFor(thing.artist), goes).setAttribute('aria-label', words);
     }
   }
-  links.append(...tools);
-  if (links.firstChild) row.append(links);
+  if (links.firstChild) text.append(links);
+  if (tools.length) {
+    const box = make('div', 'thing-tools');
+    box.append(...tools);
+    text.append(box);
+  }
+  row.append(picture, text);
   return row;
 }
 
-// A new one, or yours to change. Only the title is needed: the rest is folded
+// A new one, or yours to change. Only the title is needed: what's rare is folded
 function thingForm(kind, thing, buttonText, done) {
   const title = field(t('Title'), 'text', thing?.title);
   const maker = field(SHELF[kind].maker, 'text', thing?.maker);
@@ -3168,11 +3373,20 @@ function thingForm(kind, thing, buttonText, done) {
   let art = thing?.art;
   const sound = field(t('Your recording'), 'file');
   sound.input.accept = '.mp3,.m4a,audio/mpeg,audio/mp4,audio/x-m4a';
-  addRule(sound, t('MP3 or M4A, 20 MB at most. A voice memo on an iPhone: Share, then Save to Files.'));
+  sound.label.classList.add('pick');  // like your profile picture: our button, not the browser's
+  const choose = addRule(sound, t('Choose a recording'));
+  const chosen = addRule(sound, '');
+  chosen.className = 'chosen';
+  addRule(sound, t('MP3 or M4A, 20 MB at most. A voice memo on an iPhone: Share, then Save to Files.')).className = 'rule';
   sound.input.required = true;
-  sound.input.onchange = () => { title.input.value ||= (sound.input.files[0]?.name || '').replace(/\.\w+$/, '').replace(/_/g, ' ').slice(0, 150); };
+  sound.input.onchange = () => {
+    const file = sound.input.files[0];
+    choose.textContent = file ? t('Choose another one') : t('Choose a recording');
+    chosen.textContent = file ? `${file.name} · ${t`${(file.size / 1048576).toLocaleString(LOCALE, { maximumFractionDigits: 1 })} MB`}` : '';
+    title.input.value ||= (file?.name || '').replace(/\.\w+$/, '').replace(/_/g, ' ').slice(0, 150);
+  };
   const hasSound = kind === 'recording';
-  const form = makeForm('', [...(hasSound && !thing?.id ? [sound] : []), title, maker, isPublic], buttonText, async () => {
+  const form = makeForm('', [...(hasSound && !thing?.id ? [sound] : []), title, maker, ...(hasSound ? [] : [link]), isPublic], buttonText, async () => {
     const typed = link.input.value.trim();
     const fields = { kind, title: title.input.value, maker: maker.input.value, note: note.input.value, artist: artist.input.value,
       link: typed && !/^[a-z]+:/i.test(typed) ? 'https://' + typed : typed, art_id: art?.id, public: isPublic.input.checked };
@@ -3180,34 +3394,55 @@ function thingForm(kind, thing, buttonText, done) {
       const file = sound.input.files[0];
       if (file.size > MAX_SOUND) throw new Error(t('Recordings must be under 20 MB'));
       // all in one go: nothing is left on the server if it fails. Not in the address: those are written in the log
-      return done((await post('/api/recordings', file, { 'X-Fields': encodeURIComponent(JSON.stringify(fields)) })).id);
+      const button = form.querySelector('[type=submit]');
+      let sent = 0, left = false;
+      const say = part => {
+        sent = part;
+        button.textContent = t`Sending… ${Math.floor(part * 100)}%`;
+      };
+      say(0);
+      form.tabIndex = -1;
+      form.focus({ preventScroll: true });  // the button is off now: without this the keyboard is nowhere, and Escape closes the profile
+      // Cancel, or another page, whatever the way: the form is gone, so the recording must not arrive
+      const sending = new AbortController();
+      const watch = setInterval(() => {
+        if (form.isConnected && $('account').open) return;
+        left = true;
+        if (sent < 1) sending.abort();
+      }, 100);
+      try {
+        const { id } = await post('/api/recordings', file, { 'X-Fields': encodeURIComponent(JSON.stringify(fields)) }, say, sending.signal)
+          .catch(problem => {
+            if (left && sent === 1 && problem.message === SERVER_DOWN) toast(t('Cancelled too late: this recording may be on your profile'));
+            throw left ? new Error(t('Not sent')) : problem;
+          });
+        if (!left && form.isConnected && $('account').open) return done(id);
+        // you left when all of it had gone already: it must not stay, even if the line is bad
+        let gone = false;
+        for (const pause of [0, 2000, 6000]) {
+          await new Promise(resolve => setTimeout(resolve, pause));
+          gone ||= await post(`/api/shelf/${id}/delete`).then(() => true, () => false);
+          if (gone) break;
+        }
+        if (!gone) toast(t('Cancelled too late: this recording may be on your profile'));
+        throw new Error(t('Not sent'));
+      } finally {
+        clearInterval(watch);
+        button.textContent = buttonText;  // for another try
+      }
     }
     const { id } = await post(thing?.id ? `/api/shelf/${thing.id}/edit` : '/api/shelf', fields);
     done(thing?.id || id);
   });
-  const row = make('div');
-  const setArt = work => {
+  const row = aboutRow(art, t('A work it goes with (optional)'), work => {
     art = work;
-    row.className = art ? 'poem-about' : '';
-    if (!art) return row.replaceChildren(workPicker(picked => {
-      setArt(picked);
-      row.querySelector('button:last-child').focus();
-    }, t('A work it goes with (optional)')));
-    const drop = make('button', 'quiet', t('Remove'));
-    drop.type = 'button';
-    drop.setAttribute('aria-label', t`Remove the link to ${art.title}`);
-    drop.onclick = () => {
-      setArt(null);
-      row.querySelector('input').focus();
-    };
-    row.replaceChildren(aboutWork(art), drop);
-  };
-  setArt(art);
+    if (art) row.querySelector('button:last-child').focus();
+  });
   const more = make('details', 'more-fields');
-  more.open = Boolean(thing?.id && (thing.link || thing.note || thing.artist || thing.art));
-  more.append(make('summary', '', hasSound ? t('Note, the art it goes with') : t('Link, note, the art it goes with')), ...(hasSound ? [] : [link.label]), note.label, row, artist.label);
+  more.open = Boolean(thing?.id && (thing.note || thing.artist || thing.art));
+  more.append(make('summary', '', t('Note, the art it goes with')), note.label, row, artist.label);
   if (hasSound) note.label.firstChild.textContent = t('About it (optional)');
-  if (art && !thing.id) maker.label.after(row);  // you come from that work: it shows
+  if (art && !thing.id) form.prepend(row);  // you come from that work: it's first, like in a poem
   isPublic.label.before(more);
   return form;
 }
@@ -3217,6 +3452,19 @@ function shelfSection(profile) {
   const section = make('section');
   const list = make('ul', 'shelf');
   const key = 'shelf:' + username;
+  const edit = make('button', 'quiet', t('Edit'));  // like the artists': Edit and Delete show on each one
+  edit.ariaPressed = 'false';
+  const words = [t('Edit your music and books'), t('Done with your music and books')];
+  edit.onclick = () => {
+    edit.ariaPressed = String(edit.ariaPressed !== 'true');
+    sayEditing(edit, list, words);  // not draw(): a recording that plays would stop
+  };
+  const rows = new Map();  // what a thing says -> its row, kept as long as it says the same
+  const rowOf = thing => {
+    const key = JSON.stringify(thing);
+    if (!rows.has(key)) rows.set(key, thingRow(thing, mine ? toolsOf(thing) : []));
+    return rows.get(key);
+  };
   const changing = new Map();  // id -> the place of its open form: it stays when another row changes
   // after a change: the server has the last word (an artist's name as the museum writes it)
   const again = async id => {
@@ -3225,9 +3473,10 @@ function shelfSection(profile) {
     profile.shelf = fresh.shelf;
     draw();
     countAgain(profile);
-    const row = $('thing-' + id);
+    const row = list.querySelector('#thing-' + id);  // not $(): the work behind can have the same one beside it
     row?.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
-    (row?.querySelector('.edit') || section.querySelector('.add'))?.focus({ preventScroll: true });
+    if (row) row.tabIndex = -1;
+    ((edit.ariaPressed === 'true' && row?.querySelector('.edit')) || row || section.querySelector('.add'))?.focus({ preventScroll: true });
   };
   const toolsOf = thing => {
     const edit = make('button', 'quiet edit', t('Edit'));
@@ -3239,7 +3488,7 @@ function shelfSection(profile) {
         again(id);
         toast(t('Saved'));
       });
-      const row = $('thing-' + thing.id);
+      const row = list.querySelector('#thing-' + thing.id);
       const place = make('li');
       canClose(form, () => {
         changing.delete(thing.id);
@@ -3266,11 +3515,17 @@ function shelfSection(profile) {
   };
   const draw = () => {
     const { shelf } = profile;
-    const first = shelf.length > 8 && !unfolded.has(key) ? 6 : shelf.length;  // like the poems
-    list.replaceChildren(...shelf.slice(0, first).map(thing => changing.get(thing.id) || thingRow(thing, mine ? toolsOf(thing) : [])));
-    if (!shelf.length) list.append(make('li', 'soft', t('Nothing here yet. A song that goes with a painting, a book you love…')));
+    const first = shelf.length > 4 && !unfolded.has(key) ? 3 : shelf.length;  // the poems come after
+    const wanted = shelf.slice(0, first).map(thing => changing.get(thing.id) || rowOf(thing));
+    // only what changed moves: a sound stops when its row leaves the page, even for a moment
+    for (const row of [...list.children]) if (!wanted.includes(row)) row.remove();
+    wanted.forEach((row, i) => list.children[i] !== row && list.insertBefore(row, list.children[i] || null));
+    if (!shelf.length) list.append(emptyRow('song', t('Nothing here yet. A song that goes with a painting, a book you love…'), 'li'));
+    edit.hidden = !shelf.length;
+    if (!shelf.length) edit.ariaPressed = 'false';
+    sayEditing(edit, list, words);
     if (first < shelf.length) {
-      const more = make('button', 'quiet more', t`Show ${shelf.length - first} more`);
+      const more = make('button', 'quiet row more', t`Show ${shelf.length - first} more`);
       more.onclick = () => {
         unfolded.add(key);
         draw();
@@ -3284,10 +3539,15 @@ function shelfSection(profile) {
     }
   };
   draw();
-  section.append(make('h3', '', t('Music and books')), list);
+  const title = make('div', 'section-title');
+  title.append(make('h3', '', t('Music and books')));
+  const card = cardWith(list);
+  section.append(title, card);
   if (mine) {
-    section.append(...Object.keys(SHELF).map(kind => {
-      const add = addButton(SHELF[kind].add, () => {
+    title.append(edit);
+    const adds = make('div', 'adds');
+    adds.append(...Object.entries(SHELF).map(([kind, { add: words, title }]) => {
+      const add = addButton(words, () => {
         const form = thingForm(kind, null, t('Add'), id => {
           form.replaceWith(add);
           again(id);
@@ -3295,8 +3555,10 @@ function shelfSection(profile) {
         });
         return form;
       });
+      add.setAttribute('aria-label', title);
       return add;
     }));
+    card.append(adds);
   }
   return section;
 }
@@ -3305,7 +3567,7 @@ function shelfSection(profile) {
 async function showThing(username, id) {
   unfolded.add('shelf:' + username);
   await showProfile(username);
-  const row = $('thing-' + id);
+  const row = $('account-body').querySelector('#thing-' + id);
   if (!row) return;  // deleted meanwhile
   for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);  // after Safari's scroll, see goDown()
   row.tabIndex = -1;
@@ -3346,7 +3608,7 @@ async function showAdding(kind, id) {
   const work = await fetchPage('/api/work/' + id, hash, () => showAdding(kind, id),
     [t('That work isn’t here'), t('So there is nothing to add to it.')]);
   if (!work) return;
-  if (!me) return showLogin(() => showAdding(kind, id), t`To add a song or a book to “${short(work.title)}”`);
+  if (!me) return showLogin(() => showAdding(kind, id), SHELF[kind].login(short(work.title)));
   const leave = () => {
     $('account-body').replaceChildren();
     pageHash = '';  // the next one makes a new form
@@ -3401,29 +3663,30 @@ function likeOf(poem, mine) {
 
 // On your profile, only for you: the poems you liked, to find them again
 function likedPoems(liked) {
-  const section = make('section');
-  const list = make('div', 'things');
-  const tile = poem => {
-    const open = make('button', 'poem-link');
-    open.append(make('b', '', poem.title), make('span', 'soft', t`${kindName(poem)} by ${poem.display_name}`));
+  const card = cardWith();
+  const rowOf = poem => {
+    const open = make('button', 'quiet open-row liked-poem');
+    const text = make('span', 'row-text');
+    const title = make('b', '', poem.title);
+    title.dir = 'auto';
+    text.append(title, make('span', 'soft', t`${kindName(poem)} by ${poem.display_name}`));
+    open.append(text);
     open.onclick = () => showPoem(poem.id);
     return open;
   };
-  const first = liked.length > 14 && !unfolded.has('liked:') ? 12 : liked.length;
-  list.append(...liked.slice(0, first).map(tile));
-  section.append(make('h3', '', t('Poems you like')), list);
+  const first = liked.length > 7 && !unfolded.has('liked:') ? 5 : liked.length;
+  card.append(...liked.slice(0, first).map(rowOf));
   if (first < liked.length) {
     const more = make('button', 'quiet row more', t`Show ${liked.length - first} more`);
     more.onclick = () => {
       unfolded.add('liked:');  // no username has a colon
-      const rest = liked.slice(first).map(tile);
-      list.append(...rest);
-      more.remove();
+      const rest = liked.slice(first).map(rowOf);
+      more.replaceWith(...rest);
       rest[0].focus({ preventScroll: true });
     };
-    section.append(more);
+    card.append(more);
   }
-  return section;
+  return sectionOf(liked.some(isStory) ? t('Poems and stories you like') : t('Poems you like'), card);
 }
 
 function deletePoemButton(poem, then) {
@@ -3445,7 +3708,8 @@ const openPoems = new Map();   // id -> open or folded, the poems where you chos
 const unfolded = new Set();  // the profiles where you pressed "Show more": still so when you come Back from a poem
 function poemSection(profile) {
   const { mine, poems, username } = profile;
-  const section = make('section');
+  const list = cardWith();
+  const section = sectionOf(mine ? t('Your poems and stories') : poems.some(isStory) ? t('Poems and stories') : t('Poems'), list);
   const cards = new Map();  // poem id -> its card
   const forms = new Map();  // poem id -> the form in its place, while you edit it
   const pin = async (poem, on) => {
@@ -3458,12 +3722,12 @@ function poemSection(profile) {
   };
   const arrange = () => {  // the pinned one, then the newest first
     poems.sort((a, b) => b.pinned - a.pinned || b.id - a.id);
-    const end = section.querySelector(':scope > .more');
+    const end = list.querySelector(':scope > .more');
     for (const { id } of poems) {
       const card = cards.get(id);
       if (!card) continue;  // still behind "Show more"
       card.sayPinned();
-      section.insertBefore(forms.get(id) || card, end);
+      list.insertBefore(forms.get(id) || card, end);
     }
   };
   // a poem you left half written: easy to forget, so it says so. One press, and you go on
@@ -3484,14 +3748,23 @@ function poemSection(profile) {
         return row.replaceWith(newPoem({ art: { id: Number(about) } }, []));
       }
       else if (!forms.has(edited.id)) {
-        if (!cards.has(edited.id)) section.querySelector(':scope > .more').click();
-        cards.get(edited.id).querySelector('.edit').click();
+        if (!cards.has(edited.id)) list.querySelector(':scope > .more').click();
+        await cards.get(edited.id).querySelector('.edit').onclick();
+        if (!forms.has(edited.id)) return;  // the server is away
       }
       row.remove();
       (forms.get(edited?.id) || section.querySelector('.poem-form')).scrollIntoView({ block: 'nearest' });
     };
     return row;
   });
+  // a profile comes with the start of its long stories only: 100 whole ones are 3 MB. -> is it whole now?
+  const makeWhole = async poem => {
+    if (!poem.cut) return true;
+    const { body } = await getJSON('/api/poems/' + poem.id).catch(() => ({}));
+    if (body === undefined) toast(SERVER_DOWN);
+    else Object.assign(poem, { body, cut: 0 });
+    return !poem.cut;
+  };
   const isShort = poem => poem.body.length < 800 && poem.body.split('\n').length < 20;
   const poemCard = (poem, open = isShort(poem)) => {
     const card = make('details', 'poem');
@@ -3507,7 +3780,17 @@ function poemSection(profile) {
     const firstLine = make('span', 'first-line', poem.body.trim().split('\n')[0]);  // folded: enough to know which one it is
     firstLine.dir = 'auto';
     summary.append(firstLine);
-    card.append(summary, versesOf(poem));
+    let verses = versesOf(poem);
+    card.append(summary, verses);
+    const showWhole = () => {
+      const all = versesOf(poem);
+      verses.replaceWith(all);
+      verses = all;
+      card.ontoggle = null;
+    };
+    if (poem.cut) card.ontoggle = async () => {  // you open it: now the rest
+      if (card.open && await makeWhole(poem)) showWhole();
+    };
     if (poem.art) card.append(aboutWork(poem.art));
     const page = make('button', 'quiet', t('Open'));
     page.setAttribute('aria-label', t('Open ') + poem.title);
@@ -3528,7 +3811,9 @@ function poemSection(profile) {
     pinButton.onclick = () => pin(poem, !pinned());
     const edit = make('button', 'quiet edit', t('Edit'));
     edit.setAttribute('aria-label', t('Edit ') + poem.title);
-    edit.onclick = () => {
+    edit.onclick = async () => {
+      if (!await makeWhole(poem) || forms.has(poem.id)) return;  // the form must never save half of it
+      if (card.ontoggle) showWhole();  // for when you come back with Cancel
       const form = poemForm(poem, t('Save changes'), saved => {
         forms.delete(poem.id);
         const fresh = poemCard(saved, true);
@@ -3551,33 +3836,31 @@ function poemSection(profile) {
     }));
     return card;
   };
-  section.append(make('h3', '', mine ? t('Your poems and stories') : poems.some(isStory) ? t('Poems and stories') : t('Poems')));
   // back = what comes back when the form is done
   const newPoem = (about, back) => {
     const form = poemForm(about, about?.kind === 'story' ? t('Add') : t('Add poem'), saved => {
       poems.unshift(saved);
       const fresh = poemCard(saved, true);
-      form.replaceWith(...back, fresh);
+      form.replaceWith(...back);
+      arrange();
       countAgain(profile);
       fresh.querySelector('summary').focus();
       toast(t('Added to your profile'));
     }, back.length ? putBack(...back) : form => form.remove());
     return form;
   };
-  if (mine) {  // it shows while there is no poem, draft or form: see style.css
-    const hint = make('div', 'taste no-poems');
-    hint.append(make('p', 'soft', t('No poems yet. Write your first one: a haiku is only 3 lines.')));
-    section.append(hint);
-  }
   if (mine) {
-    const story = addButton(t('+ New story…'), button => newPoem({ kind: 'story' }, [button]));
+    const hint = emptyRow('poem', t('No poems yet. Write your first one: a haiku is only 3 lines.'));
+    hint.classList.add('no-poems');  // it shows while there is no poem, draft or form: see style.css
+    const story = addButton(t('+ New story'), button => newPoem({ kind: 'story' }, [button]));
     story.classList.add('new-story');
-    section.append(addButton(t('+ New poem…'), button => newPoem(null, [button])), story);
+    const adds = make('div', 'adds');
+    adds.append(addButton(t('+ New poem'), button => newPoem(null, [button])), story);
+    list.append(hint, adds, ...draftRows());
   }
-  if (mine) section.append(...draftRows());
   const first = poems.length > 12 && !unfolded.has(username) ? 10 : poems.length;  // never a button for one or two
   // up to 4 poems are all open. More: the 2 newest, and the others as a list of titles, not metres of page
-  section.append(...poems.slice(0, first).map((poem, i) => poemCard(poem, isShort(poem) && (poems.length <= 4 || i < 2))));
+  list.append(...poems.slice(0, first).map((poem, i) => poemCard(poem, isShort(poem) && (poems.length <= 4 || i < 2))));
   const others = poems.slice(first);  // now: the list changes when you add one
   if (others.length) {
     const more = make('button', 'quiet row more', t`Show ${others.length} more`);
@@ -3588,7 +3871,7 @@ function poemSection(profile) {
       arrange();  // one unpinned meanwhile goes back between them
       rest[0].querySelector('summary').focus({ preventScroll: true });
     };
-    section.append(more);
+    list.append(more);
   }
   return section;
 }
@@ -3969,7 +4252,7 @@ function passwordForm() {
 function deleteAccountForm() {
   const password = field(t('Type your password to confirm'), 'password');
   const form = makeForm(t('Delete account'), [password], t('Delete my account forever'), async () => {
-    if (!confirm(t('Delete your account, all your collections, pictures and poems? This cannot be undone.'))) return;
+    if (!confirm(t('Delete your account and everything in it: collections, pictures, poems, stories, songs, books and recordings? This cannot be undone.'))) return;
     await post('/api/account/delete', { password: password.input.value });
     keep('drafts', null);
     await refreshMe();
@@ -4262,6 +4545,7 @@ async function showCollection(id) {
         artist: t`Uploaded by ${collection.display_name}`,
         images: Promise.resolve(uploaded(item.filename)),
       });
+  makeSmallOnes(collection.items.filter(item => item.no_small));
   const metWorks = everything.filter(work => !work.isPicture);
   const openAt = (work, thumbnail) => {
     viewing = everything;

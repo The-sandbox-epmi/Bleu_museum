@@ -183,7 +183,8 @@ CREATE TABLE IF NOT EXISTS shelf (
     artist  TEXT COLLATE NOCASE,
     public  INTEGER NOT NULL DEFAULT 1,
     created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    file    TEXT  -- a recording's sound, in uploads/
+    file    TEXT,  -- a recording's sound, in uploads/
+    seconds REAL   -- how long it is
 );
 CREATE INDEX IF NOT EXISTS shelf_user ON shelf(user_id);
 CREATE INDEX IF NOT EXISTS shelf_art ON shelf(art_id);
@@ -250,6 +251,11 @@ def init():
         con.execute("CREATE INDEX IF NOT EXISTS poems_made ON poems(public, art_id, user_id, created, kind, title)")
         if "file" not in columns("shelf"):
             con.execute("ALTER TABLE shelf ADD COLUMN file TEXT")
+        if "seconds" not in columns("shelf"):
+            con.execute("ALTER TABLE shelf ADD COLUMN seconds REAL")
+            for row in con.execute("SELECT id, file FROM shelf WHERE file IS NOT NULL").fetchall():
+                with suppress(OSError):  # gone, or not readable: the browser finds the length itself
+                    con.execute("UPDATE shelf SET seconds = ? WHERE id = ?", (seconds_of((UPLOADS / row["file"]).read_bytes()), row["id"]))
         con.execute("CREATE INDEX IF NOT EXISTS poems_art ON poems(art_id)")  # here: an old table has no art_id before
         pics = columns("pics")
         if "title" not in pics:
@@ -747,7 +753,7 @@ def profile(username, viewer):
             c["cover_pic"] = value if kind == "pic" else None
         out["artists"] = artists_of(con, p["id"])
         out["poems"] = [dict(r) for r in con.execute(
-            f"SELECT id, title, body, public, art_id, kind, pinned, {LIKES} FROM poems m WHERE user_id = ? AND (public = 1 OR ?) ORDER BY pinned DESC, id DESC",
+            f"SELECT id, title, substr(body, 1, {POEM_START}) AS body, length(body) > {POEM_START} AS cut, public, art_id, kind, pinned, {LIKES} FROM poems m WHERE user_id = ? AND (public = 1 OR ?) ORDER BY pinned DESC, id DESC",
             (viewer, p["id"], mine))]
         out["shelf"] = [dict(r) for r in con.execute(
             f"SELECT {THING} FROM shelf s WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC", (p["id"], mine))]
@@ -909,7 +915,7 @@ def poems_about(art_ids, each=1, kind="", viewer=None, first=(), before=0):
     before = only the poems older than this one, counted from there."""
     with closing(connect()) as con:
         rows = con.execute(f"""SELECT * FROM (
-                                 SELECT m.id, m.title, substr(m.body, 1, {POEM_START}) AS body, m.kind, m.art_id, u.username, p.display_name, {LIKES},
+                                 SELECT m.id, m.title, substr(m.body, 1, {POEM_START}) AS body, length(m.body) > {POEM_START} AS cut, m.kind, m.art_id, u.username, p.display_name, {LIKES},
                                         count(*) OVER (PARTITION BY m.art_id) AS n,
                                         row_number() OVER (PARTITION BY m.art_id ORDER BY m.id IN ({','.join('?' * len(first))}) DESC, m.id DESC) AS place
                                  FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
@@ -933,9 +939,9 @@ def works_with_poems(kind="", limit=500):
 
 
 def poem_starts(ids):
-    """{poem id: how it begins}"""
+    """{poem id: how it begins, one letter more than what is shown: it says if there is a rest}"""
     with closing(connect()) as con:
-        return dict(tuple(r) for r in con.execute(f"SELECT id, substr(body, 1, ?) FROM poems WHERE id IN ({','.join('?' * len(ids))})", (POEM_START, *ids)))
+        return dict(tuple(r) for r in con.execute(f"SELECT id, substr(body, 1, ?) FROM poems WHERE id IN ({','.join('?' * len(ids))})", (POEM_START + 1, *ids)))
 
 
 def made_by_people(limit=1000, texts=True):
@@ -1028,7 +1034,7 @@ def like_poem(uid, poem_id, on):
 
 # ---------- Songs and books ----------
 
-THING = "s.id, s.kind, s.title, s.maker, s.link, s.note, s.art_id, s.artist, s.public, s.file"
+THING = "s.id, s.kind, s.title, s.maker, s.link, s.note, s.art_id, s.artist, s.public, s.file, s.seconds"
 
 
 def thing_fields(kind, title, maker, link, note, art_id, artist, public):
@@ -1071,10 +1077,11 @@ def add_recording(uid, fields, sound):
         if every >= MAX_THINGS:
             raise Bad(403, f"You have {MAX_THINGS} songs and books, the most there can be: delete one first")
         name = save_sound(sound)
+        seconds = seconds_of((UPLOADS / name).read_bytes())
         try:
             with closing(connect()) as con, con:
-                return con.execute("""INSERT INTO shelf (kind, title, maker, link, note, art_id, artist, public, user_id, file)
-                                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (*fields, uid, name)).lastrowid
+                return con.execute("""INSERT INTO shelf (kind, title, maker, link, note, art_id, artist, public, user_id, file, seconds)
+                                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (*fields, uid, name, seconds)).lastrowid
         except Exception:
             remove_file(name)
             raise
@@ -1134,6 +1141,32 @@ def mp3_frame(data, at):
     version = head[1] >> 3 & 3  # 3: MPEG 1. 2: MPEG 2, half the frequency. 0: MPEG 2.5, a quarter
     hertz = (44100, 48000, 32000)[head[2] >> 2 & 3] // {3: 1, 2: 2, 0: 4}[version]
     return (144 if version == 3 else 72) * 1000 * MP3_RATES[version == 3][head[2] >> 4] // hertz + (head[2] >> 1 & 1)
+
+
+def seconds_of(data):
+    """How long a recording lasts, from save_sound()'s file: a browser would download it to know. None: it doesn't say."""
+    number = lambda at, size: int.from_bytes(data[at:at + size], "big")
+    if data[4:8] != b"ftyp":
+        at, seconds = 0, 0
+        while size := mp3_frame(data, at):
+            version = data[at + 1] >> 3 & 3
+            seconds += (1152 if version == 3 else 576) / ((44100, 48000, 32000)[data[at + 2] >> 2 & 3] // {3: 1, 2: 2, 0: 4}[version])
+            at += size
+        return round(seconds, 2) or None
+    at, end = 0, len(data)
+    while at + 8 <= end:  # moov > mvhd: how many ticks, and how many in a second
+        size, kind, head = number(at, 4), data[at + 4:at + 8], 8
+        if size == 1:
+            size, head = number(at + 8, 8), 16
+        if kind == b"mvhd":
+            body = at + head
+            long = data[body:body + 1] == b"\1"  # bigger numbers
+            ticks, length, unknown = (number(body + 20, 4), number(body + 24, 8), 2**64 - 1) if long else (number(body + 12, 4), number(body + 16, 4), 2**32 - 1)
+            return round(length / ticks, 2) or None if ticks and length != unknown else None
+        if size and size < head:
+            break
+        at += head if kind == b"moov" else size or end - at
+    return None
 
 
 def strip_mp3(data):
@@ -1364,6 +1397,10 @@ def collection(cid, viewer):
                         else {"type": "pic", **pics[key], "position": place}
                         for kind, key, place, *_ in ordered(con, cid)]
     out["mine"] = out.pop("user_id") == viewer
+    if out["mine"]:  # the page makes the ones that are missing
+        for item in out["items"]:
+            if item["type"] == "pic":
+                item["no_small"] = not (UPLOADS / small_name(item["filename"])).exists()
     return out
 
 
@@ -1480,6 +1517,21 @@ def small_name(name):
     return name.rsplit(".", 1)[0] + "-small.jpg"
 
 
+def save_small(name, small):
+    if small.startswith(b"\xff\xd8\xff") and len(small) <= MAX_SMALL and 0 < max(picture_size(small)) <= 1000:
+        (UPLOADS / small_name(name)).write_bytes(strip_jpeg(small))
+        return True
+
+
+def add_small(uid, pic_id, small):
+    """The small copy of a picture from before they existed: its owner's page makes it."""
+    with upload_lock:  # not while the picture is deleted
+        with closing(connect()) as con:
+            name = owned_pic(con, uid, pic_id)
+        if not (UPLOADS / small_name(name)).exists() and not save_small(name, small):
+            raise Bad(415, "Only JPEG or PNG pictures")
+
+
 def add_pic(uid, cid, data, small=b""):
     """small = the page's own small copy (a JPEG). One that isn't small, or isn't a JPEG, is left out."""
     # one upload at a time: 10 sent at once would all pass the count before any row exists
@@ -1492,8 +1544,7 @@ def add_pic(uid, cid, data, small=b""):
                 raise Bad(403, f"You have {MAX_PICS} pictures, the most there can be: delete some first")
         name = save_upload(data)
         try:
-            if small.startswith(b"\xff\xd8\xff") and len(small) <= MAX_SMALL and 0 < max(picture_size(small)) <= 1000:
-                (UPLOADS / small_name(name)).write_bytes(strip_jpeg(small))
+            save_small(name, small)
             with closing(connect()) as con, con:
                 return con.execute("INSERT INTO pics (collection_id, filename, position) VALUES (?, ?, ?)",
                                    (cid, name, next_position(con, cid))).lastrowid
@@ -1519,10 +1570,11 @@ def caption_pic(uid, pic_id, title):
 
 
 def delete_pic(uid, pic_id):
-    with closing(connect()) as con, con:
-        filename = owned_pic(con, uid, pic_id)
-        con.execute("DELETE FROM pics WHERE id = ?", (pic_id,))
-    remove_file(filename)
+    with upload_lock:  # not while its small copy arrives
+        with closing(connect()) as con, con:
+            filename = owned_pic(con, uid, pic_id)
+            con.execute("DELETE FROM pics WHERE id = ?", (pic_id,))
+        remove_file(filename)
 
 
 def list_users():

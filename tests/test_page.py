@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -69,6 +70,11 @@ class Visited(server.Handler):
             return super().get(u, uid)
         return server.SENT
 
+    def receive(self, size):
+        if size > 5_000_000:  # a slow line: there is time to press Cancel
+            time.sleep(1.5)
+        return super().receive(size)
+
     def post(self, u, uid):
         if u.path != "/test-done":
             return super().post(u, uid)
@@ -121,6 +127,8 @@ class Page(test_accounts.TinyMuseum, test_accounts.Base):
     def test_a_visit(self):
         if not (CHROME if self.browser == "chrome" else PLAYWRIGHT):
             self.skipTest(f"no {self.browser} here: see the top of this file")
+        for tries in server.signups, server.fails:  # the visits share an address: 10 accounts an hour, 5 wrong passwords a minute
+            tries.clear()
         cat = {"Title": "Sleeping cat", "Artist Display Name": "Utagawa Kuniyoshi|Hobbs, Brockunier and Company", "Tags": "Cats", "Is Highlight": "True"}
         self.build({"Object ID": 1, **cat}, {"Object ID": 2, **cat, "Title": "Two cats"},
                    {"Object ID": 3, "Title": "Vase", "Is Highlight": "True"}, {"Object ID": 4, "Title": "Bowl", "Is Highlight": "True"},

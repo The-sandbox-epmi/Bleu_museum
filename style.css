@@ -292,7 +292,7 @@ button svg {
 }
 
 /* every button gives a little under the finger (not the works: their picture does, nor the rows of a list: they tint) */
-button:active:not(:disabled, [aria-disabled=true], .work, .open-work, .row, .collections button:not(.row)) {
+button:active:not(:disabled, [aria-disabled=true], .work, .open-work, .row, .open-row) {
   scale: .97;
 }
 
@@ -1726,13 +1726,13 @@ button.quiet.row:active {
   #viewer #zoom-buttons,
   #detail-status,
   .slideshow :is(aside, #close),
-  #account:has(.stack:only-child) {
+  #account:has(#account-body > .stack:only-child) {
     animation: none;
     backdrop-filter: none;
     -webkit-backdrop-filter: none;
   }
 
-  #account:has(.stack:only-child) {
+  #account:has(#account-body > .stack:only-child) {
     background: var(--blue);
   }
 }
@@ -1796,7 +1796,7 @@ button.quiet.row:active {
 }
 
 /* log in: the whole page is petrol, the gallery name above the card */
-#account:has(.stack:only-child) {
+#account:has(#account-body > .stack:only-child) {
   background: #0e4c6ef0;  /* solid enough for a computer that can't blur */
   backdrop-filter: blur(24px) saturate(1.3);
   -webkit-backdrop-filter: blur(24px) saturate(1.3);
@@ -1814,7 +1814,7 @@ button.quiet.row:active {
 }
 
 /* the gallery name, small, top left of every account page but log in (it has its own) */
-#account:has(.stack:only-child) > #account-home {
+#account:has(#account-body > .stack:only-child) > #account-home {
   display: none;
 }
 
@@ -2010,6 +2010,26 @@ button.danger {
   content: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-5.1 -7.2 34.3 34.3' fill='%23aeaeb2'%3E%3Ccircle cx='12' cy='9' r='4'/%3E%3Cpath d='M4 21c0-4.4 3.6-7 8-7s8 2.6 8 7z'/%3E%3C/svg%3E");
 }
 
+.artist-card:has(.artists) {
+  padding: 16px;
+}
+
+/* a phone: what they made comes sooner */
+@media (max-width: 500px) {
+  .profile-head {
+    gap: 12px;
+  }
+
+  .profile-head .avatar {
+    width: 112px;
+    height: 112px;
+  }
+
+  .artist-card:has(.artists) {
+    padding-block: 10px 12px;
+  }
+}
+
 .profile-head p {
   margin: 2px 0 0;
 }
@@ -2020,64 +2040,95 @@ button.danger {
   overflow-wrap: anywhere;
 }
 
-/* collections: an inset list, one row each, hairline between */
+/* each part of the page: a title in the museum's letters, then one white card with its rows */
+#account-body:has(> .profile-head) :is(section > h3, .section-title h3) {
+  margin: 32px 0 8px;
+  padding-inline: 16px;
+  color: var(--blue);
+  font: 600 1.625rem/1.15 var(--serif);
+  letter-spacing: 0;
+  text-transform: none;
+}
+
+.card {
+  overflow: hidden;
+  background: #fff;
+  border-radius: 14px;
+}
+
+/* a hairline between two rows */
+.card > :not(:first-child, .no-poems + *),
+.collections li + li,
+.shelf li + li {
+  box-shadow: inset 0 .5px var(--hair);
+}
+
+.card :focus-visible {
+  outline-offset: -3px;  /* inside: the card would cut it */
+}
+
+#account .card button.quiet.row {
+  background: none;  /* the hairline above it shows */
+  border-radius: 0;
+}
+
+#account .card button.quiet.row:hover {
+  background: #fafafa;
+}
+
+#account .card button.quiet.row:active {
+  background: var(--wall-light);
+}
+
+/* a form opens in the card, in its button's place */
+.card .stack {
+  margin: 0;
+  border-radius: 0;
+}
+
+/* two or three things to add, side by side */
+.adds {
+  display: flex;
+  flex-wrap: wrap;  /* very big text */
+  padding-inline: 6px;
+}
+
+#account .card .adds .row {
+  flex: none;
+  width: auto;
+  padding-inline: 10px;
+  background: none;
+  box-shadow: none;
+}
+
+.card .adds > form {
+  flex: 0 0 calc(100% + 12px);
+  margin: 0 -6px;
+}
+
 .collections {
   margin: 0;
   padding: 0;
   list-style: none;
-  background: #fff;
-  border-radius: 14px;
-  overflow: hidden;
 }
 
-.collections li + li {
-  box-shadow: inset 0 .5px var(--hair);
-}
-
-/* "Show 32 more collections": the last line of the card, not a collection */
-#account .collections button.row {
-  background: none;  /* the line above it shows */
-  border-radius: 0 0 14px 14px;
-}
-
-.collections li.soft {
-  display: grid;
-  justify-items: center;
-  gap: 10px;
-  padding: 28px 16px;
-  text-align: center;
-}
-
-.collections li.soft::before {
-  content: "";
-  width: 40px;
-  height: 40px;
-  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23aeaeb2' stroke-width='1.5' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E") 50% / contain no-repeat;
-}
-
-.collections button:not(.row).quiet {
+/* a row that opens a page: a picture, its name, and an arrow */
+.open-row {
   display: flex;
-  width: 100%;
-  min-height: 52px;
-  padding: 12px 16px;
-  border-radius: 0;
-  color: var(--text);
-  gap: 12px;
-  text-align: left;
   align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 60px;
+  text-align: left;
+  border-radius: 0;
 }
 
-/* an empty collection: as big as a cover, so the names line up, but quieter */
-.collections button:not(.row).quiet::before {
-  content: "";
-  flex: none;
-  width: 48px;
-  height: 48px;
-  border-radius: 8px;
-  background: var(--wall-light) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='1.8' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E") 50% / 18px no-repeat;
+button.quiet.open-row {
+  padding: 8px 16px;
+  color: var(--text);
 }
 
-.collections button:not(.row).quiet::after {
+.open-row::after {
   content: "";
   flex: none;
   width: 8px;
@@ -2086,9 +2137,44 @@ button.danger {
   background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 8 14' fill='none' stroke='%23aeaeb2' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M1 1l6 6-6 6'/%3E%3C/svg%3E") no-repeat;
 }
 
-.collections button:not(.row).quiet:hover {
-  background: var(--wall-dark);
+button.quiet.open-row:hover {
+  background: #fafafa;
   text-decoration: none;
+}
+
+button.quiet.open-row:active {
+  background: var(--wall-light);
+}
+
+/* no picture: a grey square with what it is, so the names still line up */
+.tile {
+  flex: none;
+  width: 48px;
+  height: 48px;
+  border-radius: 8px;
+  background: var(--wall-light) var(--icon) 50% / 22px no-repeat;
+}
+
+.tile.collection { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E"); }
+.tile.person { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z'/%3E%3C/svg%3E"); }
+.tile.poem { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 20l1-4L16 5l3 3L8 19zM14 7l3 3'/%3E%3C/svg%3E"); }
+.tile.song { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cellipse cx='7' cy='17.5' rx='3' ry='2.5'/%3E%3Cellipse cx='17' cy='15.5' rx='3' ry='2.5'/%3E%3Cpath d='M10 17.500V6.500l10-2v11'/%3E%3C/svg%3E"); }
+.tile.book { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 6.500C10 5 7 4.500 3.500 4.500v13.500c3.500 0 6.500.5 8.500 2 2-1.500 5-2 8.500-2V4.500C17 4.500 14 5 12 6.500zV20'/%3E%3C/svg%3E"); }
+.tile.recording { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='9' y='3.500' width='6' height='11' rx='3'/%3E%3Cpath d='M5.500 11.500a6.500 6.500 0 0 0 13 0M12 18v3'/%3E%3C/svg%3E"); }
+
+/* nothing here yet: the same row, with what could be in it */
+.empty {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 16px;
+}
+
+.empty p {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: .9375rem;
+  line-height: 1.4;
 }
 
 /* --- forms: a white card each --- */
@@ -2216,7 +2302,7 @@ button.danger {
   opacity: 0;
 }
 
-.pick span {
+.pick span:not(.chosen, .rule) {
   padding: 8px 18px;
   border-radius: 999px;
   background: var(--fill);
@@ -2226,13 +2312,24 @@ button.danger {
   transition: background-color .3s var(--ease);
 }
 
-.pick span:hover {
+.pick span:not(.chosen, .rule):hover {
   background: var(--fill-hover);
 }
 
-.pick:focus-within span {
+.pick:focus-within span:not(.chosen, .rule) {
   outline: 3px solid var(--accent);
   outline-offset: 2px;
+}
+
+/* the file you chose: its name, and its size */
+.pick .chosen {
+  color: var(--text);
+  font-size: .9375rem;
+  overflow-wrap: anywhere;
+}
+
+.pick .chosen:empty {
+  display: none;
 }
 
 /* the main button of a form */
@@ -2262,7 +2359,7 @@ button.danger {
 }
 
 /* log in: the form alone, centred */
-.stack:only-child {
+#account-body > .stack:only-child {
   width: 100%;
   max-width: 400px;
   margin: 0 auto;
@@ -2270,13 +2367,13 @@ button.danger {
   box-shadow: 0 24px 60px -28px #00000080;
 }
 
-#account .stack:only-child h3 {
+#account #account-body > .stack:only-child h3 {
   margin-bottom: 4px;
   color: var(--blue);
   font: 600 1.875rem/1.1 var(--serif);
 }
 
-.stack:only-child > button {
+#account-body > .stack:only-child > button {
   justify-self: stretch;
 }
 
@@ -2601,23 +2698,42 @@ dd.chips {
 }
 
 /* ========== PROFILE ========== */
+/* a count takes you to its part of the page: the number, its word under it */
 .profile-head .stats {
   margin: 0;
-  font-size: .9375rem;
-  font-weight: 500;
   font-variant-numeric: tabular-nums;
-}
-
-/* a count takes you to its part of the page */
-.profile-head .stats {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
+  line-height: 0;  /* only the buttons have a height */
+  text-wrap: balance;  /* two even lines on a phone, one on a computer */
 }
 
 .stats button {
-  padding: 8px;
+  display: inline-grid;
+  justify-items: center;
+  align-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 2px clamp(6px, 2vw, 9px);
+}
+
+.stats b {
+  font-size: 1.0625rem;
   font-weight: 600;
+  line-height: 1.2;
+}
+
+.stats span {
+  color: var(--text-soft);
+  font-size: .8125rem;
+  font-weight: 400;
+  line-height: 1.25;
+}
+
+.stats button:hover {
+  text-decoration: none;
+}
+
+.stats button:hover span {
+  color: inherit;
 }
 
 .artists.folded > :nth-child(n + 16) {
@@ -2653,7 +2769,6 @@ dd.chips {
 
 /* what the feed thinks you like: a white card of chips */
 .taste {
-  margin-top: 28px;
   padding: 16px;
   background: #fff;
   border-radius: 14px;
@@ -2664,14 +2779,14 @@ dd.chips {
   font-size: .8125rem;
 }
 
-.bio.folded {
+.folded:not(.artists) {
   display: -webkit-box;
-  -webkit-line-clamp: 5;
+  -webkit-line-clamp: var(--lines, 5);
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
 
-.bio:focus {
+:is(.bio, .note, form):focus {
   outline: none;  /* only there so a screen reader goes on from here */
 }
 
@@ -2687,29 +2802,17 @@ dd.chips {
   font-size: .8125rem;
 }
 
-#account h3 + .taste {
-  margin-top: 0;
-}
-
-.no-poems p {
-  margin: 0;
-}
-
 /* hidden first: an iPhone without :has() must not say "No poems yet" above your poems */
 .no-poems {
   display: none;
 }
 
-#account .no-poems + .quiet.add {
-  margin-top: 0;
+section:not(:has(details.poem, .poem-form, .draft)) .no-poems {
+  display: flex;
 }
 
-section:not(:has(.poem, .poem-form, .draft)) > .no-poems {
-  display: block;
-}
-
-#account section:not(:has(.poem, .poem-form, .draft)) > .no-poems + .quiet.add {
-  margin-top: 12px;
+section:not(:has(details.poem, .poem-form, .draft)) .no-poems + .adds {
+  box-shadow: inset 0 .5px var(--hair);
 }
 
 /* recently opened: one row of small squares, scrolls sideways when there are many */
@@ -2801,6 +2904,10 @@ button.artist:hover {
   text-wrap: balance;
 }
 
+.artist b.long-word {  /* Theotokopoulos: whole, in smaller letters */
+  font-size: .75rem;
+}
+
 .artist .soft {
   font-size: .8125rem;
   font-weight: 400;
@@ -2817,6 +2924,29 @@ button.artist:hover {
   font: 600 2.25rem/1 var(--serif);
   background: var(--wall-light);
   border-radius: 50%;
+}
+
+/* on a phone: one row, it slides sideways. Editing shows them all */
+@media (max-width: 500px) {
+  .artists:not(.editing) {
+    display: flex;
+    margin-inline: -16px;  /* under the edge of the card, not cut before it */
+    padding: 10px 16px 0;
+    overflow-x: auto;
+    scroll-padding-inline: 16px;
+    scrollbar-width: none;
+  }
+
+  .artists:not(.editing) > li {
+    flex: 0 0 6rem;
+  }
+
+  .artists:not(.editing) b {  /* a very long name out of sight would make the whole row taller */
+    display: -webkit-box;
+    overflow: hidden;
+    -webkit-line-clamp: 3;
+    -webkit-box-orient: vertical;
+  }
 }
 
 /* a hairline inside: a pale picture keeps its round edge */
@@ -2934,9 +3064,13 @@ button.artist:hover {
 
 .section-title {
   display: flex;
-  flex-wrap: wrap;  /* a small phone with very big letters */
-  align-items: baseline;
+  align-items: baseline;  /* no room: the title takes two lines, the button stays beside it */
   justify-content: space-between;
+}
+
+#account .section-title h3 {
+  min-width: 0;
+  padding-inline-end: 0;
 }
 
 /* Edit / Done: words, not a filled button */
@@ -2983,18 +3117,6 @@ button.artist:hover {
 
 .star[aria-pressed=true] svg {
   fill: currentColor;
-}
-
-section > .taste {
-  margin-top: 0;
-}
-
-section > .taste p {
-  margin: 0;
-}
-
-section > .stack {
-  margin-top: 12px;
 }
 
 /* ---------- POEMS: the same letters everywhere, set like a page of a book ---------- */
@@ -3045,24 +3167,21 @@ section > .stack {
   font-weight: 700;
 }
 
-/* on a profile: a white card each. The lines start under their title, not under its chevron */
-.poem {
-  --indent: 21px;
-  scroll-margin-top: 72px;  /* not under the ✕ */
-  margin-top: 12px;
-  padding: 16px 20px;
-  background: #fff;
-  border-radius: 14px;
+/* on a profile: a row that folds open. The lines start under their title, not under its chevron */
+details.poem .title {
+  color: var(--blue);
 }
 
-#account h3 + :is(.poem, .quiet.add) {
-  margin-top: 0;
+details.poem {
+  --indent: 21px;
+  scroll-margin-top: 72px;  /* not under the ✕ */
+  padding: 8px 16px;
 }
 
 .poem summary {
   min-height: 44px;
   padding-block: 6px;  /* a title on two lines keeps its distance too */
-  font: 600 1.625rem/1.2 var(--serif);
+  font: 600 1.375rem/1.2 var(--serif);
   overflow-wrap: anywhere;
   cursor: pointer;
 }
@@ -3137,6 +3256,7 @@ section > .stack {
 }
 
 .poem-tools .quiet {
+  min-width: 44px;
   font-size: inherit;
 }
 
@@ -3205,24 +3325,24 @@ section > .stack {
 }
 
 /* you write about it: big enough to look at, its name in three lines at most */
-.poem-form .poem-about img {
+:is(.poem-form, .can-close) .poem-about img {
   width: clamp(96px, 28%, 144px);
   height: auto;
   aspect-ratio: 1;
 }
 
-.poem-form .poem-about span {
+:is(.poem-form, .can-close) .poem-about span {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 3;
   overflow: hidden;
 }
 
-.poem-form .poem-about .about-work {
+:is(.poem-form, .can-close) .poem-about .about-work {
   flex: 1 1 13rem;  /* no room for that beside "Remove": that goes under it */
 }
 
-#account-body:has(> h2:first-child + .poem-form) {
+#account-body:has(> h2:first-child + :is(.poem-form, .can-close)) {
   padding-top: 88px;
 }
 
@@ -3387,16 +3507,10 @@ section > .stack {
   margin: -12px -4px -12px auto;
 }
 
-/* the poems you like, on your profile: white like the other cards there */
-#account .poem-link {
-  max-width: 100%;
-  height: auto;
-  min-height: 72px;
-  background: #fff;
-}
-
-#account .poem-link .soft {
-  font: 400 .8125rem/1.4 -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
+/* the poems you like, on your profile */
+#account .liked-poem b {
+  color: var(--blue);
+  font: 600 1.375rem/1.2 var(--serif);
 }
 
 .poem-page .listen {
@@ -3413,12 +3527,8 @@ section > .stack {
   margin-top: 20px;
 }
 
-/* collection rows: real cover picture instead of the generic icon */
-.collections button:not(.row):has(.cover)::before {
-  display: none;
-}
-
-.collections .cover {
+/* collection rows: the picture of one of its works */
+.cover {
   flex: none;
   width: 48px;
   height: 48px;
@@ -3443,22 +3553,6 @@ section > .stack {
   font-size: .8125rem;
 }
 
-button.quiet.add,
-.poem + button.row {
-  margin-top: 12px;
-}
-
-/* "+ New collection…", "+ Add an artist…": the last line of the card above */
-:is(.collections, .taste:not(.no-poems)):has(+ .quiet.add) {
-  border-radius: 14px 14px 0 0;
-}
-
-#account :is(.collections, .taste:not(.no-poems)):has(+ .quiet.add) + .quiet.add {
-  margin-top: 0;
-  border-radius: 0 0 14px 14px;
-  box-shadow: inset 0 .5px var(--hair);
-}
-
 /* settings: the avatar preview sits in its field */
 .avatar.preview {
   width: 72px;
@@ -3478,7 +3572,7 @@ button.quiet.add,
 }
 
 /* pages without the petrol band (settings): the small gallery name in petrol, not white */
-#account:not(:has(.profile-head, .mini-grid, .stack:only-child)) > #account-home {
+#account:not(:has(.profile-head, .mini-grid, #account-body > .stack:only-child)) > #account-home {
   color: var(--blue);
 }
 
@@ -3781,7 +3875,7 @@ button.quiet.add,
 }
 
 #account-button {
-  max-width: 100%;
+  max-width: min(100%, 192px);  /* a long name ends with "…": the search leaves it 200 px */
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -3805,7 +3899,7 @@ button.quiet.add,
   #account-home, #account::after,
   header, #skip, #message, #zoom-buttons, #work-actions, #work-details summary, #work-poems > button, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, #add-menu, .star, .player,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
-  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .draft, .no-poems, .poem-form, #account .back, .hint, #account-close {
+  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, #account .back, .hint, #account-close {
     display: none !important;
   }
 
@@ -3921,7 +4015,7 @@ button.quiet.add,
 }
 
 .card-poem b,
-#work-poems article > .quiet {
+#work-poems article > .quiet:first-child {
   color: var(--blue);
   font: 600 1.375rem/1.2 var(--serif);
   text-align: start;
@@ -3967,6 +4061,10 @@ button.quiet.add,
 #work-poems h3 {
   margin: 0 0 12px;
   font-size: .9375rem;
+}
+
+#work-poems article > .verses + .quiet {  /* "Read it all" */
+  justify-self: start;
 }
 
 #work-poems article + article {
@@ -4115,31 +4213,41 @@ button.quiet.add,
 }
 
 /* ========== SONGS AND BOOKS ========== */
+/* one white card, on a profile and in the viewer: a picture, a title, then what it leads to */
 .shelf {
-  display: grid;
-  gap: 12px;
   margin: 0;
   padding: 0;
+  overflow: hidden;
   list-style: none;
-}
-
-.shelf li {
-  min-width: 0;
-  padding: 16px 20px;
   background: #fff;
   border-radius: 14px;
 }
 
 .thing {
-  display: grid;
-  justify-items: start;
-  gap: 4px;
+  display: flex;
+  gap: 12px;
+  padding: 12px 16px;
   scroll-margin-top: 72px;  /* not under the ✕ */
   text-align: start;
   overflow-wrap: anywhere;
 }
 
-.thing > .soft {
+.thing:focus {
+  outline: none;  /* only there so that Tab goes on from here */
+}
+
+.thing > .cover {
+  cursor: pointer;
+}
+
+.thing-text {
+  display: grid;
+  flex: 1;
+  align-content: center;
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.thing-text > .soft {
   color: var(--text-soft);
   font-size: .8125rem;
 }
@@ -4149,35 +4257,168 @@ button.quiet.add,
   font: 600 1.375rem/1.2 var(--serif);
 }
 
-.thing p {
-  margin: 4px 0;
+.thing .note {
+  --lines: 3;
+  margin: 6px 0 4px;
+  font-size: .9375rem;
+  line-height: 1.45;
   white-space: pre-line;
 }
 
-.thing audio {
-  width: 100%;
-  margin: 8px 0 4px;
-}
-
-.thing .poem-tools {
-  align-items: center;
+.thing .more:not(.row) {
+  justify-self: start;
   font-size: .9375rem;
 }
 
-.thing .poem-tools > * {
+/* one style for every way out of the row, as tall as a finger */
+.thing-links,
+.thing-tools {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 16px;
+  margin-bottom: -8px;  /* the air inside the last line is enough */
+  font-size: .9375rem;
+}
+
+.thing-links > :not(div),
+.goes-with > *,
+.thing-tools > * {
   display: inline-flex;
   align-items: center;
+  gap: 4px;
+  max-width: 100%;
   min-height: 44px;
+  padding: 0;
+  color: var(--accent-text);
+  font-size: inherit;
   text-align: start;
+  text-decoration: none;
   white-space: normal;
 }
 
-#account .shelf + .add {
-  margin-top: 12px;
+.thing-tools > .danger {
+  color: var(--red);
 }
 
-#account .shelf ~ .add + .add {
-  margin-top: 0;  /* the rows of one box */
+.thing-links > a:hover {
+  text-decoration: underline;
+}
+
+.thing-links svg {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+}
+
+.goes-with {
+  display: flex;
+  gap: 16px;
+  max-width: 100%;
+}
+
+.goes-with > :first-child:not(:last-child) {
+  flex: 0 1 auto;
+  min-width: 6rem;
+}
+
+.goes-with > :last-child:not(:first-child) {
+  flex: none;
+  max-width: 60%;
+}
+
+.goes-with span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.shelf:not(.editing) .thing-tools {
+  display: none;
+}
+
+/* our player: the browser's own <audio> is behind it, without controls */
+.sound {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.sound button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  min-height: 0;
+  padding: 0;
+  color: var(--blue);
+}
+
+.sound button svg {
+  width: 20px;
+  height: 20px;
+  margin: 0;
+}
+
+.sound input {
+  --bar: linear-gradient(var(--blue), var(--blue)) 0 / calc(8px + (100% - 16px) * var(--played, 0)) 100% no-repeat #8e8e93;
+  flex: 1;
+  width: 0;
+  min-width: 0;
+  height: 44px;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  background: none;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.sound input:disabled {
+  opacity: .4;
+  cursor: default;
+}
+
+.sound input::-webkit-slider-runnable-track {
+  height: 4px;
+  background: var(--bar);
+  border-radius: 2px;
+}
+
+.sound input::-moz-range-track {
+  height: 4px;
+  background: var(--bar);
+  border-radius: 2px;
+}
+
+.sound input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  background: var(--blue);
+  border: 0;
+  border-radius: 50%;
+}
+
+.sound input::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  background: var(--blue);
+  border: 0;
+  border-radius: 50%;
+}
+
+.sound .soft {
+  flex: none;
+  min-width: 2.2em;
+  font-size: .8125rem;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
 }
 
 .can-close {
@@ -4189,7 +4430,7 @@ button.quiet.add,
   display: grid;
   flex: none;  /* or the column squeezes it to nothing */
   overflow: hidden;
-  background: var(--fill);
+  background: #fff;
   border-radius: 14px;
 }
 
@@ -4205,16 +4446,12 @@ button.quiet.add,
   border-top: .5px solid var(--hair);
 }
 
-#work-shelf .thing {
-  padding: 14px 18px;
-}
-
 #work-shelf h3 {
   margin: 0 0 12px;
   font-size: .9375rem;
 }
 
-/* only the title is needed: the rest is behind one press */
+/* what's rare is behind one press */
 .more-fields > * + * {
   margin-top: 16px;
 }

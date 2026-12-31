@@ -34,6 +34,17 @@ async function back(what) {
   await until('Back closes ' + what, () => !document.querySelector('dialog[open]') && location.hash === '');
 }
 
+// a silent MP3 in the form: 40 pieces make a second
+function chooseSound(form, name, pieces) {
+  const mp3 = new Uint8Array(417 * pieces);
+  for (let i = 0; i < mp3.length; i += 417) mp3.set([0xff, 0xfb, 0x90, 0], i);
+  const files = new DataTransfer();
+  files.items.add(new File([mp3], name, { type: 'audio/mpeg' }));
+  const box = form.querySelector('[type=file]');
+  box.files = files.files;
+  box.dispatchEvent(new Event('change'));
+}
+
 // two fingers move apart around the middle of a zoomed picture: it must stay in place. Then one finger moves it
 function twoFingers() {
   const { left, top, width, height } = stage.getBoundingClientRect();
@@ -236,7 +247,7 @@ async function play() {
     check('Cancel closes the form of ' + add.textContent, !add.isConnected && (stop().click(), add.isConnected && document.activeElement === add && !$('account-body').querySelector('.can-close')));
   }
   // a song that goes with a work: on the profile, next to the work, and gone with Undo in reach
-  adds.find(button => button.textContent.includes('song')).click();
+  adds.find(button => button.textContent === '+ Song').click();
   const song = $('account-body').querySelector('form:has(.more-fields)');
   song.querySelector('input').value = '<i>La mer</i>';
   song.querySelector('.more-fields').open = true;
@@ -249,8 +260,81 @@ async function play() {
   await until('the song is there', () => $('account-body').querySelector('.thing b')?.textContent === '<i>La mer</i>');
   const link = $('account-body').querySelector('.thing a');
   check('its link says where it goes: ' + link?.textContent, link?.textContent === 'Listen on example.com' && link.href === 'https://www.example.com/la-mer' && link.rel.includes('noopener'));
-  check('it has its work', $('account-body').querySelector('.thing .about-work')?.textContent === 'Vase');
+  check('it has its work', $('account-body').querySelector('.thing .goes-with button')?.textContent === 'Vase');
+  const tools = () => $('account-body').querySelector('.thing .danger').checkVisibility();
+  const toolsBefore = tools();
+  $('account-body').querySelector('[aria-label="Edit your music and books"]').click();
+  check('Edit shows Edit and Delete on each row', !toolsBefore && tools());
+  $('account-body').querySelector('[aria-label="Done with your music and books"]').click();
+  check('Done hides them again', !tools());
   check('the form is a button again', adds.every(add => add.isConnected));
+  // from a work, the same forms on their own page. A recording goes with its file, half a second of silent MP3
+  const shelfOf4 = async kind => (await getJSON('/api/work/4/shelf')).filter(thing => thing.kind === kind && thing.username === visit);
+  for (const kind of ['song', 'recording']) {
+    location.hash = `#add/${kind}/4`;
+    const adding = () => $('account-body').querySelector('form:has(.more-fields)');
+    await until('the page to add a ' + kind, () => $('account-body').querySelector('h2')?.textContent === 'Add a ' + kind && adding());
+    if (kind === 'recording') {
+      chooseSound(adding(), 'My_waves.mp3', 20);
+      check('the file gives the title', [...adding().querySelectorAll('input')].some(input => input.value === 'My waves'));
+    } else adding().querySelector('input').value = 'Waves';
+    adding().requestSubmit();
+    await until(`the ${kind} goes with the work`, async () => (await shelfOf4(kind)).length === 1);
+    await until('its page is gone', () => !location.hash.startsWith('#add'));
+    const [{ id, file }] = await shelfOf4(kind);
+    if (file) check('its sound is there', (await fetch('/uploads/' + file)).status === 200);
+    await post(`/api/shelf/${id}/delete`);
+  }
+  location.hash = '#user/' + visit;
+  await until('back on the profile', () => $('account-body').querySelector('.thing b')?.textContent === '<i>La mer</i>');
+  // Escape while a recording is on its way: the form closes, not the profile, and nothing arrives
+  const [realConfirm, onProfile] = [window.confirm, async () => (await getJSON('/api/profile/' + visit)).shelf.length];
+  const wereThere = await onProfile();
+  window.confirm = () => true;
+  [...$('account-body').querySelectorAll('.add')].find(button => button.textContent === '+ Recording').click();
+  const sending = $('account-body').querySelector('form:has([type=file])');
+  chooseSound(sending, 'Too_long.mp3', 30000);
+  sending.requestSubmit();
+  await wait(300);
+  check('it says so while it goes: ' + sending.textContent, sending.textContent.includes('Sending…'));
+  check('the keyboard is still in the form', sending.contains(document.activeElement));
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  check('only the form is gone', !sending.isConnected && $('account').open);
+  await wait(3000);
+  check('the recording did not arrive', await onProfile() === wereThere && $('account-body').querySelectorAll('.sound').length === 0);
+  window.confirm = realConfirm;
+  // a long story: only its start beside the work, with a way on; all of it in the form, and after Cancel
+  const { id: storyId } = await post('/api/poems', { title: 'Long', body: 'word '.repeat(250) + 'END', kind: 'story', public: true, art_id: 8 });
+  $('account').close();
+  await until('closed, to see the story', () => document.title === 'Bleu Museum' && !loading);
+  location.hash = '#work/8';
+  await until('its start is beside the work', () => $('viewer').open && $('work-poems').textContent.includes('Long'));
+  await until('and "Read it all"', () => [...$('work-poems').querySelectorAll('button')].some(button => button.textContent === 'Read it all'));
+  check('it says it goes on', $('work-poems').querySelector('.verses').textContent.endsWith('…'));
+  $('close').click();
+  await until('the viewer is closed again', () => !$('viewer').open && !loading);
+  location.hash = '#user/' + visit;
+  const longCard = () => [...$('account-body').querySelectorAll('details.poem')].find(card => card.textContent.includes('Long'));
+  await until('the story is on the profile, cut', () => longCard() && !longCard().textContent.includes('END'));
+  longCard().querySelector('.edit').click();
+  await until('the form has all of it', () => $('account-body').querySelector('.poem-form textarea')?.value.endsWith('END'));
+  [...$('account-body').querySelectorAll('.poem-form button')].find(button => button.textContent === 'Cancel').click();
+  check('and so has the page, after Cancel', longCard().textContent.includes('END'));
+  await post(`/api/poems/${storyId}/delete`);
+  $('account').close();
+  await until('closed, without the story', () => document.title === 'Bleu Museum' && !loading);
+  location.hash = '#user/' + visit;
+  await until('the profile, as before', () => $('account-body').querySelector('.thing b') && !longCard());
+  // our player, with the sound of the browser behind it: no controls of its own, and the arrows move in it
+  const player = soundPlayer({ title: 'Waves', file: 'none.mp3' });
+  const [heard, bar] = [player.querySelector('audio'), player.querySelector('input')];
+  check('a sound whose length is known is not asked for', !soundPlayer({ title: 'Waves', file: 'none.mp3', seconds: 75 }).querySelector('audio').src);
+  check('the player has names', player.querySelector('button').ariaLabel === 'Play Waves' && bar.ariaLabel === 'Position in Waves' && !heard.controls);
+  Object.defineProperties(heard, { duration: { value: 75 }, currentTime: { value: 0, writable: true }, readyState: { value: 1 } });
+  heard.dispatchEvent(new Event('loadedmetadata'));
+  check('it says how long it is: ' + player.textContent, player.textContent === '1:15' && !bar.disabled);
+  bar.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true }));
+  check('an arrow key moves 5 seconds: ' + player.textContent, heard.currentTime === 5 && player.textContent === '0:05 / 1:15');
   check('anyone sees it next to the work', (await getJSON('/api/work/3/shelf')).filter(thing => thing.username === visit).length === 1);
   // a second song, half changed, while the first is deleted: what you typed stays. Then Undo, in the same place
   await post('/api/shelf', { kind: 'song', title: 'Clair de lune' });
@@ -271,6 +355,20 @@ async function play() {
   half.value = half.saved;
   half.form.querySelector('.quiet[type=button]:last-child').click();
   check('Cancel puts its row back', songs() === 'Clair de lune,<i>La mer</i>');
+  // a row that doesn't change never leaves the page, or a recording in it would stop
+  const [stays, left] = [$('account-body').querySelector('.shelf').lastChild, []];
+  const leaving = new MutationObserver(changes => left.push(...changes.flatMap(change => [...change.removedNodes])));
+  leaving.observe($('account-body').querySelector('.shelf'), { childList: true });
+  [...$('account-body').querySelectorAll('.add')].find(button => button.textContent === '+ Song').click();
+  const third = $('account-body').querySelector('.adds form');
+  third.querySelector('input').value = 'Third';
+  third.requestSubmit();
+  await until('a third song', () => songs() === 'Third,Clair de lune,<i>La mer</i>');
+  $('account-body').querySelector('.thing .danger').click();
+  await until('and gone', () => songs() === 'Clair de lune,<i>La mer</i>');
+  await wait(0);
+  check('the last row never moved', stays.isConnected && left.length > 0 && !left.includes(stays));
+  leaving.disconnect();
   adds.splice(0, adds.length, ...$('account-body').querySelectorAll('.add'));
 
   adds.find(button => button.textContent.includes('artist')).click();
@@ -295,9 +393,14 @@ async function play() {
     jump.click();
     check('a count takes you to its part: ' + document.activeElement.textContent, document.activeElement.matches('h3'));
   }
+  check('each part of the profile has one card: ' + $('account-body').querySelectorAll('section > .card').length, [...$('account-body').querySelectorAll('section:not(:has(.taste))')].every(part => part.querySelectorAll('.card').length === 1));
   check('the count follows: ' + stats(), stats().endsWith('2 artists2 songs') && !/(^|\D)0 /.test(stats()));
   await until('the server has that order', async () => (await getJSON('/api/profile/' + visit)).artists?.map(({ name }) => name).join() === 'Rodin,Hokusai');
-  adds.find(button => button.textContent.includes('poem')).click();
+  const newPoem = adds.find(button => button.textContent.includes('poem'));
+  newPoem.click();
+  $('account-body').querySelector('.poem-form input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  check('Escape closes only the poem’s form', newPoem.isConnected && !$('account-body').querySelector('.poem-form') && $('account').open);
+  newPoem.click();
   const poem = $('account-body').querySelector('.poem-form');
   check('you start in its title', document.activeElement === poem.querySelector('input:not([type=search])'));
   const search = poem.querySelector('input[type=search]');
@@ -577,7 +680,7 @@ async function play() {
   // a long list of poems (the newest first, as the server sends them) starts with ten
   const many = poemSection({ mine: false, username: 'many', poems: Array.from({ length: 30 }, (_, i) => ({ id: 30 - i, title: 'Poem ' + i, likes: 0, body: 'x', kind: 'free', public: 1 })) });
   check('ten poems first', many.querySelectorAll('.poem').length === 10);
-  many.lastChild.click();
+  many.querySelector('.card > .more').click();
   check('then all of them, in order', [...many.querySelectorAll('.poem summary')].map(title => title.firstChild.textContent).join() === Array.from({ length: 30 }, (_, id) => 'Poem ' + id).join());
 
   // a new password ends the other sessions: the list of devices says so at once
@@ -591,7 +694,8 @@ async function play() {
   await goDown({ top: 60, key: null });
   const seen = placeNow();
   await goDown({ ...seen, top: 1 });  // as if everything above were 59px shorter
-  check(`the work is back where it was: ${placeNow().at} for ${seen.at}`, placeNow().key === seen.key && Math.abs(placeNow().at - seen.at) < 2);
+  const top = [...$('account-body').querySelectorAll('.mini')].find(card => keyOf(card.work) === seen.key).getBoundingClientRect().top;  // not placeNow(): its neighbour may be as high
+  check(`the work is back where it was: ${top} for ${seen.at}`, Math.abs(top - seen.at) < 2);
   showSettings();
   await until('Settings again', () => devices() === 2);
 
@@ -641,8 +745,8 @@ async function play() {
   heart.click();
   await until('one like', () => heart.ariaPressed === 'true' && heart.textContent === '1' && !heart.disabled);
   await showProfile(fan);
-  check('it is in the poems you like', $('account-body').querySelectorAll('.poem-link').length === 1);
-  $('account-body').querySelector('.poem-link').click();
+  check('it is in the poems you like', $('account-body').querySelectorAll('.liked-poem').length === 1);
+  $('account-body').querySelector('.liked-poem').click();
   await until('its page', () => $('account-body').querySelector('.poem-page'));
   check('the arrow goes back to your list', $('account-body').querySelector('.back').textContent === 'Your profile');
   await fetch('/api/logout', { method: 'POST' });

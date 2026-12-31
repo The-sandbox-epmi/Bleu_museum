@@ -49,17 +49,21 @@ PLAYWRIGHT=FOLDER/node_modules/playwright-core python3 -m unittest tests.test_pa
 
 ## The reviewer
 Its instructions: [.claude/agents/reviewer.md](.claude/agents/reviewer.md). It has fresh eyes: never the agent that built the thing.
-- **When:** once after each finished feature (only that commit), and on the whole site when the owner asks.
-- **What:** bugs, speed, finish, ease, access, safety, code. **Everything it finds goes in `TASK.md`**, small things too.
+- **When:** each time the list is finished (only the commits since the last review), and on the whole site when the owner asks.
+- **What:** bugs, speed, finish, ease, access, safety, code, like an expert tester. **Everything it finds goes in `TASK.md`**, small things too.
+- **Its ideas:** 3 at most, under "Ideas". Show them to the owner in the report: they wait for a yes.
 - **It never fixes.** The builder commits the list, then takes the tasks from the top.
-- **One pass, then stop.** A fix is checked by its "Done when", not by a new review of the whole site.
+- **It goes round:** review, fix, review again. It ends when a review finds nothing to fix, or after 3 reviews in a row: say in the report that the last fixes had none.
 
 ## The designer
 Its instructions: [.claude/agents/designer.md](.claude/agents/designer.md). For a redesign the owner asks for, with the apple-design skill (installed in `~/.claude/skills`, from github.com/dickwu/apple-design-skill). Same loop, own copy, one page at a time. The agent that called it looks at the pictures, then merges.
 
 ## By itself
-When new tasks arrive in `TASK.md`, the loop starts on them without being asked: `.claude/new-tasks.py` checks each time Claude is about to stop. "Ideas" don't count.
-- **Each task starts it once.** A task that failed 3 passes stays in the list, with the reason, and waits for the owner.
+`.claude/new-tasks.py` checks each time Claude is about to stop:
+- **New tasks in `TASK.md`?** The loop starts on them. "Ideas" don't count. Each task starts it once.
+- **List finished, and code changed since the last review?** The reviewer starts. What it finds are new tasks, so it goes round.
+- **It ends** when a review finds nothing to fix (then run `python3 .claude/new-tasks.py nothing`), or after 3 in a row.
+- A task that failed 3 passes stays in the list, with the reason and the words "waits for the owner": it doesn't block the rest.
 - It's switched on in `.claude/settings.local.json`, on the owner's computer only.
 
 ## Tasks and lessons

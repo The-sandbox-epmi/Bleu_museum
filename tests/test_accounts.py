@@ -1340,7 +1340,7 @@ class Stories(TinyMuseum, Base):
         works = server.poem_view({"sort": ["poems:story"], "hl": ["0"]}, "story")["items"]
         self.assertEqual([(w["id"], len(w["poem"]["body"])) for w in works], [(1, server.POEM_START)])  # the wall gets its start
         feed = server.feed({"sort": ["foryou"], "hl": ["0"], "seed": ["1"]}, None)["items"]
-        self.assertEqual({w["id"] for w in feed if w.get("reason") == "It inspired a poem"}, {1, 2})
+        self.assertEqual({w["id"]: w["reason"] for w in feed if "inspired" in (w.get("reason") or "")}, {1: "It inspired a story", 2: "It inspired a poem"})
 
 
 class LongStories(TinyMuseum, Base):
@@ -1351,6 +1351,15 @@ class LongStories(TinyMuseum, Base):
         self.assertEqual(len(users_db.poems_about([1])[1]["poems"][0]["body"]), server.POEM_START)
         made = server.feed({"sort": ["best"]}, None)["made"]
         self.assertEqual([len(m["text"]) for m in made], [server.POEM_START])
+        for size in 800, 801:
+            users_db.add_poem(self.alice, str(size), "x" * size, True, None, "story")
+        ends = {m["title"]: (len(m["text"]), m["cut"]) for m in server.feed({"sort": ["best"]}, None)["made"]}
+        self.assertEqual((ends["800"], ends["801"]), ((800, False), (800, True)))
+        for poem in users_db.profile("alice", self.alice)["poems"][:2]:
+            users_db.delete_poem(self.alice, poem["id"])
+        profile = users_db.profile("alice", self.alice)["poems"]  # its page too, and it says there is more
+        self.assertEqual([(len(m["body"]), m["cut"]) for m in profile], [(server.POEM_START, 1)] * 2)
+        self.assertGreater(len(users_db.poem(1, None)["body"]), 20_000)
         # and still found by its last word, with or without accents, also after a change
         found = lambda q: [w["id"] for w in server.poem_view({"q": [q]}, "")["items"]]
         self.assertEqual((found("elephant"), found("éléphant foret alice"), found("girafe")), ([1], [1], []))
@@ -1363,6 +1372,36 @@ def jpeg(width, height):
     """The start and the end of a JPEG: enough for its size to be read."""
     frame = b"\xff\xc0\x00\x11\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big") + b"\x03" + b"\x01\x11\x00" * 3
     return b"\xff\xd8" + b"\xff\xe0\x00\x07JFIF\0" + frame + b"\xff\xda\x00\x02\xff\xd9"
+
+
+class SoundLengths(Base):
+    def test_the_server_counts_them(self):
+        mp3 = lambda head, size, count: (head + bytes(size - 4)) * count
+        self.assertEqual(users_db.seconds_of(mp3(b"\xff\xfb\x90\x00", 417, 1000)), 26.12)  # 1152 / 44,100 each
+        self.assertEqual(users_db.seconds_of(mp3(b"\xff\xf3\x40\x00", 104, 1000)), 26.12)  # MPEG 2: 576 / 22,050
+        box = lambda kind, body: (len(body) + 8).to_bytes(4, "big") + kind + body
+        four = lambda *numbers: b"".join(n.to_bytes(4, "big") for n in numbers)
+        m4a = lambda head: box(b"ftyp", b"M4A ") + box(b"mdat", b"mvhd" * 9) + box(b"moov", box(b"mvhd", head))
+        self.assertEqual(users_db.seconds_of(m4a(four(0, 0, 0, 1000, 61500))), 61.5)
+        self.assertEqual(users_db.seconds_of(m4a(b"\1\0\0\0" + four(0, 0, 0, 0, 1000, 0, 61500))), 61.5)
+        self.assertIsNone(users_db.seconds_of(m4a(four(0, 0, 0, 0, 0))))
+        self.assertIsNone(users_db.seconds_of(box(b"ftyp", b"M4A ") + four(3)))
+        for unknown in four(0, 0, 0, 1000, 2**32 - 1), b"\1\0\0\0" + four(0, 0, 0, 0, 1000, 2**32 - 1, 2**32 - 1):
+            self.assertIsNone(users_db.seconds_of(m4a(unknown)))
+        # an old users.db, with a cut file, one that can't be read (a folder), one that is gone, and a good one
+        cut = m4a(four(0, 0, 0, 1000, 61500))
+        cut = cut[:cut.rindex(b"mvhd") + 4]
+        users_db.UPLOADS.mkdir(exist_ok=True)
+        (users_db.UPLOADS / "cut.m4a").write_bytes(cut)
+        (users_db.UPLOADS / "folder.mp3").mkdir()
+        (users_db.UPLOADS / "good.mp3").write_bytes(mp3(b"\xff\xfb\x90\x00", 417, 1000))
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("ALTER TABLE shelf RENAME COLUMN seconds TO before_it_was_there")
+            for file in "cut.m4a", "folder.mp3", "gone.mp3", "good.mp3":
+                con.execute("INSERT INTO shelf (user_id, kind, title, file) VALUES (?, 'recording', ?, ?)", (self.alice, file, file))
+        users_db.init()
+        self.assertEqual({t["title"]: t["seconds"] for t in users_db.profile("alice", self.alice)["shelf"]},
+                         {"cut.m4a": None, "folder.mp3": None, "gone.mp3": None, "good.mp3": 26.12})
 
 
 class SmallCopies(Base):
@@ -1382,6 +1421,14 @@ class SmallCopies(Base):
         self.assertEqual(ask("GET", f"/uploads/{name}", Cookie=sid)[1], (users_db.UPLOADS / name).read_bytes())
         self.assertEqual(ask("GET", f"/uploads/{name}?small")[0], 404)  # private, like the picture
         self.assertEqual(ask("GET", f"/uploads/{users_db.small_name(name)}", Cookie=sid)[0], 404)  # only through the picture's name
+        # a picture from before: only its owner may give it one, once
+        (users_db.UPLOADS / users_db.small_name(name)).unlink()
+        pic = users_db.collection(cid, self.alice)["items"][0]
+        self.assertTrue(pic["no_small"])
+        give = lambda body, **who: ask("POST", f"/api/pics/{pic['id']}/small", body, **who)[0]
+        self.assertEqual((give(small), give(b"<html>", Cookie=sid), give(small, Cookie=sid)), (401, 415, 200))
+        self.assertEqual(ask("GET", f"/uploads/{name}?small", Cookie=sid), (200, small))
+        self.assertFalse(users_db.collection(cid, self.alice)["items"][0]["no_small"])
         big = upload(jpeg(5000, 5000), str(len(jpeg(5000, 5000))))  # not small: left out, and the picture takes its place
         self.assertEqual(ask("GET", f"/uploads/{big}?small", Cookie=sid)[1], (users_db.UPLOADS / big).read_bytes())
         self.assertEqual(len(list(users_db.UPLOADS.iterdir())), 3)

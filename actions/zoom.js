@@ -75,6 +75,7 @@ function drawZoom() {
 
 // Do not let the art be dragged off the screen.
 function keepInside() {
+  if (isZoomed() && !picture.naturalWidth) return;  // just put there: its size isn't known for a moment
   const boxWidth = picture.clientWidth;
   const boxHeight = picture.clientHeight;
   const fit = Math.min(boxWidth / picture.naturalWidth, boxHeight / picture.naturalHeight);

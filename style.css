@@ -2157,6 +2157,7 @@ button.quiet.open-row:active {
 
 .tile.collection { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E"); }
 .tile.person { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z'/%3E%3C/svg%3E"); }
+.tile.friend { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='9' cy='8' r='3.5'/%3E%3Cpath d='M3 20c0-3.6 2.6-6 6-6s6 2.4 6 6M15.5 5a3.5 3.5 0 0 1 0 6.5M17.5 14.5c2.2.8 3.5 2.8 3.5 5.5'/%3E%3C/svg%3E"); }
 .tile.poem { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 20l1-4L16 5l3 3L8 19zM14 7l3 3'/%3E%3C/svg%3E"); }
 .tile.song { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cellipse cx='7' cy='17.5' rx='3' ry='2.5'/%3E%3Cellipse cx='17' cy='15.5' rx='3' ry='2.5'/%3E%3Cpath d='M10 17.500V6.500l10-2v11'/%3E%3C/svg%3E"); }
 .tile.book { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 6.500C10 5 7 4.500 3.500 4.500v13.500c3.500 0 6.500.5 8.500 2 2-1.500 5-2 8.500-2V4.500C17 4.500 14 5 12 6.500zV20'/%3E%3C/svg%3E"); }
@@ -2760,6 +2761,70 @@ dd.chips {
 
 .profile-actions button:hover {
   background: #fafafa;
+}
+
+/* follow someone: blue until you do */
+button.follow {
+  flex: none;
+  min-height: 44px;
+  padding-inline: 18px;
+  color: #fff;
+  font-weight: 600;
+  background: var(--blue);
+  box-shadow: none;
+}
+
+button.follow:hover {
+  background: var(--blue);
+  filter: brightness(1.15);
+}
+
+button.follow.on,
+button.follow.on:hover {
+  color: var(--text);
+  background: var(--fill);
+  filter: none;
+}
+
+.profile-actions button.follow.on {
+  background: #fff;
+  box-shadow: inset 0 0 0 .5px var(--hair);
+}
+
+.person-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+}
+
+.person-row .person {
+  min-width: 0;
+  min-height: 44px;
+  padding: 0;
+}
+
+.person-row .avatar {
+  width: 44px;
+  height: 44px;
+  box-shadow: none;
+}
+
+.person-row .person > span {
+  font-size: 1.25rem;
+}
+
+.person-row .soft {
+  color: var(--text-soft);
+  font: 400 .8125rem/1.4 -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
+}
+
+#message .people-card {
+  width: min(34rem, 100%);
+  margin: 20px auto 0;
+  background: var(--wall-dark);
+  text-align: left;
 }
 
 /* a bio keeps the line breaks you typed */

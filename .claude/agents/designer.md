@@ -21,7 +21,7 @@ Read `CLAUDE.md`, `LESSONS.md` and `TASK.md` first: the same loop, the same test
 ## Then the usual loop
 - Small commits in your own copy, one idea each, with their tests, and the French of every new text.
 - Take the tasks of `TASK.md` that are about this page, and delete their lines when they're done.
-- Every test passes. Chrome, WebKit and Firefox, phone and computer. An axe scan finds nothing.
+- Every test passes. Chrome while you build, Chrome and WebKit before it goes live, phone and computer (Firefox: once at the end of the round). An axe scan finds nothing.
 - Compare the pictures before and after, side by side, and correct what isn't better.
 - **Don't bring it to the project yourself:** the agent that called you looks at it, merges it and checks the live site.
 

@@ -861,6 +861,25 @@ async function play() {
   await until('not any more', () => heart.ariaPressed === 'false' && heart.textContent === '' && !heart.disabled);
   heart.click();
   await until('one like', () => heart.ariaPressed === 'true' && heart.textContent === '1' && !heart.disabled);
+  // they follow the writer: the writer's things are on the Following wall
+  const follow = () => $('account-body').querySelector('.profile-actions .follow');
+  follow().click();
+  await until('followed', () => follow().classList.contains('on') && $('account-body').querySelector('.joined').textContent.includes('1 follower'));
+  $('account').close();
+  await until('closed', () => location.hash === '');
+  $('following').click();
+  await until('what they made is there', () => $('count').textContent === 'From the people you follow' && $('grid').children.length);
+  check('only what they made', [...$('grid').children].every(card => card.classList.contains('made') || card.work.poem));
+  await showProfile(fan);
+  const people = () => $('account-body').querySelector('.people-card');
+  check('they are in your list', people().textContent.includes('@' + visit));
+  people().querySelector('.follow').click();
+  await until('not followed any more', () => people().querySelector('.follow').textContent === 'Follow');
+  $('account').close();
+  await until('closed', () => location.hash === '');
+  await until('nothing there now', () => !$('grid').children.length && $('message').querySelector('h2')?.textContent === 'Nothing here yet');
+  $('following').click();
+  await until('the wall is back', () => $('sort').value === 'best' && $('grid').children.length);
   await showProfile(fan);
   check('it is in the poems you like', $('account-body').querySelectorAll('.liked-poem').length === 1);
   $('account-body').querySelector('.liked-poem').click();

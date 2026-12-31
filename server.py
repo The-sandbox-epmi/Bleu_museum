@@ -437,6 +437,17 @@ def people(text):
     return [p for p in map(users_db.person, found[:5]) if p]
 
 
+def people_to_meet(uid):
+    found = users_db.people_for(uid)
+    titles = {w["id"]: w["title"] for w in arts([p["what"] for p in found if p["why"] == "work"])}
+    for p in found:
+        if p["why"] == "work" and not (title := titles.get(p["what"])):  # it left met.db
+            p["why"] = None
+        elif p["why"] == "work":
+            p["what"] = title
+    return found
+
+
 @functools.lru_cache(maxsize=2048)  # met.db doesn't change while we run
 def artist_card(name):
     """A favorite artist on a profile: how many works are here, and one to show (a highlight, by them alone if possible)."""
@@ -755,30 +766,59 @@ def feed(p, uid):
         out = taste_feed(p, uid)
     else:
         out, uid = search(p), None  # the wall is the same for everyone
+    pool = made_that_fits(p, uid)
     page = max(0, num(p, "offset")) // PAGE
+    here = pool[page * MADE_PER_PAGE:(page + 1) * MADE_PER_PAGE]
+    mixed = [w for w in out["items"] if w["id"] not in {m["art_id"] for m in here}]
+    for i, m in enumerate(with_works(here, whole=param(p, "q").strip())):
+        mixed.insert(2 + i * (PAGE // MADE_PER_PAGE + 1), m)
+    out["items"], out["made"] = side_by_side(mixed)
+    return out
+
+
+def following_feed(p, uid):
+    """What the people you follow made, the newest first. "items" and "made" like feed()."""
+    pool = made_that_fits(p, uid, follower=uid) if uid else []
+    start = max(0, num(p, "offset"))
+    here = pool[start:start + PAGE]
+    items, made = side_by_side(with_works(here, whole=param(p, "q").strip()))
+    for w in items:
+        w["reason"] = None  # not "It inspired a poem": the poem is right there
+    return {"total": len(pool), "page": PAGE, "items": with_poems(items, first=[m["id"] for m in here if m["art_id"]]), "made": made}
+
+
+def made_that_fits(p, uid, follower=None):
+    """What people made that answers the search and the filters."""
     words = plain(param(p, "q")).split()
-    pool = users_db.made_by_people(texts=bool(words))  # words to look for: the whole poems. Else their start, only of this page's
+    pool = users_db.made_by_people(texts=bool(words), follower=follower)  # words to look for: the whole poems. Else with_works() adds their start
     about = {m["art_id"] for m in pool if m["art_id"]}
     fits = search({**p, "sort": ["best"], "hl": ["0"]}, None, users_db.hidden_works(uid) if uid else (), only=about, just_ids=True)
     filtered = any(param(p, key) for key in ("dept", "from", "to"))  # only works have a department and a date
-    pool = [m for m in pool if (m["art_id"] in fits if m["art_id"] else
+    return [m for m in pool if (m["art_id"] in fits if m["art_id"] else
                                 not filtered and all(word in plain(f"{m['title']} {m['text']} {m['maker']} {m['display_name']}") for word in words))]
-    here = pool[page * MADE_PER_PAGE:(page + 1) * MADE_PER_PAGE]
+
+
+def with_works(here, whole):
+    """A page of made things: a poem about a work becomes that work, the others get their text. whole = they have it already."""
     works = {w["id"]: w for w in arts([m["art_id"] for m in here if m["art_id"]])}
-    starts = {} if words else users_db.poem_starts([m["id"] for m in here if m["what"] == "poem"])
-    mixed = [w for w in out["items"] if w["id"] not in {m["art_id"] for m in here}]
-    for i, m in enumerate(here):
+    starts = {} if whole else users_db.poem_starts([m["id"] for m in here if m["what"] == "poem"])
+    for m in here:
         if m["art_id"]:
-            m = {**works[m["art_id"]], "reason": "It inspired a story" if m["kind"] == "story" else "It inspired a poem"}
-        mixed.insert(2 + i * (PAGE // MADE_PER_PAGE + 1), m)
-    out["items"], out["made"] = [], []
+            yield {**works[m["art_id"]], "reason": "It inspired a story" if m["kind"] == "story" else "It inspired a poem"}
+        else:
+            text = m["text"] or starts.get(m["id"] if m["what"] == "poem" else None, "")
+            yield {**m, "text": text[:POEM_START], "cut": len(text) > POEM_START}
+
+
+def side_by_side(mixed):
+    """(the works, what people made): each made thing knows which work it comes before."""
+    items, made = [], []
     for thing in mixed:
         if "what" in thing:
-            text = thing["text"] or starts.get(thing["id"] if thing["what"] == "poem" else None, "")
-            out["made"].append({**thing, "text": text[:POEM_START], "cut": len(text) > POEM_START, "at": len(out["items"])})
+            made.append({**thing, "at": len(items)})
         else:
-            out["items"].append(thing)
-    return out
+            items.append(thing)
+    return items, made
 
 
 def taste_feed(p, uid):
@@ -1028,8 +1068,8 @@ class Handler(BaseHTTPRequestHandler):
             if out is not SENT:
                 headers = [("Set-Cookie", self.cookie)] if self.cookie else []
                 body = json.dumps(out).encode()
-                # the Met's data, the same for everyone: 5 to 10 times smaller, felt on a phone. "For you" is private: not that one
-                if re.match(PUBLIC, u.path) and parse_qs(u.query).get("sort") != ["foryou"] \
+                # the Met's data, the same for everyone: 5 to 10 times smaller, felt on a phone. "For you" and "Following" are private: not those
+                if re.match(PUBLIC, u.path) and parse_qs(u.query).get("sort") not in (["foryou"], ["following"]) \
                         and "gzip" in self.headers.get("Accept-Encoding", ""):
                     body = gzip.compress(body, 5)
                     headers += [("Content-Encoding", "gzip"), ("Vary", "Accept-Encoding")]
@@ -1087,6 +1127,8 @@ class Handler(BaseHTTPRequestHandler):
             p = parse_qs(u.query)
             if view := re.fullmatch(r"poems(?::(\w+))?", param(p, "sort")):  # "poems", "poems:haiku"
                 return poem_view(p, view[1] or "")
+            if param(p, "sort") == "following":
+                return following_feed(p, uid)
             found = feed(p, uid) if is_feed(p) else search(p)
             if found["total"] <= 20 and p.get("sort") != ["foryou"]:
                 found["withheld"] = withheld(p)
@@ -1114,8 +1156,10 @@ class Handler(BaseHTTPRequestHandler):
             raise users_db.Bad(404, "No such artwork")
         if u.path == "/api/me":
             return uid and users_db.me(uid)  # null when logged out
-        if u.path in ("/api/hidden", "/api/activity", "/api/sessions", "/api/export") and not uid:
+        if u.path in ("/api/hidden", "/api/activity", "/api/sessions", "/api/export", "/api/people/for-me") and not uid:
             raise users_db.Bad(401, "Log in first")
+        if u.path == "/api/people/for-me":
+            return people_to_meet(uid)
         if u.path == "/api/hidden":  # your "Not interested" works (only yours)
             return arts(users_db.hidden_works(uid))
         if u.path == "/api/activity":  # your account's recent logins, failed tries, changes
@@ -1136,6 +1180,7 @@ class Handler(BaseHTTPRequestHandler):
             out["shelf"] = with_art(out["shelf"])
             if out["mine"]:  # only you see what the feed thinks you like, and what you opened
                 out["taste"] = my_taste(uid)[0]
+                out["meet"] = people_to_meet(uid)
                 out["recent"] = arts(users_db.recent_views(uid))
             return out
         if m := re.fullmatch(r"/api/work/(\d{1,9})/poems", u.path):  # everyone's public ones, the newest first, 20 at a time
@@ -1326,6 +1371,8 @@ class Handler(BaseHTTPRequestHandler):
             {"/api/view": users_db.record_view, "/api/hide": users_db.hide,
              "/api/unhide": users_db.unhide}[u.path](uid, art_id)
             return {"ok": True}
+        if m := re.fullmatch(r"/api/people/(\w{3,20})/(follow|unfollow)", u.path):
+            return {"followers": users_db.follow(uid, m[1], m[2] == "follow")}
         if u.path == "/api/feed/reset":
             users_db.reset_feed(uid)
             return {"ok": True}

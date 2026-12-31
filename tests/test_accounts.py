@@ -1045,7 +1045,7 @@ class Head(Base):
              mock.patch.object(server, "feed", lambda p, uid: {"total": 99, "items": []}):
             public, small = get("/api/search?sort=best", **{"Accept-Encoding": "gzip"})  # the same for everyone
             self.assertEqual(json.loads(gzip.decompress(small))["total"], 99)
-            for sort in ("foryou", "f%6Fryou"):  # yours only
+            for sort in ("foryou", "f%6Fryou", "following"):  # yours only
                 private, _ = get("/api/search?sort=" + sort, **{"Accept-Encoding": "gzip"})
                 self.assertIsNone(private.getheader("Content-Encoding"))
 
@@ -1625,6 +1625,65 @@ class SongsAndBooks(TinyMuseum, Base):
             con.putheader("Content-Length", str(users_db.MAX_SOUND))
             con.endheaders()
             self.assertEqual(con.getresponse().status, 401)
+
+
+class Following(TinyMuseum, Base):
+    def ask(self, path, form):
+        r = FakeRequest(path, "POST", json.dumps(form).encode())
+        r.answer(lambda u, _: r.post(u, self.alice))
+        return json.loads(r.wfile.getvalue().split(b"\r\n\r\n")[1])
+
+    def test_follow_and_what_they_make(self):
+        self.build({"Object ID": 1, "Title": "Wave"}, {"Object ID": 2, "Title": "Boat"})
+        wall = lambda uid, **p: server.following_feed({"sort": ["following"], **p}, uid)
+        users_db.add_poem(self.bob, "Old", "The sea", True, 1)
+        users_db.add_poem(self.bob, "Secret", "Hush", False)
+        mine = users_db.add_poem(self.alice, "Mine", "about the wave", True, 1)  # newer, but not by someone she follows
+        users_db.add_thing(self.bob, "song", "La mer", "Trenet", "", "", None, "", True)
+        self.assertEqual((wall(self.alice)["total"], wall(None)["total"]), (0, 0))
+        self.assertEqual(self.ask("/api/people/BOB/follow", {}), {"followers": 1})
+        self.assertEqual(self.ask("/api/people/bob/follow", {}), {"followers": 1})  # twice is once
+        out = wall(self.alice)
+        self.assertEqual((out["total"], [m["title"] for m in out["made"]], [w["poem"]["title"] for w in out["items"]]), (2, ["La mer"], ["Old"]))
+        self.assertEqual(wall(self.alice, q=["mer"])["total"], 1)
+        self.assertEqual(wall(self.alice, offset=["40"])["made"], [])
+        self.assertEqual(wall(self.bob)["total"], 0)  # following isn't mutual
+        self.assertTrue(mine)
+
+    def test_everyone_sees_how_many_never_who(self):
+        users_db.follow(self.alice, "bob", True)
+        seen = users_db.profile("bob", self.bob)
+        self.assertEqual((seen["followers"], seen["followed"], seen["following"]), (1, False, []))
+        self.assertNotIn("alice", json.dumps(seen))
+        self.assertNotIn("following", users_db.profile("alice", self.bob))
+        self.assertEqual([p["username"] for p in users_db.profile("alice", self.alice)["following"]], ["bob"])
+        self.assertTrue(users_db.profile("bob", self.alice)["followed"])
+        self.assertEqual(users_db.export_data(self.alice)["people_you_follow"][0]["username"], "bob")
+        self.assertRefused(400, users_db.follow, self.alice, "Alice", True)
+        self.assertRefused(404, users_db.follow, self.alice, "nobody", True)
+        with mock.patch.object(users_db, "MAX_FOLLOWS", 1):
+            self.assertRefused(403, users_db.follow, self.alice, "bob", True)
+        self.assertEqual(users_db.follow(self.alice, "bob", False), 0)
+        users_db.follow(self.alice, "bob", True)
+        users_db.delete_account(self.bob, "bobpassword1")
+        self.assertEqual(users_db.profile("alice", self.alice)["following"], [])
+
+    def test_suggestions_come_from_what_everyone_can_see(self):
+        self.assertEqual(users_db.people_for(self.alice), [])  # bob shows nothing
+        for uid in (self.alice, self.bob):
+            users_db.add_art(uid, users_db.create_collection(uid, "Saved", "", uid == self.alice), 1)
+        users_db.add_poem(self.bob, "Secret", "Hush", False)
+        self.assertEqual(users_db.people_for(self.alice), [])  # his collection and his poem are private
+        poem = users_db.add_poem(self.bob, "Open", "Hello")
+        self.assertEqual([(p["username"], p["why"]) for p in users_db.people_for(self.alice)], [("bob", None)])  # not "you both saved"
+        users_db.add_artist(self.alice, "monet")
+        users_db.add_artist(self.bob, "Monet")
+        self.assertEqual([(p["why"], p["what"]) for p in users_db.people_for(self.alice)], [("artist", "Monet")])
+        users_db.like_poem(self.alice, poem, True)
+        self.assertEqual([(p["why"], p["what"]) for p in users_db.people_for(self.alice)], [("poem", "Open")])
+        self.assertEqual([p["why"] for p in users_db.people_for(self.bob)], ["artist"])
+        users_db.follow(self.alice, "bob", True)
+        self.assertEqual(users_db.people_for(self.alice), [])
 
 
 class OnTheProfile(TinyMuseum, Base):

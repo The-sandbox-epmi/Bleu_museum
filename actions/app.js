@@ -501,10 +501,12 @@ async function loadMore() {
 
     const learning = $('sort').value === 'foryou' && !page.taste && !$('search').value.trim();  // nothing to learn from yet
     $('count').textContent = page.taste ? t`For you · because you like ${page.taste.slice(0, 5).join(', ')}`
+      : $('sort').value === 'following' ? total ? t('From the people you follow') : ''
       : learning ? ''  // explainFeed() says it, where everyone sees it
         : plural(total, 'work') + (widening === 'did' && $('sort').value === 'best' && works[0]?.highlight ? t(' · highlights first') : '');
     if (learning && offset === page.page) explainFeed();
-    showEnd(page.meant, page.wider, page.withheld);
+    if ($('sort').value === 'following') endOfFollowing(isOld);
+    else showEnd(page.meant, page.wider, page.withheld);
   } catch {
     if (!isOld()) {
       if (offset === 0) clearGrid();
@@ -617,6 +619,31 @@ function showEnd(meant, wider = {}, withheld = null) {
   }
 }
 
+// The same under "Following": nothing there yet? Then who you could follow
+async function endOfFollowing(isOld) {
+  const box = $('message');
+  if (offset < total) return box.replaceChildren();
+  if (total) return box.replaceChildren(make('p', '', t('That’s everything they made.')));
+  if (!me) await refreshMe().catch(() => {});  // the page just opened: it may not know you yet
+  if (isOld()) return;
+  if (!me) {
+    const button = make('button', 'main', t('Log in'));
+    button.onclick = () => showLogin(() => {
+      $('account').close();
+      newSearch();
+    });
+    return box.replaceChildren(make('h2', '', t('See what your friends make')), make('p', '', t('Follow people, and their new poems, pictures and music are here.')), button);
+  }
+  if ($('search').value.trim() || $('department').value || $('era').value) {
+    return box.replaceChildren(make('h2', '', t('Nothing like this from the people you follow')),
+      widenButton(t('Clear the search'), () => { $('search').value = $('department').value = $('era').value = ''; }));
+  }
+  const people = await getJSON('/api/people/for-me').catch(() => []);
+  if (isOld()) return;
+  box.replaceChildren(make('h2', '', t('Nothing here yet')), make('p', '', t('Follow people, and their new poems, pictures and music are here.')),
+    people.length ? peopleToMeet(people) : widenButton(t('See all the art'), () => { $('sort').value = 'best'; }));
+}
+
 function widenButton(text, change) {
   const button = make('button', 'main', text);
   button.onclick = () => {
@@ -637,7 +664,7 @@ function loadIfNearBottom() {
 let widening = 'may';  // 'did' = we turned "Highlights only" off ourselves, 'no' = you chose. Until the search is cleared
 function newSearch() {
   if (!$('search').value.trim()) {
-    if (widening === 'did' && !/^(foryou|poems)/.test($('sort').value)) $('highlights').ariaPressed = 'true';
+    if (widening === 'did' && !/^(foryou|following|poems)/.test($('sort').value)) $('highlights').ariaPressed = 'true';
     widening = 'may';
   } else if (widening !== 'no' && isOn($('highlights'))) {
     widening = 'did';
@@ -685,10 +712,11 @@ function showChosen() {
     };
     return button;
   };
-  // these two say so themselves: no chip for "For you" and "All poems"
+  // these three say so themselves: no chip for "For you", "Following" and "All poems"
   $('for-you').ariaPressed = String($('sort').value === 'foryou');
+  $('following').ariaPressed = String($('sort').value === 'following');
   $('poems-only').ariaPressed = String($('sort').value.startsWith('poems'));
-  const menus = [['department', ''], ['era', ''], ['sort', 'best']].filter(([id, none]) => ![none, 'poems', 'foryou'].includes($(id).value));
+  const menus = [['department', ''], ['era', ''], ['sort', 'best']].filter(([id, none]) => ![none, 'poems', 'foryou', 'following'].includes($(id).value));
   const count = menus.length + Number(isOn($('highlights')));
   $('more-filters').querySelector('span').textContent = t('Filters') + (count ? ' · ' + count : '');
   $('chosen').replaceChildren(
@@ -697,6 +725,9 @@ function showChosen() {
       $(id).value = none;
       $(id).onchange();
     })));
+  // a phone: the line slides, and the button you pressed may be cut at its end
+  const bar = $('filter-bar'), on = bar.querySelector(':scope > [aria-pressed=true]');
+  if (on) bar.scrollLeft += Math.max(0, on.getBoundingClientRect().right - bar.getBoundingClientRect().right + 16);
 }
 
 // ...and back: the bar shows the search that's in the address
@@ -1439,12 +1470,12 @@ async function suggestArtists(input = $('search'), list = $('suggestions')) {
   list.replaceChildren(...names.filter(name => name !== text).map(name => new Option('', name)));
 }
 
-// little room: For you, Poems and Shuffle stay in sight beside the Filters button, they aren't filters
+// little room: For you, Following, Poems and Shuffle stay in sight beside the Filters button, they aren't filters
 const narrow = matchMedia('(max-width: 74em)');
 function placeButtons() {
   const focused = document.activeElement;  // moving a button takes its focus away
-  if (narrow.matches) $('chosen').before($('for-you'), $('poems-only'), $('shuffle'));
-  else $('start-slideshow').before($('for-you'), $('poems-only'), $('shuffle'));
+  if (narrow.matches) $('chosen').before($('for-you'), $('following'), $('poems-only'), $('shuffle'));
+  else $('start-slideshow').before($('for-you'), $('following'), $('poems-only'), $('shuffle'));
   if (focused !== document.activeElement) focused.focus({ preventScroll: true });
 }
 narrow.addEventListener('change', placeButtons);
@@ -1452,10 +1483,10 @@ placeButtons();
 
 // how the wall was before you pressed For you or Poems (a variable too: some browsers block storage)
 let wallBefore = kept('wallBefore', 'sessionStorage') || { sort: 'best', highlights: true };
-for (const [id, sort] of [['for-you', 'foryou'], ['poems-only', 'poems']]) {
+for (const [id, sort] of [['for-you', 'foryou'], ['following', 'following'], ['poems-only', 'poems']]) {
   $(id).onclick = () => {
     if (!isOn($(id))) {
-      if (!/^(foryou|poems)/.test($('sort').value)) {  // from one to the other: off is still the wall
+      if (!/^(foryou|following|poems)/.test($('sort').value)) {  // from one to the other: off is still the wall
         wallBefore = { sort: $('sort').value, highlights: isOn($('highlights')) || widening === 'did' };
         keep('wallBefore', wallBefore, 'sessionStorage');
       }
@@ -1482,7 +1513,7 @@ $('department').onchange = newSearch;
 $('era').onchange = newSearch;
 $('sort').onchange = () => {
   // 1,559 works are too few to know your taste, and people write about the others too
-  if (/^(foryou|poems)/.test($('sort').value)) $('highlights').ariaPressed = 'false';
+  if (/^(foryou|following|poems)/.test($('sort').value)) $('highlights').ariaPressed = 'false';
   newSearch();
 };
 
@@ -2315,8 +2346,7 @@ async function showProfile(username) {
 
   const head = make('div', 'profile-head');
   const names = make('div');
-  names.append(make('h2', '', profile.display_name),
-               make('p', 'soft', t`@${profile.username} · joined ${monthYear(profile.joined)}`));
+  names.append(make('h2', '', profile.display_name), joinedLine(profile));
   if (profile.bio) {
     const bio = make('p', 'bio', profile.bio);
     names.append(bio);
@@ -2337,9 +2367,15 @@ async function showProfile(username) {
   if (profile.mine || profile.shelf.length) parts.push(named('part-shelf', shelfSection(profile)));
   if (profile.mine || profile.poems.length) parts.push(named('part-poems', poemSection(profile)));
   if (profile.liked?.length) parts.push(likedPoems(profile.liked));
+  if (profile.mine) parts.push(followingSection(profile.following));
+  if (profile.meet?.length) parts.push(sectionOf(t('People to discover'), peopleToMeet(profile.meet)));
   if (profile.mine && profile.recent?.length) parts.push(sectionOf(t('Recently opened'), recentCard(profile.recent)));
   if (profile.mine && profile.taste?.length) parts.push(sectionOf(t('Your taste'), tasteCard(profile.taste)));
   showPage('#user/' + profile.username, profile.display_name, ...parts);
+}
+
+function joinedLine({ username, joined, followers }) {
+  return make('p', 'soft joined', t`@${username} · joined ${monthYear(joined)}` + (followers ? ' · ' + plural(followers, 'follower') : ''));
 }
 
 // Each part of a profile has the same shape: a title, then one white card with its rows
@@ -2431,6 +2467,72 @@ function countAgain(profile) {
   $('account-body').querySelector('.stats')?.replaceWith(statsLine(profile));
 }
 
+// "Follow", on someone's profile and beside their name. done = how many follow them now
+function followButton(person, done = () => {}) {
+  const button = make('button', 'follow');
+  const show = () => {
+    button.textContent = person.followed ? t('Following ✓') : t('Follow');
+    button.setAttribute('aria-label', person.followed ? t`Stop following ${person.display_name}` : t`Follow ${person.display_name}`);
+    button.classList.toggle('on', Boolean(person.followed));
+  };
+  show();
+  const logInFirst = () => {
+    onceLoggedIn = () => post(`/api/people/${person.username}/follow`).catch(() => {});  // it's you, or they're gone: the page says so
+    onceLoggedIn.why = t`To follow ${person.display_name}`;
+    logInAgain();
+  };
+  button.onclick = async () => {
+    if (!me) return logInFirst();
+    button.disabled = true;
+    try {
+      const { followers } = await post(`/api/people/${person.username}/${person.followed ? 'unfollow' : 'follow'}`);
+      person.followed = !person.followed;
+      saveCount++;  // like a star: your profile under the viewer asks again
+      if ($('sort').value === 'following') wallIsOld = true;
+      show();
+      done(followers);
+    } catch (problem) {
+      if (problem.message === LOGGED_OUT) return logInFirst();
+      toast(problem.message);
+    }
+    button.disabled = false;
+    button.focus();
+  };
+  return button;
+}
+
+// Someone's face and name, a line under it, and the button that follows them
+function personRow(person, note) {
+  const row = make('div', 'person-row');
+  const open = make('button', 'quiet person');
+  const name = make('span', '', person.display_name);
+  name.append(make('span', 'soft', note));
+  open.append(makeAvatar('avatar', person.avatar), name);
+  open.onclick = () => showProfile(person.username);
+  row.append(open, followButton(person));
+  return row;
+}
+
+const WHY_THEM = {
+  poem: what => t`You liked their “${short(what)}”`,
+  artist: what => t`You both like ${what}`,
+  work: what => t`You both saved “${short(what)}”`,
+};
+// /api/people/for-me, with why each of them
+function peopleToMeet(people) {
+  const card = cardWith(...people.map(person => personRow(person, WHY_THEM[person.why]?.(person.what) || '@' + person.username)));
+  card.classList.add('people-card');
+  return card;
+}
+
+// On your profile, only for you
+function followingSection(following) {
+  const card = cardWith(...(following.length ? following.map(person => personRow({ ...person, followed: true }, '@' + person.username))
+    : [emptyRow('friend', t('Nobody yet. What they make will be under “Following”, above the art.'))]));
+  card.classList.add('people-card');
+  return sectionOf(t('People you follow'), card);
+}
+
 function profileActions(profile) {
   const row = make('div', 'profile-actions');
   if (profile.mine) {
@@ -2438,6 +2540,10 @@ function profileActions(profile) {
     edit.onclick = () => showSettings();
     row.append(edit);
   }
+  if (!profile.mine) row.append(followButton(profile, followers => {
+    profile.followers = followers;
+    $('account-body').querySelector('.joined')?.replaceWith(joinedLine(profile));
+  }));
   row.append(shareButton(location.origin + '/#user/' + profile.username));  // anyone can pass a profile on
   return row;
 }

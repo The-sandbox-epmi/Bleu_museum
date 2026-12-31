@@ -46,6 +46,7 @@ MAX_ARTISTS = 50       # favorite artists on a profile
 MAX_THINGS = 200      # songs, books and recordings on a profile
 MAX_SOUND = 20 * 1024 * 1024  # 20 MB: about 20 minutes of music
 MAX_SOUNDS = 30       # recordings per account: 600 MB
+MAX_FOLLOWS = 1000     # people one account may follow
 MAX_POEMS = 100        # poems and stories per account
 POEM_KINDS = ("free", "haiku", "tanka", "quatrain", "cinquain", "limerick", "sonnet", "acrostic", "story")  # like KINDS in app.js
 POEM_START = 800       # characters of a poem on the wall or beside its work: a whole sonnet. The rest is one click away
@@ -170,6 +171,14 @@ CREATE TABLE IF NOT EXISTS poem_likes (
     PRIMARY KEY (poem_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS likes_user ON poem_likes(user_id);
+-- whose new things you want to see. Everyone sees how many follow someone, never who
+CREATE TABLE IF NOT EXISTS follows (
+    follower INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    followed INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    added    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (follower, followed)
+);
+CREATE INDEX IF NOT EXISTS follows_followed ON follows(followed);
 -- songs and books you like, and your own recordings, on your profile. With art_id or artist: also next to that work, or that artist's works
 CREATE TABLE IF NOT EXISTS shelf (
     id      INTEGER PRIMARY KEY,
@@ -770,7 +779,12 @@ def profile(username, viewer):
             (viewer, p["id"], mine))]
         out["shelf"] = [dict(r) for r in con.execute(
             f"SELECT {THING} FROM shelf s WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC", (p["id"], mine))]
-        if mine:  # only you see what you like
+        out["followers"] = con.execute("SELECT count(*) FROM follows WHERE followed = ?", (p["id"],)).fetchone()[0]
+        out["followed"] = con.execute("SELECT 1 FROM follows WHERE follower = ? AND followed = ?", (viewer, p["id"])).fetchone() is not None
+        if mine:  # only you see who you follow, and what you like
+            out["following"] = [dict(r) for r in con.execute("""SELECT u.username, w.display_name, w.avatar FROM follows f
+                JOIN users u ON u.id = f.followed JOIN profiles w ON w.user_id = u.id
+                WHERE f.follower = ? ORDER BY f.rowid DESC""", (viewer,))]
             out["liked"] = [dict(r) for r in con.execute("""SELECT m.id, m.title, m.kind, w.display_name
                 FROM poem_likes l JOIN poems m ON m.id = l.poem_id JOIN profiles w ON w.user_id = m.user_id
                 WHERE l.user_id = ? AND m.public = 1 ORDER BY l.rowid DESC""", (viewer,))]
@@ -819,6 +833,8 @@ def export_data(uid):
                                        FROM shelf WHERE user_id = ? ORDER BY id"""),
             "liked_poems": rows("""SELECT l.poem_id, CASE WHEN m.public THEN m.title END AS title, l.added  -- private now: its title too
                                    FROM poem_likes l JOIN poems m ON m.id = l.poem_id WHERE l.user_id = ? ORDER BY l.rowid"""),
+            "people_you_follow": rows("""SELECT u.username, f.added FROM follows f JOIN users u ON u.id = f.followed
+                                         WHERE f.follower = ? ORDER BY f.rowid"""),
             "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
             "not_interested": rows("SELECT art_id, added FROM hidden WHERE user_id = ? ORDER BY added DESC"),
             "security_events": activity(uid, limit=1000),  # the audit log keeps your IPs too: that's your data
@@ -847,6 +863,54 @@ def person(uid):
         out["poems"] = [dict(r) for r in con.execute("""SELECT id, title, kind, substr(body, 1, 100) AS start FROM poems WHERE user_id = ? AND public = 1
                                                         ORDER BY id DESC LIMIT 4""", (uid,))]
     return out
+
+
+def follow(uid, username, on):
+    """Follow someone, or not any more. Returns how many follow them now."""
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # like create_collection
+        row = con.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        if not row:
+            raise Bad(404, "No such user")
+        if row["id"] == uid:
+            raise Bad(400, "You can't follow yourself")
+        if not on:
+            con.execute("DELETE FROM follows WHERE follower = ? AND followed = ?", (uid, row["id"]))
+        else:
+            if con.execute("SELECT count(*) FROM follows WHERE follower = ?", (uid,)).fetchone()[0] >= MAX_FOLLOWS:
+                raise Bad(403, f"You follow {MAX_FOLLOWS:,} people, the most there can be: unfollow someone first")
+            con.execute("INSERT OR IGNORE INTO follows (follower, followed) VALUES (?, ?)", (uid, row["id"]))
+        return con.execute("SELECT count(*) FROM follows WHERE followed = ?", (row["id"],)).fetchone()[0]
+
+
+def people_for(uid, limit=5):
+    """People you may like, who show something and whom you don't follow yet: [{username, display_name, avatar, why, what}].
+    why = "poem" (you liked one of theirs), "artist" (a favorite you share), "work" (saved by both; theirs in a public collection), or
+    None: they made something lately. Only from what everyone can see of them, or the answer would tell a secret."""
+    with closing(connect()) as con:
+        return [dict(r) for r in con.execute("""
+            WITH mine AS (SELECT i.art_id FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE c.user_id = :me),
+            shared AS (
+              SELECT m.user_id AS id, 'poem' AS why, m.title AS what, 3 AS points FROM poem_likes l JOIN poems m ON m.id = l.poem_id
+              WHERE l.user_id = :me AND m.public = 1
+              UNION ALL
+              SELECT a.user_id, 'artist', a.name, 2 FROM favorite_artists a
+              WHERE a.name IN (SELECT name FROM favorite_artists WHERE user_id = :me)
+              UNION ALL
+              SELECT DISTINCT c.user_id, 'work', i.art_id, 1 FROM collection_items i JOIN collections c ON c.id = i.collection_id
+              WHERE c.public = 1 AND i.art_id IN (SELECT art_id FROM mine)),
+            made AS (
+              SELECT user_id AS id, max(created) AS last FROM (
+                SELECT user_id, created FROM poems WHERE public = 1
+                UNION ALL SELECT user_id, created FROM shelf WHERE public = 1
+                UNION ALL SELECT c.user_id, p.created FROM pics p JOIN collections c ON c.id = p.collection_id WHERE c.public = 1
+                UNION ALL SELECT c.user_id, i.created FROM collection_items i JOIN collections c ON c.id = i.collection_id WHERE c.public = 1)
+              GROUP BY user_id)
+            SELECT u.username, p.display_name, p.avatar, s.why, s.what
+            FROM made JOIN users u ON u.id = made.id JOIN profiles p ON p.user_id = u.id
+            LEFT JOIN (SELECT id, why, what, sum(points) AS points, max(points) FROM shared GROUP BY id) s ON s.id = u.id
+            WHERE u.id <> :me AND u.id NOT IN (SELECT followed FROM follows WHERE follower = :me)
+            ORDER BY coalesce(s.points, 0) DESC, made.last DESC, u.id LIMIT :limit""", {"me": uid, "limit": limit})]
 
 
 def update_profile(uid, display_name, bio):
@@ -957,29 +1021,31 @@ def poem_starts(ids):
         return dict(tuple(r) for r in con.execute(f"SELECT id, substr(body, 1, ?) FROM poems WHERE id IN ({','.join('?' * len(ids))})", (POEM_START + 1, *ids)))
 
 
-def made_by_people(limit=1000, texts=True):
+def made_by_people(limit=1000, texts=True, follower=None):
     """What people made and show to everyone, for the feed: poems, pictures, songs, books, recordings, collections with a saved work
     (one of pictures only shows through its pictures).
     Everyone's newest first, then everyone's second newest: 30 pictures by one person don't hide the others.
     what = poem, pic, collection, song, book or recording. A work with poems is there once, by its newest.
-    texts = with the words of the poems (reading 1,000 long stories takes 0.3 s; without, an index is enough)."""
+    texts = with the words of the poems (reading 1,000 long stories takes 0.3 s; without, an index is enough).
+    follower = only what the people this user follows made, simply the newest first."""
+    whose = "AND user_id IN (SELECT followed FROM follows WHERE follower = :follower)" if follower else ""
+    order = "" if follower else "row_number() OVER (PARTITION BY what, made.user_id ORDER BY made.created DESC, made.id DESC),"
     with closing(connect()) as con:
         return [dict(r) for r in con.execute(f"""
             WITH made AS (
               SELECT 'poem' AS what, id, user_id, title, {'body' if texts else "''"} AS text, kind, art_id, created, NULL AS file, NULL AS collection, '' AS maker
-              FROM poems WHERE public = 1 AND (art_id IS NULL OR id IN (SELECT max(id) FROM poems WHERE public = 1 GROUP BY art_id))
+              FROM poems WHERE public = 1 {whose} AND (art_id IS NULL OR id IN (SELECT max(id) FROM poems WHERE public = 1 {whose} GROUP BY art_id))
               UNION ALL
               SELECT 'pic', p.id, c.user_id, coalesce(p.title, ''), c.name, '', NULL, p.created, p.filename, c.id, ''
-              FROM pics p JOIN collections c ON c.id = p.collection_id WHERE c.public = 1
+              FROM pics p JOIN collections c ON c.id = p.collection_id WHERE c.public = 1 {whose}
               UNION ALL
               SELECT 'collection', c.id, c.user_id, c.name, coalesce(c.description, ''), '', NULL, c.created, {COVER}, c.id, ''
-              FROM collections c WHERE c.public = 1 AND EXISTS (SELECT 1 FROM collection_items WHERE collection_id = c.id)
+              FROM collections c WHERE c.public = 1 {whose} AND EXISTS (SELECT 1 FROM collection_items WHERE collection_id = c.id)
               UNION ALL
-              SELECT kind, id, user_id, title, note, '', NULL, created, NULL, NULL, maker FROM shelf WHERE public = 1)
+              SELECT kind, id, user_id, title, note, '', NULL, created, NULL, NULL, maker FROM shelf WHERE public = 1 {whose})
             SELECT what, made.id, title, text, kind, art_id, file, collection, maker, u.username, p.display_name
             FROM made JOIN users u ON u.id = made.user_id JOIN profiles p ON p.user_id = made.user_id
-            ORDER BY row_number() OVER (PARTITION BY what, made.user_id ORDER BY made.created DESC, made.id DESC),
-                     made.created DESC, what, made.id DESC LIMIT ?""", (limit,))]
+            ORDER BY {order} made.created DESC, what, made.id DESC LIMIT :limit""", {"limit": limit, "follower": follower})]
 
 
 def poems_saying(words, art_ids, kind=""):

@@ -6,7 +6,7 @@ Read this, then [LESSONS.md](LESSONS.md), then take the first open task in [TASK
 ## The loop, for each change
 1. **Context:** read the request, the code it touches and `git status`. Another agent writing in the same file? Wait.
 2. **Act:** make the smallest full change, in a separate copy. New text on the page needs its French in `actions/french.js`. New behaviour needs a test.
-3. **Verify:** every test passes, and the real page works in Chrome, WebKit (Safari's engine) and Firefox, at phone and computer size.
+3. **Verify:** every test passes, and the real page works at phone and computer size, in the browsers of [Which browser, when](#which-browser-when).
 4. **Repeat:** a check failed? Go back to 1 with the reason. **3 failed passes: stop, show the error, ask the owner.**
 
 ## The separate copy
@@ -25,10 +25,15 @@ All the tests, about 80 seconds with 4 at a time (the sum of the "Ran" lines is 
 grep -oP '^class \K\w+(?=\(.*(TestCase|Base)\))' tests/test_*.py | grep -v ':Base$' | sed 's|/|.|; s|\.py:|.|' | xargs -P4 -n1 python3 -m unittest
 ```
 
-The same visit in the three browsers, one after the other (Playwright: see the top of `tests/test_page.py`):
+### Which browser, when
+- **While building:** Chrome only (`Page`).
+- **Before a feature goes live:** Chrome, then WebKit, Safari's engine (`Safari`).
+- **Once at the end of each round, before the review:** `Firefox` too. Fix what it finds in the same round.
+
+One after the other (Playwright: see the top of `tests/test_page.py`):
 
 ```
-PLAYWRIGHT=FOLDER/node_modules/playwright-core python3 -m unittest tests.test_page
+PLAYWRIGHT=FOLDER/node_modules/playwright-core python3 -m unittest tests.test_page.Page tests.test_page.Safari     # + tests.test_page.Firefox at the end of a round
 ```
 
 ## Allowed

@@ -75,9 +75,13 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | Did you mean | Vouliez-vous dire | Offers a better spelling when a search finds nothing, or only one or two works. | `did_you_mean()` in `server.py` |
 | Feed | Fil | The works picked for one person; the page calls it For you. | `taste_feed()` in `server.py` |
 | For you | Pour vous | The button for works chosen from what you save, open, hide and star. | `foryou` in `server.py` |
+| Follow | Suivre | The button that puts what someone makes on your Following wall; 1,000 people at most. Everyone sees how many follow someone, never who. | `follows`, `follow()` in `users_db.py` |
+| Follower | Abonné | Someone who follows you: your profile says how many, not who. | `follows.follower` |
+| Following | Abonnements | The wall with only what the people you follow make, the newest first. | `following_feed()` in `server.py` |
 | Half-life | — | After 30 days, something you saved or opened counts half as much in your feed. | `HALF_LIFE` in `users_db.py` |
 | Not interested | Ça ne m’intéresse pas | Hides a work from your feed, and shows you fewer like it. | `hidden.art_id` |
 | People | Personnes | Accounts found by name when you search, shown above the art; 5 at most. | `people()` in `server.py` |
+| People to discover | Personnes à découvrir | Up to 5 people to follow, and why: a poem of theirs you liked, or an artist or a work you share. Only from what is public. | `people_for()` in `users_db.py` |
 | Recently opened | Vues récemment | The last 12 works you looked at in the viewer; only you see them. | `recent_views()` in `users_db.py`, `views.seen` |
 | Reset my feed | Réinitialiser mon fil | Forgets what you opened and hid; your collections and favorite artists stay. | `reset_feed()` in `users_db.py` |
 | Shuffle | Mélanger | Puts the works in a new random order. | `seed` in `actions/app.js` |

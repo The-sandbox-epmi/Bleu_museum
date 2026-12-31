@@ -85,6 +85,11 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | Comment | Commentaire | What someone says under a poem, a story or a work. Deleted by who said it, or by who wrote the poem. | `comments`, `add_comment()` in `users_db.py` |
 | Block | Bloquer | Neither sees the other's comments, nor follows, likes or answers the other. They aren't told. | `blocks`, `apart_from()` in `users_db.py` |
 | Report | Signaler | Tells whoever runs the server that something shouldn't be here, and why. | `reports`, `REPORTABLE` in `users_db.py` |
+| News | Nouveautés | What happened to you in the last 30 days: comments, answers, hearts and followers. The number on your name counts what you haven't seen. | `news()` in `users_db.py`, `profiles.news_seen` |
+| Work of the day | Œuvre du jour | A highlight nobody here said anything about before today; then who was the first. | `never_answered()` in `server.py` |
+| Shared collection | Collection partagée | A collection its owner fills with people they invited, 20 at most. | `members`, `invite()`, `join()`, `leave()` in `users_db.py` |
+| The visit | La visite | Play on a collection: the slideshow with what its people recorded about each work. | `voices` in `collection()`, `tell()` in `actions/app.js` |
+| Your turn | À vous | 2 or 3 lines by someone else after a public haiku, 5 turns with the first. | `turns`, `add_turn()` in `users_db.py` |
 | Recently opened | Vues récemment | The last 12 works you looked at in the viewer; only you see them. | `recent_views()` in `users_db.py`, `views.seen` |
 | Reset my feed | Réinitialiser mon fil | Forgets what you opened and hid; your collections and favorite artists stay. | `reset_feed()` in `users_db.py` |
 | Shuffle | Mélanger | Puts the works in a new random order. | `seed` in `actions/app.js` |

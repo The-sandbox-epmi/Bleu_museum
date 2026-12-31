@@ -12,11 +12,13 @@ async function until(what, test) {
   for (const end = Date.now() + 15000; Date.now() < end; await wait(20)) {
     if (await test()) return;
   }
-  throw new Error('never happened: ' + what);
+  const screen = document.querySelector('dialog[open] #account-body') || document.body;
+  throw new Error(`never happened: ${what} (at ${location.hash || 'the wall'}: “${screen.innerText.slice(0, 150).replace(/\s+/g, ' ')}”)`);
 }
 
-const wall = () => [...document.querySelectorAll('#grid .work .label b')].map(title => title.textContent).sort().join(', ');
-const card = title => [...document.querySelectorAll('#grid .work')].find(card => card.work.title === title);
+// the work of the day changes: it comes on top of the others
+const wall = () => [...document.querySelectorAll('#grid .work:not(.day) .label b')].map(title => title.textContent).sort().join(', ');
+const card = title => [...document.querySelectorAll('#grid .work:not(.day)')].find(card => card.work.title === title);
 const middle = element => { const box = element.getBoundingClientRect(); return box.left + box.width / 2; };
 
 function set(id, value, event) {  // type or choose, like a person does
@@ -155,7 +157,7 @@ async function play() {
   $('close').click();
   await until('the viewer closes', () => !$('viewer').open && location.hash === '');
 
-  await until('the wall has its pictures', () => document.querySelectorAll('#grid img.loaded').length === 4);
+  await until('the wall has its pictures', () => document.querySelectorAll('#grid .work:not(.day) img.loaded').length === 4);
   await until('the work without one leaves it', () => wall() === 'Bowl, Sleeping cat, Two cats, Vase');
   await until('the page knows nobody is logged in', () => !$('account-button').classList.contains('asking'));
 
@@ -178,7 +180,7 @@ async function play() {
   await back('the viewer');
   await until('the keyboard is at the work you ended on', () => document.activeElement === card('Two cats'));
   set('search', '', 'input');
-  await until('everything is back', () => document.querySelectorAll('#grid img.loaded').length === 4);
+  await until('everything is back', () => document.querySelectorAll('#grid .work:not(.day) img.loaded').length === 4);
 
   // a work opened before the answer to what you typed: it stays, with its neighbours
   await open('Sleeping cat');
@@ -187,7 +189,7 @@ async function play() {
   await until('the search behind it is done', () => works.length && !loading);
   await back('the viewer over a search');
   await until('the wall has the new search', () => shown() === works);  // the viewer's close event comes a moment later
-  await until('the wall is drawn', () => document.querySelectorAll('#grid img.loaded').length === 4);
+  await until('the wall is drawn', () => document.querySelectorAll('#grid .work:not(.day) img.loaded').length === 4);
 
   // the slideshow, closed while it asks for its first picture: it must not come back by itself, picture or not
   const first = works.find(work => !work.gone);
@@ -898,24 +900,102 @@ async function play() {
   $('account-body').querySelector('.liked-poem').click();
   await until('its page', () => $('account-body').querySelector('.poem-page'));
   check('the arrow goes back to your list', $('account-body').querySelector('.back').textContent === 'Your profile');
+  // a comment by the writer, after theirs: it's in their news, once
+  await until('its comments first', () => $('account-body').querySelector('.poem-comments form'));
+  const firstTalk = $('account-body').querySelector('.poem-comments');
+  firstTalk.querySelector('textarea').value = 'First';
+  firstTalk.querySelector('form').requestSubmit();
+  await until('said', () => firstTalk.querySelector('.comments li'));
+  const spoken = location.hash.match(/\d+/)[0];
+  await fetch('/api/logout', { method: 'POST' });
+  await post('/api/login', { username: visit, password: 'another pass phrase' });
+  await refreshMe();
+  await post(`/api/poems/${spoken}/comments`, { body: 'Thank you' });
+  await refreshMe();
+  check('the writer has news: ' + me.news, me.news >= 2 && $('account-button').querySelector('.badge').textContent === String(me.news));
+  await fetch('/api/logout', { method: 'POST' });
+  await post('/api/login', { username: fan, password: 'a long pass phrase' });
+  await refreshMe();
+  check('an answer is news', me.news === 1);
+  await showProfile(fan);
+  const news = $('account-body').querySelector('.news-row');
+  check('with its words: ' + news.textContent, news.textContent.includes('Thank you') && news.querySelector('.dot') && !$('account-button').querySelector('.badge'));
+  news.click();
+  await until('its poem again', () => $('account-body').querySelectorAll('.poem-comments .comments li').length === 2);
+  await until('read', async () => (await getJSON('/api/me')).news === 0);
+  await post(`/api/comments/${(await getJSON(`/api/poems/${spoken}/comments`)).comments[0].id}/delete`);
+  await showPoem(Number(spoken));
+  await until('one left', () => $('account-body').querySelectorAll('.poem-comments .comments li').length === 1);
+  // they answer the work of the day: its card knows it without a reload
+  await post('/api/work/8/comments', { body: 'A helmet for a day' });
+  await refreshDay();
+  check('who was first', !$('grid').querySelector('.day') || $('grid').querySelector('.day .reason').textContent.endsWith('was the first here to answer it'));
+  // they go on from the writer's haiku
+  await fetch('/api/logout', { method: 'POST' });
+  await post('/api/login', { username: visit, password: 'another pass phrase' });
+  await refreshMe();
+  const pond = (await post('/api/poems', { title: 'Pond', body: 'An old pond\nA frog\nSplash', kind: 'haiku', public: true })).id;
+  await showPoem(pond);
+  check('not after yourself', !$('account-body').querySelector('.turns'));
+  await fetch('/api/logout', { method: 'POST' });
+  await post('/api/login', { username: fan, password: 'a long pass phrase' });
+  await refreshMe();
+  await showPoem(pond);
+  $('account-body').querySelector('.turns > button').click();
+  $('account-body').querySelector('.turns textarea').value = 'Rings\nReeds';
+  $('account-body').querySelector('.turns form').requestSubmit();
+  await until('their lines are in the poem', () => $('account-body').querySelector('.turns .verses')?.textContent === 'Rings\nReeds' && !$('account-body').querySelector('.turns > button'));
+  // the writer asks them to fill a collection together
+  await fetch('/api/logout', { method: 'POST' });
+  await post('/api/login', { username: visit, password: 'another pass phrase' });
+  await refreshMe();
+  await post('/api/collections', { name: 'Together', description: '', public: false });
+  await refreshMe();
+  const both = me.collections.find(({ name }) => name === 'Together').id;
+  await showCollection(both);
+  const invite = [...$('account-body').querySelectorAll('.people-card form')].at(-1);
+  invite.querySelector('input').value = fan;
+  invite.requestSubmit();
+  await until('invited', () => $('account-body').querySelector('.person-row')?.textContent.includes('no answer yet'));
+  await fetch('/api/logout', { method: 'POST' });
+  await post('/api/login', { username: fan, password: 'a long pass phrase' });
+  await refreshMe();
+  await showProfile(fan);
+  $('account-body').querySelector('.news-row').click();
+  await until('the invitation', () => $('account-body').querySelector('.invitation button'));
+  $('account-body').querySelector('.invitation button').click();
+  await until('they are in', () => !$('account-body').querySelector('.invitation') && me.collections.some(({ id }) => id === both));
+  await post(`/api/collections/${both}/art`, { art_id: 7 });
+  await showCollection(both);
+  check('what they saved says so', $('account-body').querySelector('.saved-by')?.textContent === 'saved by @' + fan && $('account-body').querySelector('.mini-tools .danger'));
+  window.confirm = () => true;
+  $('account-body').querySelector('.profile-foot .danger').click();
+  await until('they left', () => location.hash === '#user/' + fan && !me.collections.some(({ id }) => id === both));
+  await showPoem(Number(spoken));
   // they answer it, report it, then block who wrote it
   const talk = () => $('account-body').querySelector('.poem-comments');
   await until('its comments', () => talk().querySelector('form'));
   talk().querySelector('textarea').value = ' <i>So</i> true ';
   talk().querySelector('form').requestSubmit();
-  await until('the comment is there', () => talk().querySelector('.comments p')?.textContent === '<i>So</i> true');
-  check('and counted: ' + talk().querySelector('h3').textContent, talk().querySelector('h3').textContent === 'Comments · 1' && !talk().querySelector('textarea').value);
+  await until('the comment is there', () => talk().querySelector('.comments li:last-child p')?.textContent === '<i>So</i> true');
+  check('and counted: ' + talk().querySelector('h3').textContent, talk().querySelector('h3').textContent === 'Comments · 2' && !talk().querySelector('textarea').value);
   window.confirm = () => true;
   [...talk().querySelectorAll('.comments button')].find(button => button.textContent === 'Delete').click();
-  await until('and deleted', () => !talk().querySelector('.comments li'));
+  await until('and deleted', () => talk().querySelectorAll('.comments li').length === 1);
   [...$('account-body').querySelectorAll('.poem-tools button')].find(button => button.textContent === 'Report').click();
   check('the report asks why', document.activeElement.matches('.report-form select'));
+  document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  check('Escape only closes the report', $('account').open && !$('account-body').querySelector('.report-form') && document.activeElement.textContent === 'Report');
+  document.activeElement.click();
   $('account-body').querySelector('.report-form').requestSubmit();
-  await until('reported', () => $('account-body').querySelector('.poem-tools').textContent.endsWith('Reported'));
+  await until('reported', () => $('account-body').querySelector('.poem-tools').textContent.endsWith('Reported') && document.activeElement.textContent === 'Reported');
+  halfSaid.set(location.hash, { by: 'someone else', text: 'theirs' });
+  fillComments(talk(), location.hash, { count: 0, comments: [] }, '');
+  check('not what another account began', talk().querySelector('textarea').value === '');
   await showProfile(visit);
   $('account-body').querySelector('.profile-foot .danger').click();
   await until('blocked', () => $('account-body').querySelector('.profile-actions').textContent.startsWith('Unblock'));
-  check('and in your list', me.blocked.join() === visit && !$('account-body').querySelector('.profile-foot'));
+  check('and in your list', me.blocked.join() === visit && $('account-body').querySelector('.profile-foot').textContent === 'Report' && document.activeElement.textContent === 'Unblock');
   $('account-body').querySelector('.profile-actions button').click();
   await until('not blocked any more', () => $('account-body').querySelector('.profile-actions .follow') && !me.blocked.length);
   await fetch('/api/logout', { method: 'POST' });

@@ -116,7 +116,7 @@ class Visited(server.Handler):
 
 
 # in English only: the page never sends what gets these answers, or they are for the terminal
-NOT_SHOWN = {'Nobody reported that', 'No {} {}', 
+NOT_SHOWN = {'Nobody reported that', "Nothing removed: that number is someone else's now. keep takes the old report away",
     "bad JSON", "bad Content-Length", "No user called {}", "No such folder: {}", "Less than 5 GB free on this disk",
     "Choose a folder outside the project: git could publish this one", "users.db is damaged: the backups before are kept"}
 
@@ -204,6 +204,8 @@ class Page(test_accounts.TinyMuseum, test_accounts.Base):
         with contextlib.closing(server.connect()) as con, con:  # every picture's link is known already: the Met isn't asked
             con.executemany("INSERT INTO images VALUES (?, ?, '', '[]')", [(i, "" if i == 5 else "/icon.png") for i in range(1, 9)])
             con.execute("UPDATE images SET large = '/icon.png?front', extra = '[\"/icon.png?back\"]' WHERE id = 1")
+        with contextlib.closing(users_db.connect()) as con, con:  # the work of the day: never one of the 4 on the wall
+            con.executemany("INSERT INTO days VALUES (date('now', ?), 8)", [("+0 days",), ("+1 days",)])
         site = self.serve(Visited)
 
         # visit -> what the browser prints: only worth reading when its visit never ends

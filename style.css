@@ -1511,7 +1511,7 @@ button.quiet.row:active {
 }
 
 /* only the buttons, the title, the maker, and Listen */
-.slideshow aside > :not(.buttons, #work-title, #work-maker, #work-actions),
+.slideshow aside > :not(.buttons, #work-title, #work-maker, #work-actions, #told-by:not([hidden])),
 .slideshow #work-actions:not(:has(#listen:not([hidden]))),
 .slideshow #work-actions > :not(#listen) {
   display: none;
@@ -2159,6 +2159,7 @@ button.quiet.open-row:active {
 .tile.collection { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linejoin='round'%3E%3Crect x='3' y='7' width='14' height='13' rx='2'/%3E%3Cpath d='M7 4h12a2 2 0 0 1 2 2v11'/%3E%3C/svg%3E"); }
 .tile.person { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linejoin='round'%3E%3Cpath d='M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.5 9.7l5.9-.8z'/%3E%3C/svg%3E"); }
 .tile.friend { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Ccircle cx='9' cy='8' r='3.5'/%3E%3Cpath d='M3 20c0-3.6 2.6-6 6-6s6 2.4 6 6M15.5 5a3.5 3.5 0 0 1 0 6.5M17.5 14.5c2.2.8 3.5 2.8 3.5 5.5'/%3E%3C/svg%3E"); }
+.tile.heart { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 20s-7.500-4.600-7.500-10.200A4.300 4.300 0 0 1 12 7.200a4.300 4.300 0 0 1 7.500 2.600C19.500 15.400 12 20 12 20z'/%3E%3C/svg%3E"); }
 .tile.poem { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 20l1-4L16 5l3 3L8 19zM14 7l3 3'/%3E%3C/svg%3E"); }
 .tile.song { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cellipse cx='7' cy='17.5' rx='3' ry='2.5'/%3E%3Cellipse cx='17' cy='15.5' rx='3' ry='2.5'/%3E%3Cpath d='M10 17.500V6.500l10-2v11'/%3E%3C/svg%3E"); }
 .tile.book { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23636366' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M12 6.500C10 5 7 4.500 3.500 4.500v13.500c3.500 0 6.500.5 8.500 2 2-1.500 5-2 8.500-2V4.500C17 4.500 14 5 12 6.500zV20'/%3E%3C/svg%3E"); }
@@ -2828,6 +2829,74 @@ button.follow.on:hover {
   text-align: left;
 }
 
+.day .label .reason {  /* the whole sentence: it's an invitation */
+  white-space: normal;
+}
+
+/* how much is new */
+.badge {
+  flex-shrink: 0;
+  display: inline-block;
+  min-width: 20px;
+  margin-inline: 0 6px;
+  padding: 0 6px;
+  border-radius: 10px;
+  color: #fff;
+  background: #c9252d;
+  font-size: .75rem;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: center;
+}
+
+#account .news-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--text);
+  text-align: start;
+}
+
+#account .news-row:disabled {
+  opacity: 1;
+}
+
+.news-row > span:not(.tile, .dot) {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.news-row .avatar, .news-row .tile {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  box-shadow: none;
+}
+
+.news-row .said, .news-row .soft {
+  display: block;
+}
+
+.news-row .said {
+  overflow: hidden;
+  color: var(--text-soft);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.news-row .soft {
+  font-size: .8125rem;
+}
+
+.news-row .dot {
+  flex: none;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--red);
+}
+
 .profile-foot {
   display: flex;
   flex-wrap: wrap;
@@ -2840,7 +2909,71 @@ button.follow.on:hover {
   flex-basis: 100%;
   max-width: 420px;
   margin: 8px 0;
+  font-size: 1.0625rem;
   text-align: start;
+}
+
+.invitation {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin: 0;
+  padding: 16px;
+}
+
+.invitation-band {
+  padding: 16px 0;
+}
+
+#account .invitation {
+  color: var(--text);
+  background: #fff;
+}
+
+#account .invitation p {
+  color: var(--text);
+}
+
+#account .invitation button:not(.quiet) {
+  color: #fff;
+  background: var(--blue);
+}
+
+.saved-by, .whose {
+  display: block;
+  margin: 0;
+  font-size: .8125rem;
+}
+
+.invitation p {
+  flex: 1 1 16rem;
+  margin: 0;
+}
+
+/* a haiku that others went on from */
+.turns {
+  margin: 24px 0 8px;
+}
+
+.turns > button {
+  display: block;
+  margin: 0 auto;
+}
+
+.turns > .soft {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 0 12px;
+  margin: 0 0 16px;
+  font-size: .875rem;
+}
+
+.turns > .soft .quiet {
+  min-height: 44px;
+  font-size: inherit;
 }
 
 /* what people say: a face, a name, their words */
@@ -2881,7 +3014,8 @@ button.follow.on:hover {
 }
 
 .comments li > div > .quiet {
-  min-height: 24px;
+  min-height: 44px;  /* for a finger; the margins take it back from the page */
+  margin: -10px 0 -9px;
   padding: 0;
   font-weight: 600;
 }
@@ -2895,7 +3029,8 @@ button.follow.on:hover {
 }
 
 .comments .soft .quiet {
-  min-height: 32px;
+  min-height: 44px;
+  min-width: 44px;
   padding: 0 4px;
   font-size: inherit;
 }

@@ -479,6 +479,7 @@ class Build(TinyMuseum, unittest.TestCase):
 class Base(unittest.TestCase):
     def setUp(self):
         users_db.wrong_codes.clear()
+        users_db.said_lately.clear()
         super().setUp()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -1725,7 +1726,10 @@ class Comments(TinyMuseum, Base):
         self.assertEqual(([c["id"] for c in before["comments"]], before["count"]), (ids[:5], 5))
         for _ in range(5):
             users_db.add_comment(self.bob, "more", art_id=1)
+        users_db.delete_comment(self.bob, ids[24])  # a deleted one was said too
         self.assertRefused(429, users_db.add_comment, self.bob, "too fast", None, 1)
+        users_db.said_lately.clear()
+        users_db.add_comment(self.bob, "later", art_id=1)
         self.assertEqual(len(users_db.export_data(self.bob)["comments"]), 30)
         site, token = self.serve(), users_db.login("alice", "alicepassword")
         def ask(method, path, form=None):
@@ -1759,7 +1763,8 @@ class Blocking(Base):
         self.assertRefused(403, users_db.like_poem, self.bob, poem, True)
         self.assertRefused(403, users_db.add_comment, self.alice, "And you", his)
         self.assertEqual(users_db.comments(self.alice, poem_id=poem), {"count": 0, "comments": []})
-        self.assertEqual(users_db.comments(None, poem_id=poem)["count"], 1)  # only between the two
+        self.assertEqual(users_db.comments(None, poem_id=poem)["count"], 0)  # not under her poem any more
+        self.assertEqual(users_db.comments(self.bob, poem_id=poem)["count"], 1)  # he isn't told
         self.assertEqual([p["username"] for p in users_db.poems_about([1], 20, viewer=self.alice)[1]["poems"]], ["alice"])
         self.assertEqual(users_db.things_about(1, [], self.alice), [])
         self.assertEqual((users_db.me(self.alice)["blocked"], users_db.me(self.bob)["blocked"]), (["bob"], []))  # he isn't told
@@ -1769,6 +1774,254 @@ class Blocking(Base):
         users_db.block(self.alice, "bob", False)
         self.assertEqual(users_db.comments(self.alice, poem_id=poem)["count"], 1)
         self.assertEqual(users_db.follow(self.bob, "alice", True), 1)
+
+
+class ComingBack(TinyMuseum, Base):
+    def ago(self, table, days, column="created"):
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute(f"UPDATE {table} SET {column} = datetime('now', '-{days} days')")
+
+    def test_news(self):
+        self.build({"Object ID": 1, "Title": "Wave"})
+        news = lambda uid: [(n["what"], n.get("text") or n.get("count"), n["new"]) for n in users_db.profile(users_db.username_of(uid), uid)["news"]]
+        self.assertEqual((news(self.alice), users_db.me(self.alice)["news"]), ([], 0))
+        poem = users_db.add_poem(self.alice, "Sea", "Blue")
+        carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        users_db.add_comment(self.bob, "Early", art_id=1)
+        users_db.add_comment(self.alice, "Mine", art_id=1)
+        users_db.add_comment(self.bob, "Nice", poem_id=poem)
+        users_db.add_comment(carol, "Later", art_id=1)
+        self.assertEqual({n[1] for n in news(self.alice)}, {"Nice", "Later"})  # not what was said before you, nor your own
+        self.assertEqual({n[1] for n in news(self.bob)}, {"Mine", "Later"})
+        self.assertEqual(news(carol), [])
+        users_db.like_poem(self.bob, poem, True)
+        users_db.like_poem(carol, poem, True)
+        users_db.follow(self.bob, "alice", True)
+        self.assertEqual(users_db.me(self.alice)["news"], 4)
+        quiet = [n for n in users_db.profile("alice", self.alice)["news"] if n["what"] != "comment"]
+        self.assertEqual({(n["what"], n["count"]) for n in quiet}, {("hearts", 2), ("followers", 1)})
+        self.assertNotIn("bob", json.dumps(quiet))  # how many, never who
+        self.assertNotIn("news", users_db.profile("alice", self.bob))
+        users_db.block(self.alice, "carol", True)
+        self.assertNotIn("Later", str(news(self.alice)))
+        for table, column in (("comments", "created"), ("poem_likes", "added"), ("follows", "added")):
+            self.ago(table, 1, column)
+        users_db.seen(self.alice, "news")
+        self.assertEqual((users_db.me(self.alice)["news"], len(news(self.alice))), (0, 3))  # still there, not new
+        self.ago("comments", 31)
+        self.assertNotIn("Nice", str(news(self.alice)))
+        users_db.edit_poem(self.alice, poem, "Sea", "Blue", False, None)
+        self.assertRefused(400, users_db.seen, self.alice, "news_seen = 1 --")
+
+    def test_a_private_poem_goes_silent(self):
+        poem = users_db.add_poem(self.alice, "Sea", "Blue")
+        carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        users_db.add_comment(self.bob, "Nice", poem_id=poem)
+        users_db.add_comment(carol, "Yes", poem_id=poem)
+        self.assertEqual(users_db.me(self.bob)["news"], 1)
+        users_db.edit_poem(self.alice, poem, "Sea", "Blue", False, None)
+        self.assertEqual((users_db.me(self.bob)["news"], users_db.me(self.alice)["news"]), (0, 2))
+
+    def test_new_on_the_wall(self):
+        users_db.add_poem(self.bob, "Old", "Before")
+        self.ago("poems", 1)
+        users_db.follow(self.alice, "bob", True)
+        self.ago("follows", .5, "added")
+        self.ago("profiles", 2, "wall_seen")
+        self.assertEqual(users_db.me(self.alice)["on_wall"], 0)  # it was there before you followed
+        users_db.add_poem(self.bob, "New", "After")
+        users_db.add_poem(self.bob, "Secret", "Hush", False)
+        users_db.add_thing(self.bob, "song", "La mer", "", "", "", None, "", True)
+        self.assertEqual((users_db.me(self.alice)["on_wall"], users_db.me(self.bob)["on_wall"]), (2, 0))
+        self.ago("poems", .1)
+        self.ago("shelf", .1)
+        users_db.seen(self.alice, "wall")
+        self.assertEqual(users_db.me(self.alice)["on_wall"], 0)
+
+    def test_never_answered(self):
+        self.build(*({"Object ID": n, "Title": f"Work {n}", "Is Highlight": "True"} for n in range(1, 4)), {"Object ID": 9, "Title": "Not a highlight"})
+        day = server.never_answered()
+        self.assertIn(day["id"], (1, 2, 3))
+        self.assertIsNone(day["first"])
+        users_db.add_poem(self.alice, "Secret", "Hush", False, day["id"])
+        self.assertIsNone(server.never_answered()["first"])
+        users_db.add_comment(self.bob, "Me first", art_id=day["id"])
+        users_db.add_poem(self.alice, "Late", "Second", True, day["id"])
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("UPDATE comments SET created = strftime('%Y-%m-%d 00:00:00', 'now')")
+        again = server.never_answered()
+        self.assertEqual((again["id"], again["first"]["username"]), (day["id"], "bob"))  # the same all day, and who was first
+        self.ago("comments", 1)
+        self.tomorrow()
+        self.assertNotEqual(server.never_answered()["id"], day["id"])  # answered yesterday
+        for n in (1, 2, 3):
+            users_db.add_comment(self.bob, "x", art_id=n)
+        self.tomorrow()
+        self.assertIsNone(server.never_answered())
+
+    def tomorrow(self):
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("DELETE FROM days")
+
+    def test_the_same_work_until_midnight(self):
+        self.build(*({"Object ID": n, "Title": f"Work {n}", "Is Highlight": "True"} for n in range(1, 9)))
+        day = server.never_answered()["id"]
+        private, untied = users_db.add_poem(self.alice, "Old", "Mine", False, day), users_db.add_poem(self.bob, "Older", "Ours")
+        self.ago("poems", 3)
+        users_db.edit_poem(self.alice, private, "Old", "Mine", True, day)  # public now
+        seen = server.never_answered()
+        self.assertEqual((seen["id"], seen["first"]["username"], seen["poem"]["title"]), (day, "alice", "Old"))
+        users_db.delete_poem(self.alice, private)
+        self.assertEqual((server.never_answered()["id"], server.never_answered()["first"]), (day, None))
+        users_db.edit_poem(self.bob, untied, "Older", "Ours", True, day)  # tied to it now
+        self.assertEqual(server.never_answered()["first"]["username"], "bob")
+        users_db.add_comment(self.alice, "Hello", art_id=day)
+        self.assertEqual(server.never_answered()["first"]["username"], "alice")  # said today, before what is older
+
+    def test_not_a_work_without_a_picture(self):
+        self.build(*({"Object ID": n, "Title": f"Work {n}", "Is Highlight": "True"} for n in range(1, 9)))
+        with contextlib.closing(server.connect()) as con, con:
+            con.executemany("INSERT INTO images VALUES (?, '', '', '[]')", [(n,) for n in range(1, 8)])
+        self.assertEqual(server.never_answered()["id"], 8)
+
+    def test_a_heart_put_back_is_not_news(self):
+        poem = users_db.add_poem(self.alice, "Sea", "Blue")
+        users_db.like_poem(self.bob, poem, True)
+        users_db.follow(self.bob, "alice", True)
+        self.ago("poem_likes", 2, "added")
+        self.ago("follows", 2, "added")
+        users_db.seen(self.alice, "news")
+        for on in (False, True, False, True):
+            users_db.like_poem(self.bob, poem, on)
+            users_db.follow(self.bob, "alice", on)
+        self.assertEqual((users_db.me(self.alice)["news"], len(users_db.profile("alice", self.alice)["news"])), (0, 2))
+
+    def test_a_busy_poem_leaves_room_for_hearts(self):
+        poem = users_db.add_poem(self.alice, "Sea", "Blue")
+        users_db.like_poem(self.bob, poem, True)
+        self.ago("poem_likes", 1, "added")
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.executemany("INSERT INTO comments (user_id, poem_id, body) VALUES (?, ?, ?)", [(self.bob, poem, f"x{n}") for n in range(27)])
+        self.assertGreater(users_db.me(self.alice)["news"], 20)  # the page says 20+
+        self.assertIn("hearts", {n["what"] for n in users_db.profile("alice", self.alice)["news"]})
+
+
+class Shared(TinyMuseum, Base):
+    def setUp(self):
+        super().setUp()
+        self.carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        self.cid = users_db.create_collection(self.alice, "Trip", "", False)
+        users_db.add_art(self.alice, self.cid, 1)
+
+    def test_invite_join_save_leave(self):
+        self.assertRefused(404, users_db.collection, self.cid, self.bob)
+        users_db.invite(self.alice, self.cid, " @Bob ")
+        self.assertEqual([(n["what"], n["title"], n["new"]) for n in users_db.profile("bob", self.bob)["news"]], [("invite", "Trip", True)])
+        self.assertEqual(users_db.collection(self.cid, self.bob)["shared"], "invited")  # look before you answer
+        self.assertRefused(404, users_db.add_art, self.bob, self.cid, 2)  # not in yet
+        self.assertEqual(users_db.collection(self.cid, self.bob)["members"], [])
+        users_db.join(self.bob, self.cid)
+        users_db.add_art(self.bob, self.cid, 2, 1)
+        seen = users_db.collection(self.cid, self.bob)
+        self.assertEqual([(i["art_id"], i["by"]) for i in seen["items"]], [(1, None), (2, "bob")])
+        self.assertEqual((seen["shared"], seen["mine"], seen["with"], [m["username"] for m in seen["members"]]), ("joined", False, 1, ["bob"]))
+        me = users_db.me(self.bob)
+        self.assertEqual((me["collections"], me["saved"]), ([{"id": self.cid, "name": "Trip", "owner": "alice"}], {"1": [self.cid], "2": [self.cid]}))
+        self.assertRefused(403, users_db.remove_art, self.bob, self.cid, 1)  # hers
+        for forbidden in ((users_db.delete_collection, self.bob, self.cid), (users_db.update_collection, self.bob, self.cid, "Mine", "", True),
+                          (users_db.reorder, self.bob, self.cid, []), (users_db.invite, self.bob, self.cid, "carol"),
+                          (users_db.leave, self.bob, self.cid, "bob"), (users_db.add_pic, self.bob, self.cid, PNG)):
+            self.assertRefused(404, *forbidden)
+        users_db.leave(self.bob, self.cid)
+        self.assertRefused(404, users_db.collection, self.cid, self.bob)
+        self.assertRefused(404, users_db.add_art, self.bob, self.cid, 3)
+        self.assertEqual(len(users_db.collection(self.cid, self.alice)["items"]), 2)  # what he saved stays
+
+    def test_the_visit_with_their_voices(self):
+        def voice(uid, title, public=True):
+            with contextlib.closing(users_db.connect()) as con, con:
+                con.execute("INSERT INTO shelf (user_id, kind, title, maker, link, note, art_id, public, file) VALUES (?, 'recording', ?, '', '', '', 1, ?, ?)",
+                            (uid, title, public, title + ".mp3"))
+        told = lambda: {art: v["title"] for art, v in users_db.collection(self.cid, self.alice)["voices"].items()}
+        voice(self.carol, "not in it")
+        voice(self.alice, "secret", False)
+        self.assertEqual(told(), {})
+        voice(self.alice, "hers")
+        voice(self.bob, "his")
+        self.assertEqual(told(), {1: "hers"})
+        users_db.invite(self.alice, self.cid, "bob")
+        self.assertEqual(told(), {1: "hers"})
+        users_db.join(self.bob, self.cid)
+        self.assertEqual(told(), {1: "his"})  # the latest
+
+    def test_everyone_sees_how_many_never_who(self):
+        users_db.invite(self.alice, self.cid, "bob")
+        users_db.join(self.bob, self.cid)
+        users_db.invite(self.alice, self.cid, "carol")
+        users_db.add_art(self.bob, self.cid, 2)
+        users_db.update_collection(self.alice, self.cid, "Trip", "", True)
+        seen = users_db.collection(self.cid, None)
+        self.assertEqual((seen["with"], seen["members"]), (1, []))
+        self.assertNotIn("bob", json.dumps(seen))
+        self.assertEqual(len(users_db.collection(self.cid, self.alice)["members"]), 2)  # she sees who hasn't answered
+        self.assertEqual(len(users_db.collection(self.cid, self.bob)["members"]), 1)
+
+    def test_its_pictures_and_the_ends(self):
+        users_db.add_pic(self.alice, self.cid, PNG)
+        name = users_db.collection(self.cid, self.alice)["items"][-1]["filename"]
+        self.assertFalse(users_db.can_see_file(name, self.bob))
+        self.assertFalse(users_db.can_see_file(name, None))
+        users_db.invite(self.alice, self.cid, "bob")
+        users_db.join(self.bob, self.cid)
+        self.assertTrue(users_db.can_see_file(name, self.bob))
+        users_db.add_art(self.bob, self.cid, 2)
+        users_db.block(self.bob, "alice", True)  # out at once, and not invited again
+        self.assertFalse(users_db.can_see_file(name, self.bob))
+        self.assertRefused(403, users_db.invite, self.alice, self.cid, "bob")
+        users_db.delete_account(self.bob, "bobpassword1")
+        self.assertEqual([(i["type"], i.get("by")) for i in users_db.collection(self.cid, self.alice)["items"]], [("art", None), ("pic", None), ("art", None)])
+        for who, code in (("alice", 400), ("nobody", 404), (None, 404)):
+            self.assertRefused(code, users_db.invite, self.alice, self.cid, who)
+        self.assertRefused(404, users_db.join, self.carol, self.cid)
+        with mock.patch.object(users_db, "MAX_MEMBERS", 0):
+            self.assertRefused(403, users_db.invite, self.alice, self.cid, "carol")
+
+
+class Turns(Base):
+    def test_go_on_from_a_haiku(self):
+        carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        poem = users_db.add_poem(self.alice, "Pond", "An old silent pond\nA frog jumps in\nSplash", True, None, "haiku")
+        turn = lambda uid, n: users_db.add_turn(uid, poem, "\n".join(["a line"] * n))
+        wanted = lambda uid: users_db.poem(poem, uid)["next_lines"]
+        self.assertEqual((wanted(None), wanted(self.alice), wanted(self.bob)), (2, None, 2))
+        self.assertRefused(409, turn, self.alice, 2)  # not after yourself
+        self.assertRefused(400, turn, self.bob, 3)
+        first = turn(self.bob, 2)
+        self.assertRefused(409, turn, self.bob, 3)
+        turn(self.alice, 3)
+        turn(carol, 2)
+        self.assertRefused(400, turn, self.bob, 2)
+        turn(self.bob, 3)
+        self.assertRefused(409, turn, carol, 2)  # 5 in all
+        seen = users_db.poem(poem, carol)["turns"]
+        self.assertEqual([(t["username"], t["deletable"]) for t in seen], [("bob", False), ("alice", False), ("carol", True), ("bob", False)])
+        self.assertNotIn("user_id", seen[0])
+        self.assertEqual({n["what"] for n in users_db.profile("carol", carol)["news"]}, {"turn"})
+        self.assertEqual(users_db.me(self.alice)["news"], 3)
+        self.assertRefused(404, users_db.delete_turn, carol, first)
+        users_db.report(carol, "turn", first, "rude")
+        users_db.settle("turn", first, True)
+        self.assertEqual((len(users_db.poem(poem, None)["turns"]), users_db.reports()), (3, []))
+        users_db.block(self.alice, "bob", True)
+        self.assertEqual([t["username"] for t in users_db.poem(poem, self.alice)["turns"]], ["alice", "carol"])
+        self.assertRefused(403, turn, self.bob, 2)
+        self.assertEqual(len(users_db.export_data(carol)["lines_after_a_haiku"]), 1)
+
+    def test_only_a_public_haiku(self):
+        for public, kind in ((False, "haiku"), (True, "free")):
+            poem = users_db.add_poem(self.alice, "Pond", "a\nb\nc", public, None, kind)
+            self.assertRefused(404, users_db.add_turn, self.bob, poem, "x\ny")
+            self.assertEqual((users_db.poem(poem, self.alice)["turns"], users_db.poem(poem, self.alice)["next_lines"]), ([], None))
 
 
 class Reports(Base):
@@ -1796,6 +2049,38 @@ class Reports(Base):
         users_db.settle("account", self.bob, True)
         self.assertEqual((users_db.username_of(self.bob), users_db.reports(), list(users_db.UPLOADS.glob("*"))), (None, [], []))
         self.assertIn('"admin_removed"', users_db.AUDIT_LOG.read_text())
+
+    def test_a_number_used_again(self):
+        first = users_db.add_poem(self.bob, "Rude", "words")
+        users_db.report(self.alice, "poem", first, "rude")
+        users_db.delete_poem(self.bob, first)
+        carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        self.assertEqual(users_db.add_poem(carol, "Innocent", "words"), first)
+        self.assertEqual(users_db.reports(), [])
+        self.assertRefused(404, users_db.settle, "poem", first, True)
+        self.assertEqual(users_db.poem(first, None)["title"], "Innocent")
+        users_db.report(self.alice, "poem", first, "spam")
+        self.assertEqual([(r["by"], r["reasons"]) for r in users_db.reports()], [("carol", "spam")])
+
+    def test_never_someone_elses(self):
+        carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        poem = users_db.add_poem(carol, "Innocent", "words")
+        users_db.report(self.alice, "poem", poem, "spam")
+        with contextlib.closing(users_db.connect()) as con, con:  # an old report, from when the number was bob's
+            con.execute("UPDATE reports SET owner = ?", (self.bob,))
+        self.assertRefused(409, users_db.settle, "poem", poem, True)
+        users_db.report(self.bob, "poem", poem, "spam")
+        self.assertRefused(409, users_db.settle, "poem", poem, True, self.bob)  # reported too: "yes" was about bob's
+        users_db.settle("poem", poem, False, self.bob)
+        self.assertEqual([r["by"] for r in users_db.reports()], ["carol"])
+        users_db.settle("poem", poem, True, carol)
+        self.assertRefused(404, users_db.poem, poem, None)
+
+    def test_not_under_a_private_poem(self):
+        poem = users_db.add_poem(self.bob, "Sea", "Blue")
+        said = users_db.add_comment(self.bob, "x", poem_id=poem)
+        users_db.edit_poem(self.bob, poem, "Sea", "Blue", False, None)
+        self.assertRefused(404, users_db.report, self.alice, "comment", said, "spam")
 
     def test_twenty_a_day(self):
         ids = [users_db.add_comment(self.bob, "x", art_id=1) for _ in range(21)]
@@ -2035,7 +2320,7 @@ class Collections(Base):
         users_db.add_art(self.alice, b, 7)
         mine = users_db.me(self.alice)
         self.assertEqual(sorted(mine["saved"]["7"]), [a, b])
-        self.assertEqual({"username", "display_name", "bio", "avatar", "mfa", "collections", "artists", "saved", "blocked"}, set(mine))
+        self.assertEqual({"username", "display_name", "bio", "avatar", "mfa", "collections", "artists", "saved", "blocked", "news", "on_wall"}, set(mine))
 
     def order_of(self, cid):
         return [f'{i["type"]}:{i.get("art_id") or i["id"]}' for i in users_db.collection(cid, self.alice)["items"]]

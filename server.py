@@ -779,6 +779,23 @@ def feed(p, uid):
     return out
 
 
+def never_answered():
+    """The work of the day, the same for everyone: a highlight nobody here had said anything about (UTC, like the database).
+    With "first": who did since. And a poem about it, if there is one."""
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+
+    def choose():
+        done = users_db.answered()
+        with closing(connect()) as con:
+            ids = [r[0] for r in con.execute("""SELECT id FROM art WHERE highlight = 1
+                                                AND id NOT IN (SELECT id FROM images WHERE coalesce(small, '') = '')""") if r[0] not in done]
+        return min(ids, key=lambda i: hashlib.sha256(f"{day} {i}".encode()).digest(), default=None)
+
+    chosen = users_db.work_of_day(day, choose)
+    found = chosen and with_poems(arts([chosen]))
+    return {**found[0], "first": users_db.first_answer(chosen, day)} if found else None
+
+
 def following_feed(p, uid):
     """What the people you follow made, the newest first. "items" and "made" like feed()."""
     pool = made_that_fits(p, uid, follower=uid) if uid else []
@@ -1148,10 +1165,16 @@ class Handler(BaseHTTPRequestHandler):
             if not found["total"] and not found.get("meant"):
                 found["wider"] = wider(p)
             with_poems(found["items"])
+            if is_feed(p) and param(p, "sort") in ("", "best") and not num(p, "offset"):
+                if day := never_answered():  # once at the top is enough
+                    found["day"] = day
+                    found["items"] = [w for w in found["items"] if w["id"] != day["id"]]
             return found
         if u.path == "/api/images":
             ids = [int(x) for x in param(parse_qs(u.query), "ids").split(",") if re.fullmatch(r"\d{1,9}", x)]
             return images(list(dict.fromkeys(ids))[:MAX_IDS], self.client_address[0])
+        if u.path == "/api/day":
+            return never_answered()
         if u.path == "/api/suggest":
             return suggest(param(parse_qs(u.query), "q")[:60])
         if u.path == "/api/people":
@@ -1190,9 +1213,11 @@ class Handler(BaseHTTPRequestHandler):
                 out["taste"] = my_taste(uid)[0]
                 out["meet"] = people_to_meet(uid)
                 out["recent"] = arts(users_db.recent_views(uid))
+                titles = {w["id"]: w["title"] for w in arts(list({n["art_id"] for n in out["news"] if n.get("art_id")}))}
+                out["news"] = [{**n, "title": n.get("title") or titles.get(n.get("art_id"))} for n in out["news"]]
             return out
         if m := re.fullmatch(r"/api/work/(\d{1,9})/poems", u.path):  # everyone's public ones, the newest first, 20 at a time
-            return users_db.poems_about([int(m[1])], 20, viewer=uid, before=num(parse_qs(u.query), "before")).get(int(m[1]), {"poems": [], "count": 0})
+            return users_db.poems_about([int(m[1])], 20, param(parse_qs(u.query), "kind"), uid, before=num(parse_qs(u.query), "before")).get(int(m[1]), {"poems": [], "count": 0})
         if m := re.fullmatch(r"/api/work/(\d{1,9})/shelf", u.path):
             work = arts([int(m[1])])
             return users_db.things_about(int(m[1]), work[0]["makers"] if work else [], uid)
@@ -1381,6 +1406,9 @@ class Handler(BaseHTTPRequestHandler):
             {"/api/view": users_db.record_view, "/api/hide": users_db.hide,
              "/api/unhide": users_db.unhide}[u.path](uid, art_id)
             return {"ok": True}
+        if u.path == "/api/seen":
+            users_db.seen(uid, form().get("what"))
+            return {"ok": True}
         if u.path == "/api/report":
             f = form()
             owner, thing = users_db.report(uid, f.get("kind"), f.get("thing"), f.get("reason"))
@@ -1424,6 +1452,11 @@ class Handler(BaseHTTPRequestHandler):
             if m := re.fullmatch(r"/api/(work|poems)/(\d{1,9})/comments", u.path):
                 about = {"art_id": art_id_of({"art_id": int(m[2])})} if m[1] == "work" else {"poem_id": int(m[2])}
                 return {"id": users_db.add_comment(uid, form().get("body"), **about)}
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/turns", u.path):
+                return {"id": users_db.add_turn(uid, int(m[1]), form().get("body"))}
+            if m := re.fullmatch(r"/api/turns/(\d{1,9})/delete", u.path):
+                users_db.delete_turn(uid, int(m[1]))
+                return {"ok": True}
             if m := re.fullmatch(r"/api/comments/(\d{1,9})/delete", u.path):
                 users_db.delete_comment(uid, int(m[1]))
                 return {"ok": True}
@@ -1438,7 +1471,7 @@ class Handler(BaseHTTPRequestHandler):
                     return {"ok": True}
                 users_db.edit_poem(uid, int(m[1]), *poem_form(form(), public=False))
                 return {"ok": True}
-            if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|order)", u.path):
+            if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|order|invite|join|leave)", u.path):
                 cid, action = int(m[1]), m[2]
                 if action == "delete":
                     users_db.delete_collection(uid, cid)
@@ -1450,6 +1483,12 @@ class Handler(BaseHTTPRequestHandler):
                     small = int(self.headers["X-Small"]) if re.fullmatch(r"[1-9]\d{0,6}", self.headers.get("X-Small", "")) else 0
                     cut = max(0, size - small)
                     audited_upload(lambda uid, cid, data: users_db.add_pic(uid, cid, data, body[cut:]), uid, ip, cid, body[:cut])
+                elif action == "invite":
+                    users_db.invite(uid, cid, form().get("username"))
+                elif action == "join":
+                    users_db.join(uid, cid)
+                elif action == "leave":
+                    users_db.leave(uid, cid, form().get("username"))
                 elif action == "order":
                     users_db.reorder(uid, cid, form().get("order"))
                 else:

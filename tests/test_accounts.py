@@ -24,6 +24,7 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import types
 import unittest
 from pathlib import Path
@@ -477,6 +478,7 @@ class Build(TinyMuseum, unittest.TestCase):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        users_db.wrong_codes.clear()
         super().setUp()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -691,6 +693,13 @@ class HandlerLogs(Base):
         for path in ("/api/avatar", f"/api/collections/{cid}/pics"):
             self.assertEqual(status(path, server.MAX_FORM + 1), 415)  # read: only not a picture
             self.assertEqual(status(path, users_db.MAX_UPLOAD + 1), 413)
+        sound = FakeRequest("/api/recordings", "POST", b"")
+        sound.headers["Content-Length"] = str(users_db.MAX_SOUND + 1)
+        sound.answer(lambda u, _: sound.post(u, self.alice))
+        self.assertEqual(sound.status(), 413)
+        logged = [json.loads(line) for line in users_db.AUDIT_LOG.read_text().splitlines()]  # refused before it's read, but not in silence
+        self.assertEqual([e["reason"] for e in logged if e["event"] == "upload_rejected"][-1], "Recordings must be under 20 MB")
+        self.assertEqual(sum(e.get("reason") == "Pictures must be under 5 MB" for e in logged), 2)
 
     def test_half_a_picture_is_not_a_picture(self):
         cid = users_db.create_collection(self.alice, "A", "")
@@ -1323,7 +1332,8 @@ class ArtistsAndPoems(Base):
         with mock.patch.object(users_db, "MAX_ARTISTS", 1), mock.patch.object(users_db, "MAX_POEMS", 1):
             self.assertRefused(403, users_db.add_artist, self.alice, "Hokusai")
             users_db.add_poem(self.alice, "One", "x")
-            self.assertRefused(403, users_db.add_poem, self.alice, "Two", "x")
+            with self.assertRaisesRegex(users_db.Bad, "1 poems and stories,"):  # they share the limit
+                users_db.add_poem(self.alice, "Two", "x", kind="story")
 
 
 class Stories(TinyMuseum, Base):
@@ -1467,8 +1477,11 @@ class SongsAndBooks(TinyMuseum, Base):
         for link in ("", "https://example.com", "http://example.com/a?b=c@d#e", "https://example.com?x"):
             song(link)()
         self.assertEqual((self.refused(song(kind="film")), self.refused(song(title=" "))), (400, 400))
-        with mock.patch.object(users_db, "MAX_THINGS", 4):
-            self.assertEqual(self.refused(song()), 403)
+        with mock.patch.object(users_db, "MAX_THINGS", 4):  # shared by the three, and the message says so
+            for add in (song(), lambda: self.record("Sea")):
+                with self.assertRaisesRegex(users_db.Bad, "4 songs, books and recordings,") as e:
+                    add()
+                self.assertEqual(e.exception.code, 403)
 
     def refused(self, act):
         with self.assertRaises(users_db.Bad) as e:
@@ -1558,6 +1571,32 @@ class SongsAndBooks(TinyMuseum, Base):
         self.assertEqual((thing["title"], thing["note"]), ("Prélude", "Été"))
         self.assertEqual([file.name for file in users_db.UPLOADS.iterdir()], [thing["file"]])  # the refused ones left nothing
         self.assertIn("3c3f706870", users_db.AUDIT_LOG.read_text(encoding="utf-8"))
+
+    def test_a_length_that_cant_be_read_leaves_no_file(self):
+        with mock.patch.object(users_db, "seconds_of", side_effect=ValueError), self.assertRaises(ValueError):
+            self.record("Prelude")
+        self.assertEqual(list(users_db.UPLOADS.glob("*")), [])
+
+    def test_boxes_inside_boxes_without_end_are_refused(self):
+        n = 3000
+        nest = b"".join((8 * (n - i)).to_bytes(4, "big") + b"moov" for i in range(n))
+        self.assertEqual(users_db.strip_m4a(bytearray(nest)), [])
+
+    def test_a_long_recording_isnt_read_whole(self):
+        site, name = self.serve(), "a" * 32 + ".mp3"
+        users_db.UPLOADS.mkdir(exist_ok=True)
+        (users_db.UPLOADS / name).write_bytes(bytes(8_000_000))
+        for headers in {}, {"Range": "bytes=0-"}:
+            with contextlib.closing(http.client.HTTPConnection("localhost", site.server_port, timeout=10)) as con:
+                tracemalloc.start()
+                self.addCleanup(tracemalloc.stop)
+                con.request("GET", "/uploads/" + name, headers=headers)
+                r, got = con.getresponse(), 0
+                while piece := r.read(65536):
+                    got += len(piece)
+                self.assertEqual(got, 8_000_000)
+                self.assertLess(tracemalloc.get_traced_memory()[1], 2_000_000)
+                tracemalloc.stop()
 
     def test_the_player_gets_the_piece_it_asks_for(self):
         rec = self.record("Prelude", False)
@@ -2412,6 +2451,35 @@ class Feed(Base):
         self.assertEqual(confirm(users_db.totp_code(secret, int(time.time()) // 30)), 200)
         self.assertEqual(server.fails, {})
 
+    def test_only_a_few_wrong_codes_a_day(self):
+        self.addCleanup(setattr, users_db.request, "ip", None)
+        step = int(time.time()) // 30
+        users_db.request.ip = "1.1.1.1"
+        secret = users_db.mfa_start(self.alice, "alicepassword")
+        spare = users_db.mfa_confirm(self.alice, users_db.totp_code(secret, step - 1))
+        users_db.note_login(self.alice)  # her own address
+        self.assertFalse(any(users_db.wrong_codes.values()))  # the right code didn't count
+        good = users_db.totp_code(secret, step + 1)
+        bad = next(c for c in ("000000", "111111", "222222", "333333", "444444") if c not in [users_db.totp_code(secret, step + n) for n in range(-2, 4)])
+        def enter(ip, code):
+            server.fails.clear()  # a minute later
+            fake = FakeRequest("/api/login", "POST", json.dumps({"username": "alice", "password": "alicepassword", "code": code}).encode())
+            fake.client_address = (ip, 1)
+            users_db.request.ip = ip
+            fake.answer(lambda u, uid: fake.post(u, None))
+            return fake.status()
+        self.addCleanup(server.fails.clear)
+        self.assertEqual({enter(f"9.9.9.{n}", bad) for n in range(users_db.MAX_CODES)}, {401})  # each time from elsewhere
+        self.assertEqual(enter("9.9.9.99", good), 429)  # even the right one
+        self.assertEqual(json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])["event"], "login_throttled")
+        self.assertEqual(enter("9.9.9.99", spare[0]), 200)  # she's travelling: a recovery code
+        users_db.logout_everywhere(self.alice)
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("UPDATE users SET last_ip = '1.1.1.1'")
+        self.assertEqual(enter("1.1.1.1", good), 200)  # at home the thief's tries don't count
+        with mock.patch.object(users_db.time, "time", return_value=time.time() + 86401):
+            self.assertEqual(enter("9.9.9.99", bad), 401)  # the next day
+
     def test_turning_on_two_step_needs_the_password(self):
         self.assertRefused(403, users_db.mfa_start, self.alice, "not-the-password")  # a stolen session alone can't
 
@@ -2521,6 +2589,11 @@ class Feed(Base):
         self.assertFalse((users_db.UPLOADS / name).exists())
         self.assertIsNone(users_db.me(self.alice)["avatar"])
         users_db.set_avatar(self.alice, None)  # nothing to remove: fine
+
+    def test_a_picture_for_an_account_just_deleted_isnt_kept(self):
+        users_db.delete_account(self.alice, "alicepassword")
+        self.assertRefused(401, users_db.set_avatar, self.alice, PNG)
+        self.assertEqual(list(users_db.UPLOADS.glob("*")), [])
 
     def test_saved_works_limit(self):
         saved, users_db.MAX_SAVES = users_db.MAX_SAVES, 2

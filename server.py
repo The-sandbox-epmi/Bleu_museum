@@ -5,6 +5,7 @@ import functools
 import gzip
 import hashlib
 import html
+import io
 import json
 import math
 import os
@@ -903,18 +904,22 @@ class Handler(BaseHTTPRequestHandler):
     # request). Safe because every answer says its Content-Length.
     protocol_version = "HTTP/1.1"
 
-    def send(self, code, body, kind="application/json", headers=()):
+    def send(self, code, body, kind="application/json", headers=(), size=None):
+        """body: bytes, or an open file and how much of it to send (size), from where it is."""
+        if size is None:
+            body, size = io.BytesIO(body), len(body)
         self.send_response(code)
         self.send_header("Content-Type", kind if kind.startswith(("image/", "audio/", "font/")) else kind + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Content-Length", str(size))
         if kind == "application/json":
             self.send_header("Cache-Control", "no-store")  # answers can hold private data
         for name, value in headers:
             self.send_header(name, value)
         self.end_headers()
         if self.command != "HEAD":
-            for i in range(0, len(body), 65536):  # the 30 s are for each piece: a big picture on a slow line arrives
-                self.wfile.write(body[i:i + 65536])
+            while size and (piece := body.read(min(size, 65536))):  # the 30 s are for each piece: a big picture on a slow line arrives
+                self.wfile.write(piece)
+                size -= len(piece)
 
     def end_headers(self):
         # a request that may have a body we didn't read (a refused POST, a GET with a body): close after it,
@@ -983,14 +988,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("If-Range", tag) != tag:  # the rest of another file: all of this one
             asked = None
         if not asked or not (asked[1] or asked[2]):
-            return self.send(200, file.read_bytes(), kind, headers)
+            with file.open("rb") as sound:  # not read whole: 30 slow listeners took 600 MB
+                return self.send(200, sound, kind, headers, size)
         first = int(asked[1]) if asked[1] else max(0, size - int(asked[2]))  # "-500": the last 500
         last = min(size - 1, int(asked[2])) if asked[1] and asked[2] else size - 1
         if first > last:
             return self.send(416, b"", kind, [("Content-Range", f"bytes */{size}")])
         with file.open("rb") as sound:
             sound.seek(first)
-            self.send(206, sound.read(last - first + 1), kind, [("Content-Range", f"bytes {first}-{last}/{size}"), *headers])
+            self.send(206, sound, kind, [("Content-Range", f"bytes {first}-{last}/{size}"), *headers], last - first + 1)
 
     def do_GET(self):
         self.answer(self.get)
@@ -1162,6 +1168,11 @@ class Handler(BaseHTTPRequestHandler):
             size -= len(piece)
         return file
 
+    def too_heavy(self, uid, reason):
+        """The answer to a file refused before it is read. In the audit log too, without its first bytes."""
+        users_db.audit("upload_rejected", users_db.username_of(uid) if uid else None, self.client_address[0], reason=reason)
+        return users_db.Bad(413, reason)
+
     def post(self, u, uid):
         size = self.headers.get("Content-Length", "0")
         if not re.fullmatch(r"[0-9]{1,15}", size):  # isdigit() says yes to "²", and int() then crashes
@@ -1172,9 +1183,9 @@ class Handler(BaseHTTPRequestHandler):
             if not uid:  # before reading 20 MB from a stranger
                 raise users_db.Bad(401, "Log in first")
             if size > users_db.MAX_SOUND:
-                raise users_db.Bad(413, "Recordings must be under 20 MB")
+                raise self.too_heavy(uid, "Recordings must be under 20 MB")
         elif size > (users_db.MAX_UPLOAD if picture else MAX_FORM):
-            raise users_db.Bad(413, "Pictures must be under 5 MB" if picture else "Request too big")
+            raise self.too_heavy(uid, "Pictures must be under 5 MB") if picture else users_db.Bad(413, "Request too big")
         # a sound waits on the disk, not in the memory: 32 of 20 MB may come at once. The file has no name, and goes with this request
         body = self.receive(size) if sound else self.rfile.read(size)
         if (body.tell() if sound else len(body)) < size:  # the tab was closed halfway: not half a picture
@@ -1215,7 +1226,9 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 token = users_db.login(f.get("username"), f.get("password"), f.get("code"))
             except users_db.Bad as e:
-                if e.extra.get("wrong_code"):  # the password was right: someone may have it
+                if e.code == 429:  # MAX_CODES
+                    users_db.audit("login_throttled", name, ip)
+                elif e.extra.get("wrong_code"):  # the password was right: someone may have it
                     users_db.audit("mfa_failed", name, ip)
                 else:  # mfa_asked and no login after it: someone has the password, not the phone
                     users_db.audit("mfa_asked" if e.extra.get("mfa") else "login_failed", name, ip)

@@ -45,6 +45,77 @@ function chooseSound(form, name, pieces) {
   box.dispatchEvent(new Event('change'));
 }
 
+// a recording on a bad line. They are not in the page, so they don't stop each other
+async function badLines() {
+  const said = [], realToast = toast;
+  toast = (...args) => {
+    said.push(args[0]);
+    return realToast(...args);
+  };
+  const on = async (kind, line) => {
+    const name = `${kind}-${visit}.mp3`;
+    const go = line => fetch(`/line?${name}=${line}`);
+    await go(line);
+    const box = soundPlayer({ title: kind, file: 'line-' + name, seconds: 200 });
+    const [sound, button, bar] = ['audio', 'button', 'input'].map(tag => box.querySelector(tag));
+    sound.muted = true;
+    const tries = [];
+    sound.addEventListener('emptied', () => tries.push(sound.currentTime));
+    return { sound, button, go, tries, move: seconds => {
+      bar.value = seconds;
+      bar.dispatchEvent(new Event('change'));
+    } };
+  };
+  const slow = async () => {
+    const { sound, button, tries } = await on('slow', 'slow');
+    button.click();
+    await until('a slow sound', () => sound.currentTime > 0);
+    await wait(6000);
+    check(`a slow line is left alone: ${sound.currentTime}, ${tries.length} new tries`, sound.currentTime > 4 && !tries.length);
+    sound.pause();
+  };
+  const lost = async line => {
+    const { sound, button, go, move } = await on('lost-' + line, 'short');
+    button.click();
+    await until('it plays, before: ' + line, () => sound.currentTime > .3);
+    await go(line);
+    move(150);
+    await until('it stops and says why, line ' + line, () => button.ariaLabel.startsWith('Play') && said.includes(SERVER_DOWN));
+    said.length = 0;
+    await go('good');
+    button.click();
+    await until(`one press, and it goes on from there, line ${line}`, () => !sound.paused && sound.currentTime > 150.3);
+    check(`from there: ${sound.currentTime}`, sound.currentTime < 155);
+    sound.pause();
+  };
+  const gone = async () => {
+    const { button } = await on('gone', 'gone');
+    button.click();
+    await until('it says that it is gone', () => said.includes('This recording is no longer here'));
+  };
+  const toTheEnd = async () => {
+    const { sound, button, go, move } = await on('end', 'good');
+    button.click();
+    await until('it plays, before the end', () => sound.currentTime > .3);
+    move(199);
+    await until('the end', () => sound.ended);
+    await go('cut');
+    button.click();
+    await wait(1500);
+    if (sound.paused) {  // it had to ask the server again
+      await go('good');
+      button.click();
+    }
+    await until('after the end, one press starts it again', () => !sound.paused && sound.currentTime > .3 && sound.currentTime < 20);
+    sound.pause();
+  };
+  await gone();
+  await Promise.all([slow(), lost('silent')]);  // a browser has 6 connections: not all at once
+  await lost('cut');
+  await toTheEnd();
+  toast = realToast;
+}
+
 // two fingers move apart around the middle of a zoomed picture: it must stay in place. Then one finger moves it
 function twoFingers() {
   const { left, top, width, height } = stage.getBoundingClientRect();
@@ -251,7 +322,13 @@ async function play() {
   const song = $('account-body').querySelector('form:has(.more-fields)');
   song.querySelector('input').value = '<i>La mer</i>';
   song.querySelector('.more-fields').open = true;
-  song.querySelector('[inputmode=url]').value = 'www.example.com/la-mer';
+  const songLink = song.querySelector('[inputmode=url]'), addSong = song.querySelector('[type=submit]');
+  songLink.value = 'ftp://example.com';
+  addSong.focus();
+  song.requestSubmit();
+  await until('a bad link is refused', () => song.querySelector('.error').textContent && !addSong.disabled);
+  check('the keyboard is still on the button', document.activeElement === addSong);  // or Escape closes everything
+  songLink.value = 'www.example.com/la-mer';
   song.querySelector('[type=search]').value = 'vase';
   song.querySelector('[type=search]').dispatchEvent(new Event('input'));
   await until('works for the song', () => song.querySelector('.work-choices button'));
@@ -302,6 +379,24 @@ async function play() {
   check('only the form is gone', !sending.isConnected && $('account').open);
   await wait(3000);
   check('the recording did not arrive', await onProfile() === wereThere && $('account-body').querySelectorAll('.sound').length === 0);
+  // Cancel once all of it has gone, and the line is cut for a moment: the page asks again to delete it
+  const realPost = post;
+  let deletes = 0;
+  post = async (...args) => {
+    if (args[0].endsWith('/delete') && !deletes++) throw new Error(SERVER_DOWN);
+    const answer = await realPost(...args);
+    if (args[0] === '/api/recordings') await wait(1500);
+    return answer;
+  };
+  [...$('account-body').querySelectorAll('.add')].find(button => button.textContent === '+ Recording').click();
+  const late = $('account-body').querySelector('form:has([type=file])');
+  chooseSound(late, 'Too_late.mp3', 20);
+  late.requestSubmit();
+  await until('all of it has gone', () => late.textContent.includes('100%'));
+  [...late.querySelectorAll('button')].find(button => button.textContent === 'Cancel').click();
+  await until('a second try to delete it', () => deletes === 2);
+  post = realPost;
+  await until('it did not stay', async () => await onProfile() === wereThere);
   window.confirm = realConfirm;
   // a long story: only its start beside the work, with a way on; all of it in the form, and after Cancel
   const { id: storyId } = await post('/api/poems', { title: 'Long', body: 'word '.repeat(250) + 'END', kind: 'story', public: true, art_id: 8 });
@@ -334,15 +429,25 @@ async function play() {
   heard.dispatchEvent(new Event('loadedmetadata'));
   check('it says how long it is: ' + player.textContent, player.textContent === '1:15' && !bar.disabled);
   bar.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', cancelable: true }));
+  if (visit === 'computer') await badLines();  // 25 seconds, the same in both
   check('an arrow key moves 5 seconds: ' + player.textContent, heard.currentTime === 5 && player.textContent === '0:05 / 1:15');
   check('anyone sees it next to the work', (await getJSON('/api/work/3/shelf')).filter(thing => thing.username === visit).length === 1);
   // a second song, half changed, while the first is deleted: what you typed stays. Then Undo, in the same place
   await post('/api/shelf', { kind: 'song', title: 'Clair de lune' });
   $('account').close();
   await until('closed, to see the second song', () => document.title === 'Bleu Museum' && !loading);
+  location.hash = '#work/3';  // its row stays in the closed viewer
+  await until('the song beside its work', () => $('work-shelf').textContent.includes('<i>La mer</i>'));
+  $('close').click();
+  await until('the work is closed', () => !$('viewer').open && location.hash === '' && !loading);
   location.hash = '#user/' + visit;
   const songs = () => [...$('account-body').querySelectorAll('.thing b')].map(title => title.textContent).join();
   await until('two songs', () => songs() === 'Clair de lune,<i>La mer</i>');
+  check('the song is still in the closed work too', $('work-shelf').querySelector('#' + $('account-body').querySelector('.shelf').lastChild.id));
+  $('account-body').querySelector('.shelf').lastChild.querySelector('.edit').click();
+  const here = $('account-body').querySelector('.shelf form');
+  check('one press opens the form here, not in the work behind', here);
+  [...here?.querySelectorAll('button') || []].find(button => button.textContent === 'Cancel').click();
   $('account-body').querySelector('.thing .edit').click();
   const half = $('account-body').querySelector('.shelf form input');
   half.value = 'Clair de l';
@@ -629,9 +734,11 @@ async function play() {
   const [user, secret] = login.querySelectorAll('input');
   user.value = visit;
   secret.value = 'not my password';
+  secret.focus();
   login.requestSubmit();
   await until('a wrong password is refused', () => login.querySelector('.error').textContent);
   check('nobody is logged in', !me);
+  check('the wrong password is ready to type again, not ' + document.activeElement.outerHTML.slice(0, 60), document.activeElement === secret && secret.selectionEnd - secret.selectionStart === secret.value.length);
   secret.value = 'a long pass phrase';
   login.requestSubmit();
   await until('the right one works', () => me?.username === visit);
@@ -708,10 +815,20 @@ async function play() {
   await until('two devices again', () => devices() === 2);
   const change = $('account-body').querySelector('input[autocomplete=new-password]').form;
   const [old, fresh] = change.querySelectorAll('input');
+  const bio = $('account-body').querySelector('textarea'), send = change.querySelector('[type=submit]');
   old.value = 'a long pass phrase';
-  fresh.value = 'another pass phrase';
+  fresh.value = 'password123';  // too easy: refused, and not one of the 5 tries a minute that the two visits share
   change.requestSubmit();
-  await until('one device', () => devices() === 1);
+  bio.focus();
+  await until('an easy password is refused', () => change.querySelector('.error').textContent && !send.disabled);
+  check('what you type in the bio meanwhile stays in the bio', document.activeElement === bio);
+  fresh.value = 'another pass phrase';
+  send.focus();
+  for (let i = 0; i < 2; i++) await new Promise(requestAnimationFrame);  // Safari scrolls to it a frame later
+  change.requestSubmit();
+  $('account').scrollTop = 0;
+  await until('one device', () => devices() === 1 && !send.disabled);
+  check('the page stays where you scrolled it meanwhile', $('account').scrollTop === 0);
   // Safari can run app.js before style.css is there: no gap between the columns yet, but the works
   const bare = document.body.appendChild(make('div'));
   let drawn = true;

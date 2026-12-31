@@ -6,6 +6,7 @@ blocks storage and pinches like an iPad. On a small museum of its own, and offli
 The same visits in Safari's engine and Firefox too, with Playwright (npm install playwright-core, npx playwright-core install webkit firefox):
     PLAYWRIGHT=/its/folder/node_modules/playwright-core python3 -m unittest tests.test_page
 """
+import ast
 import contextlib
 import json
 import os
@@ -17,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -42,6 +44,7 @@ if (visit === 'tablet') {
 }
 """
 ended = queue.Queue()  # (visit, what went wrong)
+lines = {}  # for Visited.sound(): name -> its line
 
 PLAYWRIGHT = os.environ.get("PLAYWRIGHT")
 # node -e OTHERS playwright-core browser width height address: opens the page and stays, until it is stopped
@@ -66,9 +69,40 @@ class Visited(server.Handler):
             self.send(200, BEFORE, "text/javascript")
         elif u.path == "/page.js":
             self.send(200, (ROOT / "tests" / "page.js").read_bytes(), "text/javascript")
+        elif u.path == "/line":  # ?NAME=how the line to that sound is from now on: see sound()
+            lines.update(urllib.parse.parse_qsl(u.query))
+            self.send(200, b"", "text/plain")
+        elif u.path.startswith("/uploads/line-"):
+            self.sound(u.path[len("/uploads/line-"):])
         else:
             return super().get(u, uid)
         return server.SENT
+
+    def sound(self, name):
+        """200 seconds of silence, on a line that is "good", "slow" (5 seconds late), "short" (it starts, then nothing comes),
+        "silent" (nothing comes), "cut" or "gone" (404)."""
+        if lines[name] == "slow":
+            time.sleep(5)
+        end = time.time() + 40
+        while lines[name] == "silent" and time.time() < end:
+            time.sleep(.05)
+        if lines[name] == "gone":
+            return self.send(404, b"", "text/plain")
+        sound = (b"\xff\xfb\x90\x00" + bytes(413)) * 7656
+        start = int(re.search(r"bytes=(\d+)", self.headers.get("Range", "bytes=0-"))[1])
+        self.close_connection = True
+        if lines[name] == "cut":
+            return
+        self.send_response(206)
+        for header in ("Content-Type", "audio/mpeg"), ("Accept-Ranges", "bytes"), ("Content-Length", len(sound) - start), ("Content-Range", f"bytes {start}-{len(sound) - 1}/{len(sound)}"):
+            self.send_header(*header)
+        self.end_headers()
+        with contextlib.suppress(OSError):  # the page doesn't want it any more
+            self.wfile.write(sound[start:start + 200_000])
+            while lines[name] in ("short", "silent") and time.time() < end:
+                time.sleep(.05)
+            if lines[name] != "cut":
+                self.wfile.write(sound[start + 200_000:])
 
     def receive(self, size):
         if size > 5_000_000:  # a slow line: there is time to press Cancel
@@ -79,6 +113,12 @@ class Visited(server.Handler):
         if u.path != "/test-done":
             return super().post(u, uid)
         ended.put((u.query, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+
+
+# in English only: the page never sends what gets these answers, or they are for the terminal
+NOT_SHOWN = {
+    "bad JSON", "bad Content-Length", "No user called {}", "No such folder: {}", "Less than 5 GB free on this disk",
+    "Choose a folder outside the project: git could publish this one", "users.db is damaged: the backups before are kept"}
 
 
 class French(unittest.TestCase):
@@ -99,6 +139,31 @@ class French(unittest.TestCase):
         self.assertEqual(said - set(french) - {"100%", "–", "Aa", "Bleu Museum"}, set())
         for key, value in french.items():
             self.assertEqual(key.count("{}"), value.count("{}"), key)
+        self.server_messages(french, read)
+
+    def server_messages(self, french, read):
+        """What users_db.py and server.py refuse with, found like fromServer() in french.js does."""
+        said = set()
+        for name in ("users_db.py", "server.py"):
+            for node in ast.walk(ast.parse(read(name))):
+                called = isinstance(node, ast.Call) and (getattr(node.func, "id", None) or getattr(node.func, "attr", None))
+                if called == "Bad" and node.args:
+                    message = node.args[1]
+                    for part in (message.body, message.orelse) if isinstance(message, ast.IfExp) else (message,):
+                        if isinstance(part, ast.JoinedStr):
+                            said.add("".join(v.value if isinstance(v, ast.Constant) else "{}" for v in part.values))
+                        elif isinstance(part, ast.Constant):
+                            said.add(part.value)
+                elif called == "text" and len(node.args) == 4:  # the name of a field: "Title: 1 to 100 characters"
+                    said.add(node.args[1].value)
+                elif isinstance(node, ast.FunctionDef) and node.name == "refused":  # the messages about a code
+                    said |= {r.value.value for r in ast.walk(node) if isinstance(r, ast.Return)}
+        self.assertGreater(len(said), 50)
+
+        def in_french(message):
+            box, _, rule = message.partition(": ")
+            return message in french or re.sub(r"\d[\d,]*", "{}", message) in french or (rule and (box in french or box == "{}") and in_french(rule))
+        self.assertEqual({message for message in said if not in_french(message)} - NOT_SHOWN, set())
 
 
 class Page(test_accounts.TinyMuseum, test_accounts.Base):
@@ -113,6 +178,7 @@ class Page(test_accounts.TinyMuseum, test_accounts.Base):
             profile = tempfile.mkdtemp()
             self.addCleanup(shutil.rmtree, profile, ignore_errors=True)
             command = [CHROME, "--headless=new", f"--user-data-dir={profile}", f"--window-size={width},{height}", "--no-first-run",
+                       "--autoplay-policy=no-user-gesture-required", "--mute-audio",  # a script presses play, and nobody hears it
                        "--use-mock-keychain", "--password-store=basic",  # it must not ask for your keychain
                        "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost",  # offline
                        address]
@@ -146,7 +212,7 @@ class Page(test_accounts.TinyMuseum, test_accounts.Base):
         found = {}
         with contextlib.suppress(queue.Empty):
             while len(found) < len(said):
-                visit, wrong = ended.get(timeout=60)
+                visit, wrong = ended.get(timeout=120)
                 found[visit] = wrong
         for visit, output in said.items():
             if visit not in found:

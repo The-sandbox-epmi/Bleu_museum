@@ -60,6 +60,8 @@ class Loop(unittest.TestCase):
             self.change()
             self.assertEqual(self.stop(), "1 of 3")
             self.assertEqual(self.stop("nothing"), "")
+        self.list("From another session")
+        self.assertEqual((self.stop("nothing"), self.stop(), self.stop()), ("", "tasks", ""))
 
     def test_what_starts_nothing(self):
         self.change("README.md")

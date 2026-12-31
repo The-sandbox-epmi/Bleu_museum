@@ -33,7 +33,6 @@ todo = (ROOT / "TASK.md").read_text(encoding="utf-8").split("\n## Ideas")[0]  # 
 lines = [line for line in re.findall(r"^- \[ \] (.+)", todo, re.M) if "waits for the owner" not in line]
 tasks = [bold[1] if (bold := re.match(r"\*\*(.+?)\*\*", line)) else line for line in lines]
 new = [task for task in tasks if task not in seen.get("tasks", [])]
-seen["tasks"] = tasks
 
 since = seen.setdefault("reviewed", head)
 if git("cat-file", "-t", since) != "commit":  # the history was rewritten
@@ -42,6 +41,7 @@ changed = git("diff", "--name-only", since, head, "--", ".", ":!*.md", ":!.claud
 
 if sys.argv[1:] == ["nothing"]:
     seen["rounds"] = 0
+    tasks = seen.get("tasks", [])  # a new one, from another session: the next stop says it
 elif new:
     go_on(f"TASK.md has {len(new)} new open task(s), and the owner asked for the workflow to start by itself when that happens. "
           "Run the loop in CLAUDE.md on the tasks in TASK.md, from the top: one change, one commit, never a push. "
@@ -57,4 +57,5 @@ elif changed and not tasks:
     else:  # enough for now: the last fixes stay without a review, and the report says so
         seen["rounds"] = 0
         print(json.dumps({"systemMessage": f"{ROUNDS} reviews in a row: the last fixes have none."}))
+seen["tasks"] = tasks
 SEEN.write_text(json.dumps(seen), encoding="utf-8")

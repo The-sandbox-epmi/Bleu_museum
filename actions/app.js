@@ -2193,21 +2193,25 @@ function makeForm(title, fields, buttonText, action) {
   form.onsubmit = async event => {
     event.preventDefault();
     error.textContent = '';
+    const pressed = document.activeElement === button;
     button.disabled = true;
     try {
       if (owner && me && me.username !== owner) throw Error(OTHER_ACCOUNT);  // what you typed is not for that account
       await action();
     } catch (problem) {
       error.textContent = problem.message;
-      // most likely a wrong password: ready to type it again (the login may have moved you on to the code)
-      const again = fields.find(f => f.input.autocomplete === 'current-password')?.input;
+      // most likely a wrong password: ready to type it again, unless you are in another box (the login may have moved you on
+      // to the code). getAttribute: Firefox says "" for .autocomplete
+      const again = fields.find(f => f.input.getAttribute('autocomplete') === 'current-password')?.input;
       const now = document.activeElement;
-      if (again && (now === again || !form.contains(now))) {
-        again.focus();
+      if (again && (now === again || !now?.matches('input, textarea, select'))) {
+        again.focus({ preventScroll: true });  // you may have scrolled while it was sent
         again.select();
       }
     } finally {
       button.disabled = false;
+      // Chrome and Firefox take the keyboard off a disabled button: back to it, unless you went elsewhere
+      if (pressed && document.activeElement === document.body) button.focus({ preventScroll: true });
     }
   };
   return form;
@@ -3200,6 +3204,8 @@ function soundPlayer({ title, file, seconds }) {
   const load = () => { sound.src ||= '/uploads/' + file; };
   let place = 0;  // where you are in it, also when the line is cut
   let watch, still = 0;  // while it plays: the seconds without a sound
+  let patience = 4;      // how many before asking why. Twice as many after each new try: a slow line gets its time
+  let turn = 0;          // a new try: what the server says about the one before doesn't count any more
   const play = () => {
     if (sound.error) reset();
     load();
@@ -3207,6 +3213,7 @@ function soundPlayer({ title, file, seconds }) {
   };
   // as before the first press, but at the same place
   const reset = () => {
+    turn++;
     seconds ||= lengthNow();
     start = place;
     sound.pause();
@@ -3216,27 +3223,42 @@ function soundPlayer({ title, file, seconds }) {
   };
   // no sound comes any more: the sound itself doesn't say why, the server does
   const broken = async cut => {
-    const status = await fetch('/uploads/' + file, { headers: { Range: 'bytes=0-0' } }).then(answer => answer.status, () => 0);
-    if (cut && sound.paused && !sound.ended) return;  // you pressed pause meanwhile
+    if (!cut) sound.pause();  // Safari's engine and Firefox think it still plays
+    const [asked, at] = [turn, sound.currentTime];
+    const tooLong = new AbortController();  // a line can also stay open and give nothing
+    const timer = setTimeout(() => tooLong.abort(), 9000);
+    const status = await fetch('/uploads/' + file, { headers: { Range: 'bytes=0-0' }, signal: tooLong.signal }).then(answer => answer.status, () => 0);
+    clearTimeout(timer);
+    // meanwhile you pressed play again, or pause, or the sound came: it was only slow
+    if (asked !== turn || cut && (sound.currentTime !== at || sound.paused && !sound.ended)) return;
     reset();
-    if (cut && status && status < 400) return play();  // it's back already
+    if (cut && status && status < 400) {  // it's back already
+      patience *= 2;
+      return play();
+    }
     toast(status === 404 ? t('This recording is no longer here') : status && status < 500 ? t('This browser can’t play it') : SERVER_DOWN);
   };
   sound.addEventListener('timeupdate', () => {  // cut, Firefox jumps to the end: that isn't where you were
     if (!sound.error || Math.abs(sound.currentTime - place) < 2) place = sound.currentTime;
   });
-  sound.addEventListener('ended', () => sound.error && place < lengthNow() - 2 && broken(true));
+  sound.addEventListener('ended', () => {
+    if (sound.error && place < lengthNow() - 2) broken(true);
+    else place = 0;  // the next press starts it again
+  });
   sound.addEventListener('progress', () => { still = 0; });  // slow, but it comes
   sound.addEventListener('play', () => {  // Chrome and Safari's engine wait without a word, for ever
     clearInterval(watch);
-    let last = still = 0;
-    watch = setInterval(() => {
+    let last = still = 0, asking = false;
+    watch = setInterval(async () => {
       if (sound.paused) return clearInterval(watch);
       still = sound.currentTime === last ? still + 1 : 0;
+      if (!still && last) patience = 4;
       last = sound.currentTime;
-      if (still < 4) return;
-      clearInterval(watch);
-      broken(true);
+      if (still < patience || asking) return;
+      asking = true;
+      await broken(true);
+      asking = false;
+      still = 0;
     }, 1000);
   });
   const moveTo = seconds => {
@@ -4443,7 +4465,7 @@ function sessionList() {
 // your account's last logins, wrong passwords and changes (from the server's audit log)
 const ACTIVITY_TEXT = {
   signup: t('Account created'), login: t('Logged in'), login_failed: t('Wrong password'), mfa_failed: t('Wrong app code'),
-  login_throttled: t('Too many wrong tries: paused a minute'), recovery_code_used: t('Logged in with a recovery code'),
+  login_throttled: t('Too many wrong tries: paused'), recovery_code_used: t('Logged in with a recovery code'),
   password_changed: t('Password changed'), password_change_failed: t('Wrong current password'),
   mfa_enabled: t('Two-step login turned on'), mfa_disabled: t('Two-step login turned off'),
   mfa_change_failed: t('Two-step login not changed (refused)'),

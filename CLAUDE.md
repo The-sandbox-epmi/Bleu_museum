@@ -58,6 +58,11 @@ Its instructions: [.claude/agents/reviewer.md](.claude/agents/reviewer.md). It h
 ## The designer
 Its instructions: [.claude/agents/designer.md](.claude/agents/designer.md). For a redesign the owner asks for, with the apple-design skill (installed in `~/.claude/skills`, from github.com/dickwu/apple-design-skill). Same loop, own copy, one page at a time. The agent that called it looks at the pictures, then merges.
 
+## The glossary
+Its instructions: [.claude/agents/glossary.md](.claude/agents/glossary.md). It writes `GLOSSARY.md`: the product's words in French and English, what they mean, and their name in the code.
+- **When:** the owner asks, or a finished list of tasks added, renamed or removed a word, a limit or an event of `auth.log`. Once per list, not per commit.
+- It updates what changed since its last commit. The agent that called it reads the file, then commits it.
+
 ## By itself
 `.claude/new-tasks.py` checks each time Claude is about to stop:
 - **New tasks in `TASK.md`?** The loop starts on them. "Ideas" don't count. Each task starts it once.

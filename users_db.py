@@ -469,6 +469,9 @@ def login(username, password, code=None):
 # ---------- Two-step login (TOTP, RFC 6238: what authenticator apps use) ----------
 
 TOTP_STEP = 30  # seconds a code lasts
+MAX_CODES = 20  # wrong ones a day. At 5 a minute all day, a patient thief with the password was in within weeks
+wrong_codes = {}  # (user id, address, or "*" for all the unknown ones) -> times. Like the keys of try_keys() in server.py
+codes_lock = threading.Lock()
 
 
 def totp_code(secret, step):
@@ -483,12 +486,22 @@ def totp_ok(con, uid, secret, code):
     again, so a code someone saw over your shoulder is useless after you used it."""
     if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code.replace(" ", "")):
         return False
+    ip, today = getattr(request, "ip", None), time.time() - 86400
+    key = uid, ip if known_address(username_of(uid), ip) else "*"  # a thief elsewhere can't use up the owner's tries
+    with codes_lock:  # counted before the check, like take_try() in server.py
+        for old in [k for k, times in wrong_codes.items() if not times or times[-1] < today]:
+            del wrong_codes[old]
+        times = [t for t in wrong_codes.get(key, []) if t > today]
+        if len(times) >= MAX_CODES:
+            raise Bad(429, "Too many wrong codes: wait a day, or use a recovery code", mfa=True)
+        wrong_codes[key] = times + [time.time()]
     code, now = code.replace(" ", ""), int(time.time()) // TOTP_STEP
     for step in (now - 1, now, now + 1):
-        # check and mark as used in one step, or the same code sent 8 times at once gets in several times
-        if hmac.compare_digest(totp_code(secret, step), code) and con.execute(
-                "UPDATE users SET totp_last = ? WHERE id = ? AND coalesce(totp_last, 0) < ?", (step, uid, step)).rowcount:
-            return True
+        if hmac.compare_digest(totp_code(secret, step), code):
+            with codes_lock:
+                wrong_codes[key].pop()  # it wasn't a wrong one (nor is a double click)
+            # check and mark as used in one step, or the same code sent 8 times at once gets in several times
+            return con.execute("UPDATE users SET totp_last = ? WHERE id = ? AND coalesce(totp_last, 0) < ?", (step, uid, step)).rowcount == 1
     return False
 
 
@@ -985,7 +998,7 @@ def add_poem(uid, title, body, public=True, art_id=None, kind="free"):
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")  # like create_collection
         if con.execute("SELECT count(*) FROM poems WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_POEMS:
-            raise Bad(403, f"You have {MAX_POEMS} poems, the most there can be: delete one first")
+            raise Bad(403, f"You have {MAX_POEMS} poems and stories, the most there can be: delete one first")
         return con.execute("INSERT INTO poems (title, body, public, art_id, kind, plain, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
                            (*fields, plain(f"{fields[0]} {fields[1]}"), uid)).lastrowid
 
@@ -1056,7 +1069,7 @@ def add_thing(uid, *fields, back=None):
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")  # like create_collection
         if con.execute("SELECT count(*) FROM shelf WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_THINGS:
-            raise Bad(403, f"You have {MAX_THINGS} songs and books, the most there can be: delete one first")
+            raise Bad(403, f"You have {MAX_THINGS} songs, books and recordings, the most there can be: delete one first")
         newest = con.execute("SELECT max(id) FROM shelf").fetchone()[0] or 0
         free = type(back) is int and 0 < back <= newest + 1 and not con.execute("SELECT 1 FROM shelf WHERE id = ?", (back,)).fetchone()
         return con.execute("""INSERT INTO shelf (kind, title, maker, link, note, art_id, artist, public, user_id, id, created)
@@ -1075,10 +1088,10 @@ def add_recording(uid, fields, sound):
         if sounds >= MAX_SOUNDS:
             raise Bad(403, f"You have {MAX_SOUNDS} recordings, the most there can be: delete one first")
         if every >= MAX_THINGS:
-            raise Bad(403, f"You have {MAX_THINGS} songs and books, the most there can be: delete one first")
+            raise Bad(403, f"You have {MAX_THINGS} songs, books and recordings, the most there can be: delete one first")
         name = save_sound(sound)
-        seconds = seconds_of((UPLOADS / name).read_bytes())
         try:
+            seconds = seconds_of((UPLOADS / name).read_bytes())
             with closing(connect()) as con, con:
                 return con.execute("""INSERT INTO shelf (kind, title, maker, link, note, art_id, artist, public, user_id, file, seconds)
                                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (*fields, uid, name, seconds)).lastrowid
@@ -1134,24 +1147,24 @@ MP3_RATES = {True: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256,
 
 
 def mp3_frame(data, at):
-    """The size of the piece of sound (1/40 of a second) that starts here. 0: none does."""
+    """The piece of sound (1/40 of a second) that starts here: its size, and its seconds. (0, 0): none does."""
     head = data[at:at + 4]
     if len(head) < 4 or not MP3_FRAME.match(head) or head[2] & 12 == 12:
-        return 0
+        return 0, 0
     version = head[1] >> 3 & 3  # 3: MPEG 1. 2: MPEG 2, half the frequency. 0: MPEG 2.5, a quarter
     hertz = (44100, 48000, 32000)[head[2] >> 2 & 3] // {3: 1, 2: 2, 0: 4}[version]
-    return (144 if version == 3 else 72) * 1000 * MP3_RATES[version == 3][head[2] >> 4] // hertz + (head[2] >> 1 & 1)
+    waves = 1152 if version == 3 else 576
+    return waves // 8 * 1000 * MP3_RATES[version == 3][head[2] >> 4] // hertz + (head[2] >> 1 & 1), waves / hertz
 
 
 def seconds_of(data):
     """How long a recording lasts, from save_sound()'s file: a browser would download it to know. None: it doesn't say."""
     number = lambda at, size: int.from_bytes(data[at:at + size], "big")
     if data[4:8] != b"ftyp":
-        at, seconds = 0, 0
-        while size := mp3_frame(data, at):
-            version = data[at + 1] >> 3 & 3
-            seconds += (1152 if version == 3 else 576) / ((44100, 48000, 32000)[data[at + 2] >> 2 & 3] // {3: 1, 2: 2, 0: 4}[version])
-            at += size
+        at, seconds, piece = 0, 0, mp3_frame(data, 0)
+        while piece[0]:
+            at, seconds = at + piece[0], seconds + piece[1]
+            piece = mp3_frame(data, at)
         return round(seconds, 2) or None
     at, end = 0, len(data)
     while at + 8 <= end:  # moov > mvhd: how many ticks, and how many in a second
@@ -1181,10 +1194,10 @@ def strip_mp3(data):
     runs, end, frames, misses = [], -1, 0, 0  # runs: [from, to], pieces that follow each other
     while found := MP3_FRAME.search(data, at):
         at = found.start()
-        size = mp3_frame(data, at)
+        size, _ = mp3_frame(data, at)
         after = at + size
         # right after another piece, or followed by one: four bytes alone can be chance
-        if size and after <= len(data) and (at == end or after == len(data) or mp3_frame(data, after)):
+        if size and after <= len(data) and (at == end or after == len(data) or mp3_frame(data, after)[0]):
             if at == end:
                 runs[-1][1] = after
             else:
@@ -1205,7 +1218,7 @@ def strip_m4a(data):
     the file says where the sound is by counting bytes. [] when it's no M4A, or has pictures: a video."""
     seen = set()
 
-    def walk(at, end):
+    def walk(at, end, deep=0):
         while at + 8 <= end:
             size, kind, head = int.from_bytes(data[at:at + 4], "big"), bytes(data[at + 4:at + 8]), 8
             if size == 1:  # a long one: 64 bits, after the name
@@ -1216,7 +1229,7 @@ def strip_m4a(data):
             seen.add(kind)
             body = at + head
             if kind in (b"moov", b"trak", b"mdia"):
-                if not walk(body, at + size):
+                if deep > 9 or not walk(body, at + size, deep + 1):  # a real one: 3 inside each other. Thousands crash Python
                     return False
             elif kind in (b"udta", b"meta", b"uuid"):
                 data[at + 4:at + 8] = b"free"
@@ -1327,10 +1340,16 @@ def set_avatar(uid, data):
     """A new picture, or none (data is None). The old file goes from the disk too."""
     with upload_lock:  # two at once would both read the same "old" and leave a file nobody deletes
         name = None if data is None else save_upload(data)
-        with closing(connect()) as con, con:
-            old = con.execute("SELECT avatar FROM profiles WHERE user_id = ?", (uid,)).fetchone()["avatar"]
-            con.execute("UPDATE profiles SET avatar = ? WHERE user_id = ?", (name, uid))
-        remove_file(old)
+        try:
+            with closing(connect()) as con, con:
+                row = con.execute("SELECT avatar FROM profiles WHERE user_id = ?", (uid,)).fetchone()
+                if not row:  # the account was deleted meanwhile
+                    raise Bad(401, "Log in first")
+                con.execute("UPDATE profiles SET avatar = ? WHERE user_id = ?", (name, uid))
+        except Exception:
+            remove_file(name)  # like add_pic
+            raise
+        remove_file(row["avatar"])
     return name
 
 

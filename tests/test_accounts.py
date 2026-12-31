@@ -27,6 +27,7 @@ import time
 import tracemalloc
 import types
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 from urllib.parse import quote, urlencode
@@ -480,6 +481,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         users_db.wrong_codes.clear()
         users_db.said_lately.clear()
+        users_db.asked_lately.clear()
         super().setUp()
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
@@ -1953,6 +1955,36 @@ class Shared(TinyMuseum, Base):
         self.assertEqual(told(), {1: "hers"})
         users_db.join(self.bob, self.cid)
         self.assertEqual(told(), {1: "his"})  # the latest
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("UPDATE collections SET public = 1")
+        self.assertIsNone(users_db.collection(self.cid, None)["voices"][1]["display_name"])  # outside: a voice, no name
+        users_db.block(self.carol, "bob", True)
+        self.assertEqual([v["title"] for v in users_db.collection(self.cid, self.carol)["voices"].values()], ["hers"])
+
+    def test_no_is_no(self):
+        users_db.invite(self.alice, self.cid, "bob")
+        self.assertRefused(409, users_db.invite, self.alice, self.cid, "bob")
+        self.assertRefused(404, users_db.report, self.carol, "collection", self.cid, "rude")  # private: it doesn't exist for her
+        users_db.report(self.bob, "collection", self.cid, "rude")
+        self.assertIn("Trip", users_db.reports()[0]["words"])
+        users_db.leave(self.bob, self.cid)
+        self.assertRefused(409, users_db.invite, self.alice, self.cid, "bob")
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("UPDATE refusals SET said = datetime('now', '-31 days')")
+        users_db.invite(self.alice, self.cid, "bob")
+        users_db.asked_lately[self.alice] = [time.time()] * 20
+        self.assertRefused(429, users_db.invite, self.alice, self.cid, "carol")
+
+    def test_undo_gives_it_back_to_who_saved_it(self):
+        users_db.invite(self.alice, self.cid, "bob")
+        users_db.join(self.bob, self.cid)
+        users_db.add_art(self.bob, self.cid, 2)
+        self.assertEqual((users_db.me(self.bob)["not_yours"], users_db.me(self.alice)["not_yours"]), ([f"1/{self.cid}"], []))
+        users_db.remove_art(self.alice, self.cid, 2)
+        users_db.add_art(self.alice, self.cid, 2, 1, "bob")
+        users_db.remove_art(self.bob, self.cid, 2)
+        users_db.add_art(self.alice, self.cid, 3, 1, "carol")  # not in it: hers
+        self.assertEqual([i["by"] for i in users_db.collection(self.cid, self.alice)["items"]], [None, None])
 
     def test_everyone_sees_how_many_never_who(self):
         users_db.invite(self.alice, self.cid, "bob")
@@ -1987,6 +2019,63 @@ class Shared(TinyMuseum, Base):
             self.assertRefused(403, users_db.invite, self.alice, self.cid, "carol")
 
 
+class Comfort(TinyMuseum, Base):
+    def test_a_zip_with_your_files(self):
+        users_db.set_avatar(self.alice, PNG)
+        cid = users_db.create_collection(self.alice, "Mine", "", False)
+        users_db.add_pic(self.alice, cid, PNG)
+        (users_db.UPLOADS / ("a" * 32 + ".mp3")).write_bytes(b"sound")
+        with contextlib.closing(users_db.connect()) as con, con:
+            for name in ("a", "b"):  # b: its file is gone
+                con.execute("INSERT INTO shelf (user_id, kind, title, maker, link, note, public, file) VALUES (?, 'recording', 'Rain', '', '', '', 0, ?)", (self.alice, name * 32 + ".mp3"))
+        users_db.add_pic(self.bob, users_db.create_collection(self.bob, "His", "", True), PNG)
+        r = FakeRequest("/api/export")
+        r.answer(lambda u, _: r.get(u, self.alice))
+        head, _, body = r.wfile.getvalue().partition(b"\r\n\r\n")
+        self.assertIn(b"Content-Length: %d" % len(body), head)
+        with zipfile.ZipFile(io.BytesIO(body)) as pack:
+            self.assertIsNone(pack.testzip())
+            names = pack.namelist()
+            data = json.loads(pack.read("bleu-museum-alice.json"))
+            self.assertEqual(pack.read(f"recordings/{'a' * 32}.mp3"), b"sound")
+        self.assertEqual(sorted(n.split("/")[0] for n in names), ["bleu-museum-alice.json", "pictures", "pictures", "recordings"])
+        self.assertIn("pictures/" + data["profile"]["avatar"], names)
+        self.assertEqual((server.exporting, len(list(users_db.UPLOADS.glob("tmp*")))), (set(), 0))
+
+    def test_the_museum_wakes_up(self):
+        self.build(*({"Object ID": n, "Title": f"Work {n}", "Is Highlight": str(n < 4)} for n in range(1, 6)))
+        users_db.add_comment(self.bob, "Hello", art_id=1)
+        users_db.add_poem(self.alice, "Hush", "x", False, 2)
+        users_db.add_poem(self.alice, "Sea", "x", True, 3)
+        users_db.add_poem(self.alice, "Sea", "x", True, 5)
+        self.assertEqual([w[0] for w in server.awake(None)["works"]], [1, 2, 3])
+        self.assertEqual((server.awake(None)["awake"], server.awake(None)["yours"], server.awake(self.alice)["yours"]), ([1, 3], [], [3]))
+
+
+class OnTheWall(TinyMuseum, Base):
+    def test_a_song_knows_its_work(self):
+        self.build({"Object ID": 1, "Title": "Wave"})
+        users_db.add_thing(self.bob, "song", "La mer", "", "", "", 1, "", True)
+        users_db.add_thing(self.bob, "book", "Alone", "", "", "", None, "", True)
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("INSERT INTO shelf (user_id, kind, title, maker, link, note, public, file) VALUES (?, 'recording', 'Rain', '', '', '', 1, 'a.mp3')", (self.bob,))
+        made = {m["title"]: (m["about"], m["file"]) for m in server.feed({}, None)["made"]}
+        self.assertEqual(made, {"La mer": (1, None), "Alone": (None, None), "Rain": (None, "a.mp3")})
+
+    def test_hang_a_poem(self):
+        self.build({"Object ID": 1, "Title": "Frog pendant"}, {"Object ID": 2, "Title": "Landscape", "Tags": "Seas|Ships"}, {"Object ID": 3, "Title": "The sea"},
+                   {"Object ID": 4, "Title": "Masterpiece", "Is Highlight": "True"})
+        poem = users_db.add_poem(self.alice, "Pond", "Les grenouilles\n\nLa mer!\nthe and of\nThe sea", False)
+        hung = server.hang(users_db.poem(poem, self.alice))
+        self.assertEqual([(line["text"], [w["id"] for w in line["works"]]) for line in hung["lines"]],
+                         [("Les grenouilles", [1]), ("La mer!", [2]), ("the and of", [4]), ("The sea", [])])
+        r = FakeRequest(f"/api/poems/{poem}/hang")
+        r.answer(lambda u, _: r.get(u, self.bob))
+        self.assertEqual(r.status(), 404)  # private
+        long = users_db.add_poem(self.alice, "Long", "\n".join(["frog"] * 50))
+        self.assertEqual(len(server.hang(users_db.poem(long, None))["lines"]), server.MAX_HUNG)
+
+
 class Turns(Base):
     def test_go_on_from_a_haiku(self):
         carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
@@ -2011,11 +2100,30 @@ class Turns(Base):
         self.assertRefused(404, users_db.delete_turn, carol, first)
         users_db.report(carol, "turn", first, "rude")
         users_db.settle("turn", first, True)
-        self.assertEqual((len(users_db.poem(poem, None)["turns"]), users_db.reports()), (3, []))
+        self.assertEqual(([(t["body"], t["username"]) for t in users_db.poem(poem, None)["turns"]][:2], users_db.reports()), ([("", ""), ("a line\na line\na line", "alice")], []))
         users_db.block(self.alice, "bob", True)
         self.assertEqual([t["username"] for t in users_db.poem(poem, self.alice)["turns"]], ["alice", "carol"])
         self.assertRefused(403, turn, self.bob, 2)
         self.assertEqual(len(users_db.export_data(carol)["lines_after_a_haiku"]), 1)
+
+    def test_two_at_once_and_a_haiku_that_stays(self):
+        poem = users_db.add_poem(self.alice, "Pond", "a\nb\nc", True, None, "haiku")
+        first = users_db.add_turn(self.bob, poem, "x\ny", 0)
+        carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        self.assertRefused(409, users_db.add_turn, carol, poem, "x\ny", 0)  # she hadn't seen bob's
+        second = users_db.add_turn(carol, poem, "x\ny\nz", first)
+        self.assertRefused(409, users_db.edit_poem, self.alice, poem, "Pond", "other\nb\nc", True, None, "haiku")
+        self.assertRefused(409, users_db.edit_poem, self.alice, poem, "Pond", "a\nb\nc", True, None, "free")
+        users_db.edit_poem(self.alice, poem, "Lake", "a\nb\nc", True, None, "haiku")
+        users_db.delete_turn(self.bob, first)
+        self.assertRefused(404, users_db.delete_turn, self.bob, first)
+        self.assertEqual(users_db.poem(poem, self.bob)["next_lines"], 2)  # carol's 3 lines come before
+        users_db.delete_turn(carol, second)
+        self.assertEqual((users_db.poem(poem, self.bob)["turns"], users_db.poem(poem, self.bob)["next_lines"]), ([], 2))
+        for _ in range(28):
+            users_db.delete_turn(self.bob, users_db.add_turn(self.bob, poem, "x\ny"))
+        users_db.add_turn(self.bob, poem, "x\ny")
+        self.assertRefused(429, users_db.add_turn, self.bob, users_db.add_poem(self.alice, "Two", "a\nb\nc", True, None, "haiku"), "x\ny")
 
     def test_only_a_public_haiku(self):
         for public, kind in ((False, "haiku"), (True, "free")):
@@ -2320,7 +2428,7 @@ class Collections(Base):
         users_db.add_art(self.alice, b, 7)
         mine = users_db.me(self.alice)
         self.assertEqual(sorted(mine["saved"]["7"]), [a, b])
-        self.assertEqual({"username", "display_name", "bio", "avatar", "mfa", "collections", "artists", "saved", "blocked", "news", "on_wall"}, set(mine))
+        self.assertEqual({"username", "display_name", "bio", "avatar", "mfa", "collections", "artists", "saved", "not_yours", "blocked", "news", "on_wall"}, set(mine))
 
     def order_of(self, cid):
         return [f'{i["type"]}:{i.get("art_id") or i["id"]}' for i in users_db.collection(cid, self.alice)["items"]]

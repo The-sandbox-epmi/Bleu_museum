@@ -7,3 +7,4 @@ Read before each task. One line each: date, what happened, cause, **rule**. 20 l
 - 2026-12-29: Escape closed the whole profile and lost the typed text. **Try each form with Escape, with and without text in it.**
 - 2026-12-31: agents answered "no change" for hours, because a goal had no end. **Every goal gets a finish line. Nothing left to do: stop.**
 - 2026-12-31: a new poem was in "For you" but not on the main wall, where the owner was looking. **Ask or check which page the owner means, and test from the page the site opens on.**
+- 2026-12-31: a browser test failed one time in three: closing a window goes Back a moment later, and that closed the next one. **After closing a window in `tests/page.js`, wait for `location.hash === ''` too.**

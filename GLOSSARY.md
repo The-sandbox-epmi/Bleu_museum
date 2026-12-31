@@ -90,6 +90,9 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | Shared collection | Collection partagée | A collection its owner fills with people they invited, 20 at most. | `members`, `invite()`, `join()`, `leave()` in `users_db.py` |
 | The visit | La visite | Play on a collection: the slideshow with what its people recorded about each work. | `voices` in `collection()`, `tell()` in `actions/app.js` |
 | Your turn | À vous | 2 or 3 lines by someone else after a public haiku, 5 turns with the first. | `turns`, `add_turn()` in `users_db.py` |
+| Hang it | Exposer | A poem on the walls: a work for each of its lines, and a walk through them. | `hang()` in `server.py`, `showHung()` in `actions/app.js` |
+| The museum wakes up | Le musée se réveille | The highlights as squares; awake = someone here said something about it, for everyone to see. | `awake()` in `server.py`, `showAwake()` in `actions/app.js` |
+| Dark colors | Couleurs sombres | The site at night. | `html.dark`, `actions/night.js` |
 | Recently opened | Vues récemment | The last 12 works you looked at in the viewer; only you see them. | `recent_views()` in `users_db.py`, `views.seen` |
 | Reset my feed | Réinitialiser mon fil | Forgets what you opened and hid; your collections and favorite artists stay. | `reset_feed()` in `users_db.py` |
 | Shuffle | Mélanger | Puts the works in a new random order. | `seed` in `actions/app.js` |

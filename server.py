@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+import zipfile
 import urllib.error
 import urllib.request
 from array import array
@@ -66,6 +67,7 @@ API = "https://collectionapi.metmuseum.org/public/collection/v1/objects/{}"
 FILES = {
     "/": ("index.html", "text/html"),
     "/style.css": ("style.css", "text/css"),
+    "/night.js": ("actions/night.js", "text/javascript"),
     "/french.js": ("actions/french.js", "text/javascript"),
     "/app.js": ("actions/app.js", "text/javascript"),
     "/zoom.js": ("actions/zoom.js", "text/javascript"),
@@ -613,6 +615,35 @@ def poem_view(p, kind):
     return {**out, "items": with_poems(out["items"][start:start + PAGE], kind, list(match))}
 
 
+# words that say nothing about a picture
+EMPTY_WORDS = set("""the and for with from into onto over under this that these those there here then than when where what who whom whose which while
+    not nor but yet are was were been being have has had does did done will would shall should can could may might must our your his her its their them they
+    she him you all any some each every only just very too also how why out off one two upon again still never ever more most much many such own same other
+    like let say says said come comes came goes went gone get got make made nothing something everything someone again away back down
+    les des une est sont etait dans pour par sur sous avec sans mais donc car que qui quoi dont ses son mes mon tes ton leur leurs nos notre vos votre
+    cette ces cet elle elles ils nous vous lui moi toi soi pas plus tout tous toute toutes rien comme quand encore jamais toujours fait faire dit dire etre
+    avoir ont avait aux chez vers entre puis alors ici bien peu tres meme autre autres deux""".split())
+MAX_HUNG = 8  # lines of a poem that get a work
+
+
+def hang(poem):
+    """Each line of a poem with the works that answer its words, the best first: a small exhibition."""
+    lines, used = [], set()
+    for n, line in enumerate([x.strip() for x in poem["body"].split("\n") if x.strip()][:MAX_HUNG]):
+        words = [w for w in WORD.findall(plain(line)) if len(w) > 2 and w not in EMPTY_WORDS][:MAX_WORDS]
+        terms = {form for w in words for term in in_english(w) or [w, singular(w)] if term for form in (term, term + "s")}
+        found = []
+        for column in ("tags", "title") if terms else ():  # what's in the picture, then what it's called
+            if not found:
+                found = search({"hl": ["0"]}, f"{column} : (" + " OR ".join(map(phrase, sorted(terms))) + ")", limit=12)["items"]
+        # words the museum doesn't know: a masterpiece, always the same one
+        found = [w for w in found if w["id"] not in used] or search({"hl": ["1"], "seed": [str(poem["id"] * 7 + n + 1)]}, limit=12)["items"]
+        works = [w for w in found if w["id"] not in used][:6]
+        used.update(w["id"] for w in works[:1])
+        lines.append({"text": line, "works": works})
+    return {**{key: poem[key] for key in ("id", "title", "public", "username", "display_name")}, "lines": lines}
+
+
 def with_poems(works, kind="", first=()):
     """Each work someone wrote about, with its newest public poem (its start; one of `first` goes before) and how many there are."""
     about = users_db.poems_about([w["id"] for w in works], kind=kind, first=first)
@@ -796,6 +827,17 @@ def never_answered():
     return {**found[0], "first": users_db.first_answer(chosen, day)} if found else None
 
 
+def awake(uid):
+    """The highlights, department by department, and which ones someone here answered: the museum wakes up."""
+    with closing(connect()) as con:
+        works = con.execute("SELECT id, title, department FROM art WHERE highlight = 1 ORDER BY department, id").fetchall()
+    ids = {w["id"] for w in works}
+    return {"works": [list(w) for w in works], "awake": sorted(users_db.answered() & ids), "yours": sorted(users_db.answered(uid) & ids) if uid else []}
+
+
+exporting, exporting_lock = set(), threading.Lock()  # who is downloading their data now
+
+
 def following_feed(p, uid):
     """What the people you follow made, the newest first. "items" and "made" like feed()."""
     pool = made_that_fits(p, uid, follower=uid) if uid else []
@@ -974,7 +1016,7 @@ class Handler(BaseHTTPRequestHandler):
         if size is None:
             body, size = io.BytesIO(body), len(body)
         self.send_response(code)
-        self.send_header("Content-Type", kind if kind.startswith(("image/", "audio/", "font/")) else kind + "; charset=utf-8")
+        self.send_header("Content-Type", kind if kind.startswith(("image/", "audio/", "font/", "application/zip")) else kind + "; charset=utf-8")
         self.send_header("Content-Length", str(size))
         if kind == "application/json":
             self.send_header("Cache-Control", "no-store")  # answers can hold private data
@@ -1041,6 +1083,25 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         else:
             self.send(200, body, kind, [("ETag", tag), ("Cache-Control", "no-cache"), *headers])
+
+    def send_export(self, uid, name):
+        """Everything of yours in one zip: the JSON, and the files it names."""
+        with exporting_lock:
+            if uid in exporting:  # each one can take 700 MB of disk while it's sent
+                raise users_db.Bad(429, "Your data is already on its way")
+            exporting.add(uid)
+        try:
+            with tempfile.TemporaryFile(dir=users_db.UPLOADS) as box:  # on the disk: /tmp may be in memory
+                with zipfile.ZipFile(box, "w") as pack:
+                    pack.writestr(f"bleu-museum-{name}.json", json.dumps(users_db.export_data(uid), indent=1, ensure_ascii=False), zipfile.ZIP_DEFLATED)
+                    for inside, file in users_db.files_to_export(uid):
+                        with suppress(FileNotFoundError):  # deleted meanwhile
+                            pack.write(file, inside)  # not pressed: a JPEG or an MP3 is already
+                size = box.tell()
+                box.seek(0)
+                self.send(200, box, "application/zip", [("Content-Disposition", f'attachment; filename="bleu-museum-{name}.zip"')], size)
+        finally:
+            exporting.discard(uid)
 
     def send_sound(self, file, kind):
         """A recording, or the piece the player asks for ("Range: bytes=1000-"): Safari plays nothing without it,
@@ -1201,9 +1262,10 @@ class Handler(BaseHTTPRequestHandler):
             name = users_db.username_of(uid)
             if self.command == "GET":  # a HEAD gets no data
                 users_db.audit("data_exported", name, self.client_address[0])  # a stolen session's first move, too
-            self.send(200, json.dumps(users_db.export_data(uid), indent=1).encode(),
-                      headers=[("Content-Disposition", f'attachment; filename="bleu-museum-{name}.json"')])
+            self.send_export(uid, name)
             return SENT
+        if u.path == "/api/awake":
+            return awake(uid)
         if m := re.fullmatch(r"/api/profile/(\w{3,20})", u.path):
             out = users_db.profile(m[1], uid)
             out["artists"] = [artist_card(name) for name in out["artists"]]
@@ -1216,6 +1278,8 @@ class Handler(BaseHTTPRequestHandler):
                 titles = {w["id"]: w["title"] for w in arts(list({n["art_id"] for n in out["news"] if n.get("art_id")}))}
                 out["news"] = [{**n, "title": n.get("title") or titles.get(n.get("art_id"))} for n in out["news"]]
             return out
+        if m := re.fullmatch(r"/api/poems/(\d{1,9})/hang", u.path):
+            return hang(users_db.poem(int(m[1]), uid))
         if m := re.fullmatch(r"/api/work/(\d{1,9})/poems", u.path):  # everyone's public ones, the newest first, 20 at a time
             return users_db.poems_about([int(m[1])], 20, param(parse_qs(u.query), "kind"), uid, before=num(parse_qs(u.query), "before")).get(int(m[1]), {"poems": [], "count": 0})
         if m := re.fullmatch(r"/api/work/(\d{1,9})/shelf", u.path):
@@ -1453,7 +1517,8 @@ class Handler(BaseHTTPRequestHandler):
                 about = {"art_id": art_id_of({"art_id": int(m[2])})} if m[1] == "work" else {"poem_id": int(m[2])}
                 return {"id": users_db.add_comment(uid, form().get("body"), **about)}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/turns", u.path):
-                return {"id": users_db.add_turn(uid, int(m[1]), form().get("body"))}
+                f = form()
+                return {"id": users_db.add_turn(uid, int(m[1]), f.get("body"), f.get("after"))}
             if m := re.fullmatch(r"/api/turns/(\d{1,9})/delete", u.path):
                 users_db.delete_turn(uid, int(m[1]))
                 return {"ok": True}
@@ -1495,7 +1560,7 @@ class Handler(BaseHTTPRequestHandler):
                     f = form()
                     art_id = art_id_of(f)
                     if action == "art":
-                        users_db.add_art(uid, cid, art_id, f.get("position"))
+                        users_db.add_art(uid, cid, art_id, f.get("position"), f.get("by"))
                     else:
                         users_db.remove_art(uid, cid, art_id)
                 return {"ok": True}

@@ -14,17 +14,12 @@ Done = its "Done when" is true, tested and committed. Then delete its line: `git
 ### Code and docs
 
 ## Ideas (not decided)
+- **Five voices** (M): each person who goes on from a haiku can also record their own lines, and Listen on the finished poem plays them one after the other, in their real voices. People would love it because a poem by five strangers becomes something they hear together, in front of the work it's about. Smallest version: a "Record it" (an MP3 or M4A, as today) next to your own lines; the computer reads those of the others.
 - HTTPS for the site.
 - Backups on another computer.
 - Start the site by itself after a restart.
 - Pictures of the site in the README.
-- Dark mode (today: only "Lights off" around one work).
-- Play a recording from its card on the wall.
-- A song tied to a work shows that work's picture on the wall.
-- "Download my data" with your pictures and recordings in it: today only their file names.
 - Smaller Met pictures kept here: the first 14 of the wall weigh 2 MB. It needs a picture tool that Python doesn't have.
-- **Hang my poem** (M): press a button on a poem, and each line gets a work from the museum that answers its words: the poem becomes a small exhibition you walk through, line by line, while Listen reads it. People would love it because the 260,000 works answer *them*, not the other way round. Smallest version: a haiku, 3 lines, 3 works found with the search and French words we have, and "Another one" under each picture.
-- **The museum wakes up** (M): one page with the 1,559 highlights as tiny squares, grey while nobody has answered them, in color once someone did; press a grey one to be the first. People would love seeing a whole museum light up because of them and their friends, and the work of the day would leave a mark after midnight. Smallest version: one color per department, no pictures (nothing asked to the Met), "12 of 1,559 awake", and your own in gold.
 
 ## Done
 - **The feed, at least 1 in 6 made by people:** see `git log`, "Feed: at least 1 in 6".

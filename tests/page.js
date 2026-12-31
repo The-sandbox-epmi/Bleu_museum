@@ -409,7 +409,7 @@ async function play() {
   await until('and "Read it all"', () => [...$('work-poems').querySelectorAll('button')].some(button => button.textContent === 'Read it all'));
   check('it says it goes on', $('work-poems').querySelector('.verses').textContent.endsWith('…'));
   $('close').click();
-  await until('the viewer is closed again', () => !$('viewer').open && !loading);
+  await until('the viewer is closed again', () => !$('viewer').open && !loading && document.title === 'Bleu Museum');  // the title: its close event came. Late, it would undo the profile's
   location.hash = '#user/' + visit;
   const longCard = () => [...$('account-body').querySelectorAll('details.poem')].find(card => card.textContent.includes('Long'));
   await until('the story is on the profile, cut', () => longCard() && !longCard().textContent.includes('END'));
@@ -926,15 +926,68 @@ async function play() {
   await post(`/api/comments/${(await getJSON(`/api/poems/${spoken}/comments`)).comments[0].id}/delete`);
   await showPoem(Number(spoken));
   await until('one left', () => $('account-body').querySelectorAll('.poem-comments .comments li').length === 1);
+  // the visit with voices: hear it, pause, go on, and a line that hangs doesn't stop it
+  $('account').close();
+  await until('the wall, before the visit', () => !$('account').open && document.title === 'Bleu Museum' && location.hash === '' && !loading);
+  const icon = Promise.resolve({ small: '/icon.png', large: '/icon.png', extra: [] });  // one of the test's works has no picture
+  const voiceFile = `line-voice-${visit}.mp3`;
+  viewing = [{ ...works[0], images: icon, voice: { file: voiceFile, display_name: 'Bob' } }, { ...works[1], images: icon, gone: false }];
+  const teller = $('voice');  // the site's <audio>
+  teller.muted = true;  // Firefox and Safari: a script may only play a muted sound. The page turns the sound on: not here
+  Object.defineProperty(teller, 'muted', { configurable: true, get: () => false, set() {} });
+  VOICE_PATIENCE = 3;
+  await fetch(`/line?voice-${visit}.mp3=good`);
+  openWork(0);
+  startSlideshow();
+  await until('Bob is heard', () => !teller.paused && !teller.muted && teller.currentTime > .3 && $('told-by').textContent === 'Bob tells you about it');
+  $('play').click();
+  check('pause stops him', teller.paused && $('told-by').hidden);
+  const bobAt = teller.currentTime;
+  $('play').click();
+  await until('he goes on from there', () => !teller.paused && teller.currentTime > bobAt);
+  check('not from the start, nor the next work', teller.currentTime < bobAt + 5 && current === 0);
+  $('listen').hidden || $('listen').click();
+  check('Listen stops him', $('listen').hidden || teller.paused && $('told-by').hidden);
+  hush();
+  closeViewer();
+  await until('the visit is over', () => !$('viewer').open && teller.paused && document.title === 'Bleu Museum' && location.hash === '');
+  await fetch(`/line?voice2-${visit}.mp3=silent`);
+  viewing = [{ ...works[0], images: icon, voice: { file: `line-voice2-${visit}.mp3`, display_name: null } }, { ...works[1], images: icon, gone: false }];
+  openWork(0);
+  startSlideshow();
+  await until('a silent line: the next work', () => current === 1);
+  closeViewer();
+  await until('closed after the visit', () => !$('viewer').open && document.title === 'Bleu Museum' && location.hash === '');
+  delete teller.muted;
+  // night, then day again
+  $('night').click();
+  check('dark letters turn light', isNight() && getComputedStyle(document.body).color === 'rgb(242, 242, 244)');
+  $('night').click();
+  check('and back', !isNight() && kept('night') === null);
   // they answer the work of the day: its card knows it without a reload
   await post('/api/work/8/comments', { body: 'A helmet for a day' });
   await refreshDay();
   check('who was first', !$('grid').querySelector('.day') || $('grid').querySelector('.day .reason').textContent.endsWith('was the first here to answer it'));
+  await showAwake();
+  const squares = [...$('account-body').querySelectorAll('.squares button')];
+  check('a square for each highlight', squares.length === 5);
+  squares.find(square => square.title === 'Vase').click();
+  await until('its work', () => $('viewer').open && $('work-title').textContent === 'Vase');
+  await post('/api/work/3/comments', { body: 'Wake up' });
+  closeViewer();
+  await until('it is awake', () => location.hash === '#awake' && $('account-body').querySelector('.squares .yours')?.title === 'Vase');
   // they go on from the writer's haiku
   await fetch('/api/logout', { method: 'POST' });
   await post('/api/login', { username: visit, password: 'another pass phrase' });
   await refreshMe();
   const pond = (await post('/api/poems', { title: 'Pond', body: 'An old pond\nA frog\nSplash', kind: 'haiku', public: true })).id;
+  await showPoem(pond);
+  [...$('account-body').querySelectorAll('.poem-tools button')].find(button => button.textContent === 'Hang it').click();
+  await until('the poem is on the walls', () => location.hash === '#hang/' + pond && $('account-body').querySelectorAll('.hung-picture img[src]').length === 3);
+  $('account-body').querySelector('.hung .poem-tools button').click();
+  await until('its first line is under a work', () => !$('told-by').hidden && $('told-by').textContent === 'An old pond');
+  closeViewer();
+  await until('back on its page', () => !$('viewer').open && location.hash === '#hang/' + pond);
   await showPoem(pond);
   check('not after yourself', !$('account-body').querySelector('.turns'));
   await fetch('/api/logout', { method: 'POST' });

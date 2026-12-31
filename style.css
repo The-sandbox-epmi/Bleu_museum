@@ -1551,6 +1551,7 @@ button.quiet.row:active {
 
   #filter-bar button {
     flex: none;
+    padding-inline: 11px;  /* a piece of the fourth one shows on a phone: there is more */
   }
 
   #more-filters[aria-expanded=true] {
@@ -2827,6 +2828,86 @@ button.follow.on:hover {
   text-align: left;
 }
 
+.profile-foot {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 40px;
+}
+
+#account .report-form.stack, #viewer .report-form.stack {
+  flex-basis: 100%;
+  max-width: 420px;
+  margin: 8px 0;
+  text-align: start;
+}
+
+/* what people say: a face, a name, their words */
+.comments {
+  display: grid;
+  gap: 16px;
+  margin: 12px 0;
+  padding: 0;
+  list-style: none;
+}
+
+.comments:empty {
+  display: none;
+}
+
+.comments li {
+  display: flex;
+  gap: 10px;
+}
+
+.comments .avatar {
+  width: 36px;
+  height: 36px;
+  box-shadow: none;
+  cursor: pointer;
+}
+
+.comments li > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.comments p {
+  margin: 2px 0;
+  color: var(--text);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.comments li > div > .quiet {
+  min-height: 24px;
+  padding: 0;
+  font-weight: 600;
+}
+
+.comments .soft {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  font-size: .8125rem;
+}
+
+.comments .soft .quiet {
+  min-height: 32px;
+  padding: 0 4px;
+  font-size: inherit;
+}
+
+.poem-comments {
+  margin-top: 32px;
+}
+
+.comment-form.stack {
+  margin: 12px 0 0;
+}
+
 /* a bio keeps the line breaks you typed */
 .bio {
   white-space: pre-line;
@@ -3964,7 +4045,7 @@ details.poem {
   #account-home, #account::after,
   header, #skip, #message, #zoom-buttons, #work-actions, #work-details summary, #work-poems > button, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, #add-menu, .star, .player,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
-  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, #account .back, .hint, #account-close {
+  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, .profile-foot, .comment-form, .comments .soft .quiet, .comments + .more, #account .back, .hint, #account-close {
     display: none !important;
   }
 

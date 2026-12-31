@@ -1650,6 +1650,17 @@ class Following(TinyMuseum, Base):
         self.assertEqual(wall(self.bob)["total"], 0)  # following isn't mutual
         self.assertTrue(mine)
 
+    def test_two_friends_about_the_same_work(self):
+        self.build({"Object ID": 1, "Title": "Wave"})
+        carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        for uid, title in ((self.bob, "First"), (carol, "Second"), (self.bob, "Third")):
+            users_db.add_poem(uid, title, "The sea", True, 1)
+        for name in ("bob", "carol"):
+            users_db.follow(self.alice, name, True)
+        out = server.following_feed({"sort": ["following"]}, self.alice)
+        self.assertEqual((out["total"], [w["poem"]["title"] for w in out["items"]], [m["title"] for m in out["made"]]), (3, ["Third"], ["Second", "First"]))
+        self.assertEqual(out["made"][1]["text"], "The sea")
+
     def test_everyone_sees_how_many_never_who(self):
         users_db.follow(self.alice, "bob", True)
         seen = users_db.profile("bob", self.bob)
@@ -1684,6 +1695,113 @@ class Following(TinyMuseum, Base):
         self.assertEqual([p["why"] for p in users_db.people_for(self.bob)], ["artist"])
         users_db.follow(self.alice, "bob", True)
         self.assertEqual(users_db.people_for(self.alice), [])
+
+
+class Comments(TinyMuseum, Base):
+    def test_who_sees_and_deletes_them(self):
+        poem = users_db.add_poem(self.alice, "Sea", "Blue")
+        carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        first = users_db.add_comment(self.bob, " Nice\n", poem_id=poem)
+        said = lambda viewer, **how: users_db.comments(viewer, poem_id=poem, **how)
+        self.assertEqual([(c["body"], c["username"], c["deletable"]) for c in said(None)["comments"]], [("Nice", "bob", False)])
+        self.assertNotIn("user_id", said(None)["comments"][0])
+        self.assertEqual([said(who)["comments"][0]["deletable"] for who in (self.alice, self.bob, carol)], [True, True, False])
+        self.assertRefused(404, users_db.delete_comment, carol, first)
+        users_db.edit_poem(self.alice, poem, "Sea", "Blue", False, None)  # private now: so is what was said
+        self.assertRefused(404, said, self.bob)
+        self.assertRefused(404, users_db.add_comment, self.bob, "Hello?", poem)
+        self.assertEqual(said(self.alice)["count"], 1)
+        users_db.delete_comment(self.alice, first)
+        self.assertEqual(said(self.alice), {"count": 0, "comments": []})
+        for bad in ("", " ", "x" * 1001, None):
+            self.assertRefused(400, users_db.add_comment, self.alice, bad, poem)
+
+    def test_in_order_a_page_at_a_time(self):
+        self.build({"Object ID": 1, "Title": "Wave"})
+        ids = [users_db.add_comment(self.bob, str(n), art_id=1) for n in range(25)]
+        last = users_db.comments(None, art_id=1)
+        self.assertEqual(([c["id"] for c in last["comments"]], last["count"]), (ids[5:], 25))
+        before = users_db.comments(None, art_id=1, before=ids[5])
+        self.assertEqual(([c["id"] for c in before["comments"]], before["count"]), (ids[:5], 5))
+        for _ in range(5):
+            users_db.add_comment(self.bob, "more", art_id=1)
+        self.assertRefused(429, users_db.add_comment, self.bob, "too fast", None, 1)
+        self.assertEqual(len(users_db.export_data(self.bob)["comments"]), 30)
+        site, token = self.serve(), users_db.login("alice", "alicepassword")
+        def ask(method, path, form=None):
+            with contextlib.closing(http.client.HTTPConnection("localhost", site.server_port, timeout=10)) as con:
+                con.request(method, path, json.dumps(form) if form else None, {"Cookie": "sid=" + token})
+                r = con.getresponse()
+                return r.status, json.loads(r.read())
+        self.assertEqual(len(ask("GET", "/api/work/1/comments?last=3")[1]["comments"]), 3)
+        self.assertEqual(ask("POST", "/api/work/2/comments", {"body": "Hi"})[0], 400)  # no such work
+        status, new = ask("POST", "/api/work/1/comments", {"body": "Hi"})
+        self.assertEqual((status, ask("POST", f"/api/comments/{ids[0]}/delete", {})[0], ask("POST", f"/api/comments/{new['id']}/delete", {})[0]), (200, 404, 200))
+
+
+class Blocking(Base):
+    def test_neither_hears_the_other(self):
+        poem = users_db.add_poem(self.alice, "Sea", "Blue", True, 1)
+        his = users_db.add_poem(self.bob, "Hill", "Green", True, 1)
+        users_db.add_thing(self.bob, "song", "La mer", "", "", "", 1, "", True)
+        users_db.add_comment(self.bob, "Rude", poem_id=poem)
+        users_db.follow(self.bob, "alice", True)
+        users_db.follow(self.alice, "bob", True)
+        users_db.block(self.alice, "BOB", True)
+        users_db.block(self.alice, "bob", True)
+        self.assertEqual(users_db.profile("alice", None)["followers"], 0)
+        self.assertEqual(users_db.profile("bob", None)["followers"], 0)
+        for one, other in ((self.alice, "bob"), (self.bob, "alice")):
+            self.assertRefused(403, users_db.follow, one, other, True)
+            self.assertEqual(users_db.people_for(one), [])
+            self.assertEqual([p["username"] for p in server.people("bob", one) + server.people("alice", one) if p["username"] == other], [])
+        self.assertRefused(403, users_db.add_comment, self.bob, "Again", poem)
+        self.assertRefused(403, users_db.like_poem, self.bob, poem, True)
+        self.assertRefused(403, users_db.add_comment, self.alice, "And you", his)
+        self.assertEqual(users_db.comments(self.alice, poem_id=poem), {"count": 0, "comments": []})
+        self.assertEqual(users_db.comments(None, poem_id=poem)["count"], 1)  # only between the two
+        self.assertEqual([p["username"] for p in users_db.poems_about([1], 20, viewer=self.alice)[1]["poems"]], ["alice"])
+        self.assertEqual(users_db.things_about(1, [], self.alice), [])
+        self.assertEqual((users_db.me(self.alice)["blocked"], users_db.me(self.bob)["blocked"]), (["bob"], []))  # he isn't told
+        self.assertEqual((users_db.profile("bob", self.alice)["blocked"], users_db.profile("alice", self.bob)["blocked"]), (True, False))
+        self.assertEqual(users_db.export_data(self.alice)["people_you_blocked"][0]["username"], "bob")
+        self.assertRefused(400, users_db.block, self.alice, "alice", True)
+        users_db.block(self.alice, "bob", False)
+        self.assertEqual(users_db.comments(self.alice, poem_id=poem)["count"], 1)
+        self.assertEqual(users_db.follow(self.bob, "alice", True), 1)
+
+
+class Reports(Base):
+    def test_from_the_page_to_the_console(self):
+        def ask(form, uid):
+            r = FakeRequest("/api/report", "POST", json.dumps(form).encode())
+            r.answer(lambda u, _: r.post(u, uid))
+            return r.status()
+        poem, secret = users_db.add_poem(self.bob, "Sea", "Rude\nwords"), users_db.add_poem(self.bob, "Diary", "x", False)
+        said = users_db.add_comment(self.bob, "Buy this", poem_id=poem)
+        self.assertEqual([ask({"kind": "poem", "thing": poem, "reason": "rude"}, self.alice) for _ in range(2)], [200, 200])
+        self.assertEqual(ask({"kind": "account", "thing": "bob", "reason": "spam"}, self.alice), 200)
+        self.assertEqual(json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])["owner"], "bob")
+        users_db.report(self.alice, "comment", said, "spam")
+        self.assertEqual([ask(form, uid) for form, uid in (({"kind": "poem", "thing": secret, "reason": "rude"}, self.alice), ({"kind": "poem", "thing": poem, "reason": "rude"}, self.bob),
+                          ({"kind": "poem", "thing": poem, "reason": "x"}, self.alice), ({"kind": "users", "thing": 1, "reason": "rude"}, self.alice),
+                          ({"kind": ["poem"], "thing": [1], "reason": "rude"}, self.alice))], [404, 404, 400, 400, 400])
+        self.assertEqual({(r["kind"], r["times"], r["by"]) for r in users_db.reports()}, {("poem", 1, "bob"), ("account", 1, "bob"), ("comment", 1, "bob")})
+        self.assertRefused(404, users_db.settle, "poem", secret, False)
+        users_db.settle("comment", said, False)
+        self.assertEqual(users_db.comments(None, poem_id=poem)["count"], 1)  # kept
+        users_db.settle("poem", poem, True)
+        self.assertRefused(404, users_db.poem, poem, self.bob)
+        users_db.set_avatar(self.bob, PNG)
+        users_db.settle("account", self.bob, True)
+        self.assertEqual((users_db.username_of(self.bob), users_db.reports(), list(users_db.UPLOADS.glob("*"))), (None, [], []))
+        self.assertIn('"admin_removed"', users_db.AUDIT_LOG.read_text())
+
+    def test_twenty_a_day(self):
+        ids = [users_db.add_comment(self.bob, "x", art_id=1) for _ in range(21)]
+        for thing in ids[:20]:
+            users_db.report(self.alice, "comment", thing, "spam")
+        self.assertRefused(429, users_db.report, self.alice, "comment", ids[20], "spam")
 
 
 class OnTheProfile(TinyMuseum, Base):
@@ -1786,7 +1904,7 @@ class People(Base):
 
     def test_the_exact_name_comes_first(self):
         names = [(i, f"lina{i}", f"Lina {i}") for i in range(1, 7)] + [(7, "lina", "L.")]
-        with mock.patch.object(users_db, "names", lambda: names), \
+        with mock.patch.object(users_db, "names", lambda viewer=None: names), \
                 mock.patch.object(users_db, "person", lambda uid: uid if uid != 2 else None):  # 2 was just deleted
             self.assertEqual(server.people("Lina"), [7, 1, 3, 4])
         self.assertIsNone(users_db.person(999))
@@ -1917,7 +2035,7 @@ class Collections(Base):
         users_db.add_art(self.alice, b, 7)
         mine = users_db.me(self.alice)
         self.assertEqual(sorted(mine["saved"]["7"]), [a, b])
-        self.assertEqual({"username", "display_name", "bio", "avatar", "mfa", "collections", "artists", "saved"}, set(mine))
+        self.assertEqual({"username", "display_name", "bio", "avatar", "mfa", "collections", "artists", "saved", "blocked"}, set(mine))
 
     def order_of(self, cid):
         return [f'{i["type"]}:{i.get("art_id") or i["id"]}' for i in users_db.collection(cid, self.alice)["items"]]
@@ -2531,6 +2649,12 @@ class Feed(Base):
         self.assertEqual({enter(f"9.9.9.{n}", bad) for n in range(users_db.MAX_CODES)}, {401})  # each time from elsewhere
         self.assertEqual(enter("9.9.9.99", good), 429)  # even the right one
         self.assertEqual(json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])["event"], "login_throttled")
+        for path, spare_works in (("codes", False), ("disable", True)):  # with only her session: the same count
+            fake = FakeRequest("/api/mfa/" + path, "POST", json.dumps({"password": "alicepassword", "code": bad}).encode())
+            fake.answer(lambda u, uid: fake.post(u, self.alice))
+            self.assertEqual((fake.status(), b"recovery code" in fake.wfile.getvalue()), (429, spare_works))
+            last = json.loads(users_db.AUDIT_LOG.read_text().splitlines()[-1])
+            self.assertEqual((last["event"], last["path"]), ("login_throttled", "/api/mfa/" + path))
         self.assertEqual(enter("9.9.9.99", spare[0]), 200)  # she's travelling: a recovery code
         users_db.logout_everywhere(self.alice)
         with contextlib.closing(users_db.connect()) as con, con:

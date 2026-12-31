@@ -348,12 +348,15 @@ def denials_logged(uid, ip, path):
 
 
 @contextmanager
-def refusal_logged(event, name, ip, **extra):
+def refusal_logged(event, name, ip, path, **extra):
     """A wrong password or code inside goes to the audit log: maybe a stolen session, guessing."""
     try:
         yield
-    except users_db.Bad:
-        users_db.audit(event, name, ip, **extra)
+    except users_db.Bad as e:
+        if e.code == 429:  # MAX_CODES
+            users_db.audit("login_throttled", name, ip, path=path)
+        else:
+            users_db.audit(event, name, ip, **extra)
         raise
 
 
@@ -419,7 +422,7 @@ def museum_spelling(name):
     return next((known for known in suggest(name) if plain(known) == plain(name.strip())), name)
 
 
-def people(text):
+def people(text, viewer=None):
     """Up to 5 accounts whose username or name has all these words (each may be half typed), with their public things."""
     typed = WORD.findall(plain(text))[:5]
     if len("".join(typed)) < 2:
@@ -430,7 +433,7 @@ def people(text):
         return all(any(part.startswith(word) for part in parts) for word in typed)
 
     # shortcut: reads every name at each search, fine up to some 10,000 accounts; then an FTS table like met.db's
-    everyone = users_db.names()
+    everyone = users_db.names(viewer)
     found = [uid for uid, *names in everyone if is_meant(*names)]
     exact = {uid for uid, *names in everyone if plain(text).strip() in map(plain, names)}
     found.sort(key=lambda uid: uid not in exact)  # "lina" before lina1, however old their accounts
@@ -780,6 +783,11 @@ def following_feed(p, uid):
     """What the people you follow made, the newest first. "items" and "made" like feed()."""
     pool = made_that_fits(p, uid, follower=uid) if uid else []
     start = max(0, num(p, "offset"))
+    seen = set()
+    for m in pool:  # a work is there once, by the newest poem about it: the others come as poems alone
+        if m["art_id"] in seen:
+            m["art_id"] = None
+        seen.add(m["art_id"])
     here = pool[start:start + PAGE]
     items, made = side_by_side(with_works(here, whole=param(p, "q").strip()))
     for w in items:
@@ -1147,7 +1155,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/suggest":
             return suggest(param(parse_qs(u.query), "q")[:60])
         if u.path == "/api/people":
-            return people(param(parse_qs(u.query), "q")[:60])
+            return people(param(parse_qs(u.query), "q")[:60], uid)
         if u.path == "/api/departments":
             return departments()
         if m := re.fullmatch(r"/api/work/(\d{1,9})", u.path):
@@ -1188,6 +1196,8 @@ class Handler(BaseHTTPRequestHandler):
         if m := re.fullmatch(r"/api/work/(\d{1,9})/shelf", u.path):
             work = arts([int(m[1])])
             return users_db.things_about(int(m[1]), work[0]["makers"] if work else [], uid)
+        if m := re.fullmatch(r"/api/(work|poems)/(\d{1,9})/comments", u.path):
+            return users_db.comments(uid, **{"art_id" if m[1] == "work" else "poem_id": int(m[2])}, before=num(p := parse_qs(u.query), "before"), limit=min(max(num(p, "last"), 0) or 20, 20))
         if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
             return with_art([users_db.poem(int(m[1]), uid)])[0]
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
@@ -1330,38 +1340,38 @@ class Handler(BaseHTTPRequestHandler):
                 raise users_db.Bad(429, "Too many tries: wait a minute")
         if u.path == "/api/password":
             f = form()
-            with refusal_logged("password_change_failed", name, ip):
+            with refusal_logged("password_change_failed", name, ip, u.path):
                 self.log_in(users_db.change_password(uid, f.get("old"), f.get("new")))
             forget_tries(tries)
             users_db.audit("password_changed", name, ip)
             return {"ok": True}
         if u.path == "/api/mfa/start":
-            with refusal_logged("mfa_change_failed", name, ip, action="on"):
+            with refusal_logged("mfa_change_failed", name, ip, u.path, action="on"):
                 secret = users_db.mfa_start(uid, form().get("password"))
             forget_tries(tries)
             return {"secret": secret, "uri": f"otpauth://totp/{quote('Bleu Museum:' + name)}?secret={secret}&issuer=Bleu%20Museum"}
         if u.path == "/api/mfa/confirm":
-            with refusal_logged("mfa_change_failed", name, ip, action="on"):
+            with refusal_logged("mfa_change_failed", name, ip, u.path, action="on"):
                 codes = users_db.mfa_confirm(uid, form().get("code"))
             forget_tries(tries)
             users_db.audit("mfa_enabled", name, ip)
             return {"recovery": codes}
         if u.path == "/api/mfa/disable":
             f = form()
-            with refusal_logged("mfa_change_failed", name, ip, action="off"):
+            with refusal_logged("mfa_change_failed", name, ip, u.path, action="off"):
                 users_db.mfa_disable(uid, f.get("password"), f.get("code"))
             forget_tries(tries)
             users_db.audit("mfa_disabled", name, ip)
             return {"ok": True}
         if u.path == "/api/mfa/codes":
             f = form()
-            with refusal_logged("recovery_codes_failed", name, ip):
+            with refusal_logged("recovery_codes_failed", name, ip, u.path):
                 codes = users_db.mfa_new_codes(uid, f.get("password"), f.get("code"))
             forget_tries(tries)
             users_db.audit("recovery_codes_renewed", name, ip)
             return {"recovery": codes}
         if u.path == "/api/account/delete":
-            with refusal_logged("account_delete_failed", name, ip):
+            with refusal_logged("account_delete_failed", name, ip, u.path):
                 users_db.delete_account(uid, form().get("password"))
             users_db.audit("account_deleted", name, ip)
             self.cookie = LOGGED_OUT
@@ -1370,6 +1380,14 @@ class Handler(BaseHTTPRequestHandler):
             art_id = art_id_of(form())
             {"/api/view": users_db.record_view, "/api/hide": users_db.hide,
              "/api/unhide": users_db.unhide}[u.path](uid, art_id)
+            return {"ok": True}
+        if u.path == "/api/report":
+            f = form()
+            owner, thing = users_db.report(uid, f.get("kind"), f.get("thing"), f.get("reason"))
+            users_db.audit("reported", users_db.username_of(uid), ip, kind=f["kind"], thing=thing, owner=owner, reason=f["reason"])
+            return {"ok": True}
+        if m := re.fullmatch(r"/api/people/(\w{3,20})/(block|unblock)", u.path):
+            users_db.block(uid, m[1], m[2] == "block")
             return {"ok": True}
         if m := re.fullmatch(r"/api/people/(\w{3,20})/(follow|unfollow)", u.path):
             return {"followers": users_db.follow(uid, m[1], m[2] == "follow")}
@@ -1402,6 +1420,12 @@ class Handler(BaseHTTPRequestHandler):
                     users_db.delete_thing(uid, int(m[1]))
                 else:
                     users_db.edit_thing(uid, int(m[1]), *thing_form(form(), public=False))
+                return {"ok": True}
+            if m := re.fullmatch(r"/api/(work|poems)/(\d{1,9})/comments", u.path):
+                about = {"art_id": art_id_of({"art_id": int(m[2])})} if m[1] == "work" else {"poem_id": int(m[2])}
+                return {"id": users_db.add_comment(uid, form().get("body"), **about)}
+            if m := re.fullmatch(r"/api/comments/(\d{1,9})/delete", u.path):
+                users_db.delete_comment(uid, int(m[1]))
                 return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(like|unlike)", u.path):
                 return {"likes": users_db.like_poem(uid, int(m[1]), m[2] == "like")}

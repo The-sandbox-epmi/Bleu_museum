@@ -46,6 +46,7 @@ MAX_ARTISTS = 50       # favorite artists on a profile
 MAX_THINGS = 200      # songs, books and recordings on a profile
 MAX_SOUND = 20 * 1024 * 1024  # 20 MB: about 20 minutes of music
 MAX_SOUNDS = 30       # recordings per account: 600 MB
+MAX_COMMENTS = 5000     # per account, and 30 in 10 minutes
 MAX_FOLLOWS = 1000     # people one account may follow
 MAX_POEMS = 100        # poems and stories per account
 POEM_KINDS = ("free", "haiku", "tanka", "quatrain", "cinquain", "limerick", "sonnet", "acrostic", "story")  # like KINDS in app.js
@@ -171,6 +172,38 @@ CREATE TABLE IF NOT EXISTS poem_likes (
     PRIMARY KEY (poem_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS likes_user ON poem_likes(user_id);
+-- "Report": for whoever runs the server, see reports()
+CREATE TABLE IF NOT EXISTS reports (
+    id      INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind    TEXT NOT NULL,     -- one of REPORTABLE
+    thing   INTEGER NOT NULL,  -- its id
+    owner   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,  -- SQLite gives a deleted one's number again: is it still theirs?
+    reason  TEXT NOT NULL,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (user_id, kind, thing)
+);
+-- neither hears from the other: see apart_from()
+CREATE TABLE IF NOT EXISTS blocks (
+    blocker INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    blocked INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    added   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (blocker, blocked)
+);
+CREATE INDEX IF NOT EXISTS blocks_blocked ON blocks(blocked);
+-- what people say under a poem or a story, or about a work: one of the two
+CREATE TABLE IF NOT EXISTS comments (
+    id      INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    poem_id INTEGER REFERENCES poems(id) ON DELETE CASCADE,
+    art_id  INTEGER,
+    body    TEXT NOT NULL,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CHECK ((poem_id IS NULL) <> (art_id IS NULL))
+);
+CREATE INDEX IF NOT EXISTS comments_poem ON comments(poem_id);
+CREATE INDEX IF NOT EXISTS comments_art ON comments(art_id);
+CREATE INDEX IF NOT EXISTS comments_user ON comments(user_id, created);
 -- whose new things you want to see. Everyone sees how many follow someone, never who
 CREATE TABLE IF NOT EXISTS follows (
     follower INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -490,9 +523,9 @@ def totp_code(secret, step):
     return f"{(int.from_bytes(digest[start:start + 4], 'big') & 0x7FFFFFFF) % 1_000_000:06d}"
 
 
-def totp_ok(con, uid, secret, code):
+def totp_ok(con, uid, secret, code, spare=True):
     """Is it the code of now (or 30 s either side: phone clocks drift)? A code that worked once never works
-    again, so a code someone saw over your shoulder is useless after you used it."""
+    again, so a code someone saw over your shoulder is useless after you used it. spare = a recovery code does here too."""
     if not isinstance(code, str) or not re.fullmatch(r"[0-9]{6}", code.replace(" ", "")):
         return False
     ip, today = getattr(request, "ip", None), time.time() - 86400
@@ -502,7 +535,7 @@ def totp_ok(con, uid, secret, code):
             del wrong_codes[old]
         times = [t for t in wrong_codes.get(key, []) if t > today]
         if len(times) >= MAX_CODES:
-            raise Bad(429, "Too many wrong codes: wait a day, or use a recovery code", mfa=True)
+            raise Bad(429, "Too many wrong codes: wait a day, or use a recovery code" if spare else "Too many wrong codes: wait a day", mfa=True)
         wrong_codes[key] = times + [time.time()]
     code, now = code.replace(" ", ""), int(time.time()) // TOTP_STEP
     for step in (now - 1, now, now + 1):
@@ -551,7 +584,7 @@ def mfa_confirm(uid, code):
         pending = con.execute("SELECT totp_pending FROM users WHERE id = ?", (uid,)).fetchone()["totp_pending"]
         if not pending:
             raise Bad(409, "Start again: no key is being set up")
-        if not totp_ok(con, uid, pending, code):
+        if not totp_ok(con, uid, pending, code, spare=False):
             raise Bad(400, "Wrong code: check the key in your app and use the newest code")
         if not con.execute("""UPDATE users SET totp_secret = totp_pending, totp_pending = NULL
                               WHERE id = ? AND totp_secret IS NULL""", (uid,)).rowcount:  # turned on meanwhile
@@ -579,7 +612,7 @@ def mfa_new_codes(uid, password, code):
             raise Bad(409, "Two-step login is off")
         if not password_ok(con, uid, password):
             raise Bad(403, "Password is wrong")
-        if not totp_ok(con, uid, secret, code):
+        if not totp_ok(con, uid, secret, code, spare=False):
             raise Bad(403, "Wrong code: use the newest one in your app")
         return fresh_recovery_codes(con, uid)
 
@@ -725,17 +758,21 @@ def change_password(uid, old, new):
         return new_session(con, uid)
 
 
+def files_of(con, uid):
+    return [r[0] for r in con.execute("""SELECT p.filename FROM pics p
+                                         JOIN collections c ON c.id = p.collection_id
+                                         WHERE c.user_id = ?
+                                         UNION SELECT avatar FROM profiles WHERE user_id = ?
+                                         UNION SELECT file FROM shelf WHERE user_id = ?""", (uid, uid, uid))]
+
+
 def delete_account(uid, password):
     """Delete the user, everything they own (cascade), and their files on disk."""
     with closing(connect()) as con:
         if not password_ok(con, uid, password):  # outside the lock: scrypt is slow, uploads needn't wait
             raise Bad(403, "Password is wrong")
     with upload_lock, closing(connect()) as con, con:  # an upload landing mid-delete would leave a file nobody owns
-        files = [r[0] for r in con.execute("""SELECT p.filename FROM pics p
-                                              JOIN collections c ON c.id = p.collection_id
-                                              WHERE c.user_id = ?
-                                              UNION SELECT avatar FROM profiles WHERE user_id = ?
-                                              UNION SELECT file FROM shelf WHERE user_id = ?""", (uid, uid, uid))]
+        files = files_of(con, uid)
         con.execute("DELETE FROM users WHERE id = ?", (uid,))
     for f in files:
         remove_file(f)
@@ -781,6 +818,7 @@ def profile(username, viewer):
             f"SELECT {THING} FROM shelf s WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC", (p["id"], mine))]
         out["followers"] = con.execute("SELECT count(*) FROM follows WHERE followed = ?", (p["id"],)).fetchone()[0]
         out["followed"] = con.execute("SELECT 1 FROM follows WHERE follower = ? AND followed = ?", (viewer, p["id"])).fetchone() is not None
+        out["blocked"] = con.execute("SELECT 1 FROM blocks WHERE blocker = ? AND blocked = ?", (viewer, p["id"])).fetchone() is not None  # by you
         if mine:  # only you see who you follow, and what you like
             out["following"] = [dict(r) for r in con.execute("""SELECT u.username, w.display_name, w.avatar FROM follows f
                 JOIN users u ON u.id = f.followed JOIN profiles w ON w.user_id = u.id
@@ -805,6 +843,7 @@ def me(uid):
         out["collections"] = [dict(c) for c in con.execute(
             "SELECT id, name FROM collections WHERE user_id = ? ORDER BY created, id", (uid,))]
         out["artists"] = artists_of(con, uid)  # the star next to a maker's name
+        out["blocked"] = [r[0] for r in con.execute("SELECT u.username FROM blocks b JOIN users u ON u.id = b.blocked WHERE b.blocker = ? ORDER BY b.rowid DESC", (uid,))]
         out["saved"] = {}
         for art, cid in con.execute("""SELECT i.art_id, i.collection_id FROM collection_items i
                                        JOIN collections c ON c.id = i.collection_id WHERE c.user_id = ?""", (uid,)):
@@ -833,6 +872,10 @@ def export_data(uid):
                                        FROM shelf WHERE user_id = ? ORDER BY id"""),
             "liked_poems": rows("""SELECT l.poem_id, CASE WHEN m.public THEN m.title END AS title, l.added  -- private now: its title too
                                    FROM poem_likes l JOIN poems m ON m.id = l.poem_id WHERE l.user_id = ? ORDER BY l.rowid"""),
+            "people_you_blocked": rows("""SELECT u.username, b.added FROM blocks b JOIN users u ON u.id = b.blocked
+                                          WHERE b.blocker = ? ORDER BY b.rowid"""),
+            "your_reports": rows("SELECT kind, thing, reason, created FROM reports WHERE user_id = ? ORDER BY id"),
+            "comments": rows("SELECT body, poem_id, art_id, created FROM comments WHERE user_id = ? ORDER BY id"),
             "people_you_follow": rows("""SELECT u.username, f.added FROM follows f JOIN users u ON u.id = f.followed
                                          WHERE f.follower = ? ORDER BY f.rowid"""),
             "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
@@ -841,11 +884,12 @@ def export_data(uid):
         }
 
 
-def names():
+def names(viewer=None):
     """[(user id, username, display name)] of everyone: what a search for people looks through."""
     with closing(connect()) as con:
+        apart = apart_from(con, viewer)
         return [tuple(r) for r in con.execute("""SELECT u.id, u.username, p.display_name FROM users u
-                                                 JOIN profiles p ON p.user_id = u.id ORDER BY u.id""")]
+                                                 JOIN profiles p ON p.user_id = u.id ORDER BY u.id""") if r["id"] not in apart]
 
 
 def person(uid):
@@ -865,6 +909,35 @@ def person(uid):
     return out
 
 
+def apart_from(con, uid):
+    """The ids of who you blocked, and of who blocked you: to put into a query. Never told which of the two."""
+    return [r[0] for r in con.execute("SELECT blocked FROM blocks WHERE blocker = ? UNION SELECT blocker FROM blocks WHERE blocked = ?", (uid, uid))]
+
+
+def keep_apart(con, uid, other):
+    if other in apart_from(con, uid):
+        raise Bad(403, "You can’t do that with this person")
+
+
+def block(uid, username, on):
+    """Neither follows, answers or likes the other any more, nor sees what they say. What is public stays public:
+    logged out, everyone sees it."""
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT id FROM users WHERE username = ?", (username,)).fetchone()
+        if not row:
+            raise Bad(404, "No such user")
+        if row["id"] == uid:
+            raise Bad(400, "You can't block yourself")
+        if not on:
+            con.execute("DELETE FROM blocks WHERE blocker = ? AND blocked = ?", (uid, row["id"]))
+            return
+        if con.execute("SELECT count(*) FROM blocks WHERE blocker = ?", (uid,)).fetchone()[0] >= MAX_FOLLOWS:
+            raise Bad(403, f"You blocked {MAX_FOLLOWS:,} people, the most there can be")
+        con.execute("INSERT OR IGNORE INTO blocks (blocker, blocked) VALUES (?, ?)", (uid, row["id"]))
+        con.execute("DELETE FROM follows WHERE (follower = ? AND followed = ?) OR (followed = ? AND follower = ?)", (uid, row["id"]) * 2)
+
+
 def follow(uid, username, on):
     """Follow someone, or not any more. Returns how many follow them now."""
     with closing(connect()) as con, con:
@@ -877,6 +950,7 @@ def follow(uid, username, on):
         if not on:
             con.execute("DELETE FROM follows WHERE follower = ? AND followed = ?", (uid, row["id"]))
         else:
+            keep_apart(con, uid, row["id"])
             if con.execute("SELECT count(*) FROM follows WHERE follower = ?", (uid,)).fetchone()[0] >= MAX_FOLLOWS:
                 raise Bad(403, f"You follow {MAX_FOLLOWS:,} people, the most there can be: unfollow someone first")
             con.execute("INSERT OR IGNORE INTO follows (follower, followed) VALUES (?, ?)", (uid, row["id"]))
@@ -910,6 +984,7 @@ def people_for(uid, limit=5):
             FROM made JOIN users u ON u.id = made.id JOIN profiles p ON p.user_id = u.id
             LEFT JOIN (SELECT id, why, what, sum(points) AS points, max(points) FROM shared GROUP BY id) s ON s.id = u.id
             WHERE u.id <> :me AND u.id NOT IN (SELECT followed FROM follows WHERE follower = :me)
+              AND u.id NOT IN (SELECT blocked FROM blocks WHERE blocker = :me UNION SELECT blocker FROM blocks WHERE blocked = :me)
             ORDER BY coalesce(s.points, 0) DESC, made.last DESC, u.id LIMIT :limit""", {"me": uid, "limit": limit})]
 
 
@@ -991,13 +1066,14 @@ def poems_about(art_ids, each=1, kind="", viewer=None, first=(), before=0):
     kind = only that type, first = ids of poems to put before the newest (they match a search),
     before = only the poems older than this one, counted from there."""
     with closing(connect()) as con:
+        apart = ",".join(map(str, apart_from(con, viewer)))
         rows = con.execute(f"""SELECT * FROM (
                                  SELECT m.id, m.title, substr(m.body, 1, {POEM_START}) AS body, length(m.body) > {POEM_START} AS cut, m.kind, m.art_id, u.username, p.display_name, {LIKES},
                                         count(*) OVER (PARTITION BY m.art_id) AS n,
                                         row_number() OVER (PARTITION BY m.art_id ORDER BY m.id IN ({','.join('?' * len(first))}) DESC, m.id DESC) AS place
                                  FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
                                  WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))})
-                                       AND (? = '' OR m.kind = ?) AND (? = 0 OR m.id < ?))
+                                       AND (? = '' OR m.kind = ?) AND (? = 0 OR m.id < ?) AND m.user_id NOT IN ({apart}))
                                WHERE place <= ? ORDER BY place""", (viewer, *first, *art_ids, kind, kind, before, before, each)).fetchall()
     out = {}
     for row in map(dict, rows):
@@ -1025,16 +1101,18 @@ def made_by_people(limit=1000, texts=True, follower=None):
     """What people made and show to everyone, for the feed: poems, pictures, songs, books, recordings, collections with a saved work
     (one of pictures only shows through its pictures).
     Everyone's newest first, then everyone's second newest: 30 pictures by one person don't hide the others.
-    what = poem, pic, collection, song, book or recording. A work with poems is there once, by its newest.
+    what = poem, pic, collection, song, book or recording. A work with poems is there once, by its newest
+    (not with a follower: they want each friend's).
     texts = with the words of the poems (reading 1,000 long stories takes 0.3 s; without, an index is enough).
     follower = only what the people this user follows made, simply the newest first."""
     whose = "AND user_id IN (SELECT followed FROM follows WHERE follower = :follower)" if follower else ""
+    newest = "" if follower else "AND (art_id IS NULL OR id IN (SELECT max(id) FROM poems WHERE public = 1 GROUP BY art_id))"
     order = "" if follower else "row_number() OVER (PARTITION BY what, made.user_id ORDER BY made.created DESC, made.id DESC),"
     with closing(connect()) as con:
         return [dict(r) for r in con.execute(f"""
             WITH made AS (
               SELECT 'poem' AS what, id, user_id, title, {'body' if texts else "''"} AS text, kind, art_id, created, NULL AS file, NULL AS collection, '' AS maker
-              FROM poems WHERE public = 1 {whose} AND (art_id IS NULL OR id IN (SELECT max(id) FROM poems WHERE public = 1 {whose} GROUP BY art_id))
+              FROM poems WHERE public = 1 {whose} {newest}
               UNION ALL
               SELECT 'pic', p.id, c.user_id, coalesce(p.title, ''), c.name, '', NULL, p.created, p.filename, c.id, ''
               FROM pics p JOIN collections c ON c.id = p.collection_id WHERE c.public = 1 {whose}
@@ -1105,10 +1183,129 @@ def like_poem(uid, poem_id, on):
         if row["user_id"] == uid:
             raise Bad(400, "You can't like your own poem")
         if on:
+            keep_apart(con, uid, row["user_id"])
             con.execute("INSERT OR IGNORE INTO poem_likes (poem_id, user_id) VALUES (?, ?)", (poem_id, uid))
         else:
             con.execute("DELETE FROM poem_likes WHERE poem_id = ? AND user_id = ?", (poem_id, uid))
         return con.execute("SELECT count(*) FROM poem_likes WHERE poem_id = ?", (poem_id,)).fetchone()[0]
+
+
+# ---------- Reports ----------
+
+REASONS = ("rude", "not theirs", "spam", "other")
+# what can be reported: how to find one that you can see, with its words and who made it
+REPORTABLE = {
+    "poem": "SELECT user_id, title || ': ' || substr(body, 1, 300) AS words FROM poems WHERE id = ? AND public = 1",
+    "comment": "SELECT user_id, body AS words FROM comments WHERE id = ?",
+    "thing": "SELECT user_id, title || ' ' || maker || ' ' || link || ' ' || note AS words FROM shelf WHERE id = ? AND public = 1",
+    "collection": """SELECT user_id, name || ' ' || coalesce(description, '') || ' ' || (SELECT count(*) FROM pics WHERE collection_id = c.id) || ' pictures' AS words
+                     FROM collections c WHERE id = ? AND public = 1""",
+    "account": "SELECT user_id, display_name || ' ' || coalesce(bio, '') AS words FROM profiles WHERE user_id = ?"}
+
+
+def report(uid, kind, thing, reason):
+    """Tell whoever runs the server. Returns the username of who made it. Twice is once."""
+    if not isinstance(kind, str) or kind not in REPORTABLE or reason not in REASONS:
+        raise Bad(400, "No such thing to report")
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        if kind == "account":  # the page knows their name, not their number
+            row = con.execute("SELECT id FROM users WHERE username = ?", (str(thing),)).fetchone()
+            thing = row and row["id"]
+        row = con.execute(REPORTABLE[kind], (thing,)).fetchone() if type(thing) is int and 0 < thing < 2**31 else None
+        if not row or row["user_id"] == uid:
+            raise Bad(404, "No such thing to report")
+        if con.execute("SELECT count(*) FROM reports WHERE user_id = ? AND created > datetime('now', '-1 day')", (uid,)).fetchone()[0] >= 20:
+            raise Bad(429, "That’s a lot of reports: try again tomorrow")
+        con.execute("INSERT OR IGNORE INTO reports (user_id, kind, thing, owner, reason) VALUES (?, ?, ?, ?, ?)", (uid, kind, thing, row["user_id"], reason))
+        return con.execute("SELECT username FROM users WHERE id = ?", (row["user_id"],)).fetchone()[0], thing
+
+
+def reports():
+    """For whoever runs the server: what was reported, the most reported first. words = None: it's gone, or private now."""
+    with closing(connect()) as con:
+        out = []
+        for r in con.execute("""SELECT kind, thing, owner, count(*) AS times, group_concat(DISTINCT reason) AS reasons, max(created) AS last
+                                FROM reports GROUP BY kind, thing, owner ORDER BY times DESC, last DESC""").fetchall():
+            found = con.execute(REPORTABLE[r["kind"]], (r["thing"],)).fetchone()
+            by = con.execute("SELECT username FROM users WHERE id = ?", (r["owner"],)).fetchone()[0]
+            out.append({**dict(r), "by": by, "words": found["words"] if found and found["user_id"] == r["owner"] else None})
+        return out
+
+
+def settle(kind, thing, remove):
+    """For whoever runs the server: take a reported thing away, or leave it (its reports go either way)."""
+    if kind not in REPORTABLE:
+        raise Bad(400, "Kinds: " + ", ".join(REPORTABLE))
+    with upload_lock:  # like delete_account
+        with closing(connect()) as con, con:
+            if not remove and not con.execute("SELECT 1 FROM reports WHERE kind = ? AND thing = ?", (kind, thing)).fetchone():
+                raise Bad(404, "Nobody reported that")
+            files = []
+            if remove:
+                table = {"poem": "poems", "comment": "comments", "thing": "shelf", "collection": "collections", "account": "users"}[kind]
+                if kind == "account":
+                    files = files_of(con, thing)
+                elif kind == "collection":
+                    files = [r[0] for r in con.execute("SELECT filename FROM pics WHERE collection_id = ?", (thing,))]
+                elif kind == "thing":
+                    files = [r[0] for r in con.execute("SELECT file FROM shelf WHERE id = ?", (thing,))]
+                if not con.execute(f"DELETE FROM {table} WHERE id = ?", (thing,)).rowcount:
+                    raise Bad(404, f"No {kind} {thing}")
+            con.execute("DELETE FROM reports WHERE kind = ? AND thing = ?", (kind, thing))
+        for f in files:
+            remove_file(f)
+    audit("admin_removed" if remove else "admin_kept", None, "console", kind=kind, thing=thing)
+
+
+# ---------- Comments ----------
+
+def seen_poem(con, poem_id, viewer):
+    """The id of who wrote it, or 404: a private poem doesn't exist for the others, nor what is said under it."""
+    row = con.execute("SELECT user_id FROM poems WHERE id = ? AND (public = 1 OR user_id = ?)", (poem_id, viewer or 0)).fetchone()
+    if not row:
+        raise Bad(404, "No such poem")
+    return row["user_id"]
+
+
+def comments(viewer, poem_id=None, art_id=None, before=0, limit=20):
+    """The last ones, in the order they were said. before = an id: the ones just before it.
+    count = how many there are up to there. deletable: yours, and everything under your own poem."""
+    column, about = ("poem_id", poem_id) if poem_id else ("art_id", art_id)
+    with closing(connect()) as con:
+        writer = seen_poem(con, poem_id, viewer) if poem_id else None
+        where = f"m.{column} = ? AND (? = 0 OR m.id < ?) AND m.user_id NOT IN ({','.join(map(str, apart_from(con, viewer)))})"
+        count = con.execute(f"SELECT count(*) FROM comments m WHERE {where}", (about, before, before)).fetchone()[0]
+        rows = con.execute(f"""SELECT m.id, m.body, m.created, m.user_id, u.username, p.display_name, p.avatar FROM comments m
+                               JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = m.user_id
+                               WHERE {where} ORDER BY m.id DESC LIMIT ?""", (about, before, before, limit)).fetchall()
+    out = []
+    for row in map(dict, reversed(rows)):
+        by = row.pop("user_id")
+        out.append({**row, "deletable": viewer is not None and viewer in (by, writer)})
+    return {"count": count, "comments": out}
+
+
+def add_comment(uid, body, poem_id=None, art_id=None):
+    body = text(body, "Comment", 1, 1000)
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # like create_collection. And the poem can't go private in between
+        if poem_id:
+            keep_apart(con, uid, seen_poem(con, poem_id, uid))
+        every, lately = con.execute("SELECT count(*), sum(created > datetime('now', '-10 minutes')) FROM comments WHERE user_id = ?", (uid,)).fetchone()
+        if every >= MAX_COMMENTS:
+            raise Bad(403, f"You have {MAX_COMMENTS:,} comments, the most there can be: delete some first")
+        if (lately or 0) >= 30:
+            raise Bad(429, "That’s a lot of comments: wait a few minutes")
+        return con.execute("INSERT INTO comments (user_id, poem_id, art_id, body) VALUES (?, ?, ?, ?)", (uid, poem_id, art_id, body)).lastrowid
+
+
+def delete_comment(uid, comment_id):
+    """Yours, or one under your own poem."""
+    with closing(connect()) as con, con:
+        if not con.execute("""DELETE FROM comments WHERE id = ? AND (user_id = ? OR poem_id IN (SELECT id FROM poems WHERE user_id = ?))""",
+                           (comment_id, uid, uid)).rowcount:
+            raise Bad(404, "No such comment")
 
 
 # ---------- Songs and books ----------
@@ -1190,6 +1387,7 @@ def things_about(art_id, makers, viewer, limit=30):
         return [dict(r) for r in con.execute(f"""
             SELECT {THING}, u.username, p.display_name FROM shelf s JOIN users u ON u.id = s.user_id JOIN profiles p ON p.user_id = u.id
             WHERE (s.art_id = ? OR s.artist IN ({','.join('?' * len(makers))})) AND (s.public = 1 OR s.user_id = ?)
+              AND s.user_id NOT IN ({','.join(map(str, apart_from(con, viewer)))})
             ORDER BY s.art_id IS ? DESC, s.id DESC LIMIT ?""", (art_id, *makers, viewer or 0, art_id, limit))]
 
 
@@ -1758,6 +1956,9 @@ if __name__ == "__main__":
     # python3 users_db.py reset-password alice    alice forgot her password (asks for the new one)
     # python3 users_db.py logout alice            alice's account looks taken over: end all its sessions
     # python3 users_db.py users                   every account: last login, two-step, devices
+    # python3 users_db.py reports                 what people reported
+    # python3 users_db.py remove poem 12          take that poem away (or comment, thing, collection, account), and its reports
+    # python3 users_db.py keep poem 12            nothing wrong with it: only its reports go
     # python3 users_db.py backup /media/usb       a copy of users.db and uploads/ there (the last 7 are kept)
     import getpass
     init()
@@ -1775,12 +1976,25 @@ if __name__ == "__main__":
         except Bad as e:
             sys.exit(str(e))
         print(f"Done: {sys.argv[2]} is logged out everywhere.")
+    elif sys.argv[1:] == ["reports"]:
+        for r in reports():
+            words = re.sub(r"\s+", " ", r["words"]) if r["words"] else "(gone, or private now)"
+            print(f"{r['kind']} {r['thing']}  by {r['by']}  reported {r['times']}x: {r['reasons']}\n    {words}")
+    elif len(sys.argv) == 4 and sys.argv[1] in ("remove", "keep") and re.fullmatch("[0-9]{1,9}", sys.argv[3]):
+        what, thing, remove = sys.argv[2], int(sys.argv[3]), sys.argv[1] == "remove"
+        if remove and input(f"Remove {what} {thing} for good? Type yes: ") != "yes":
+            sys.exit("Nothing changed.")
+        try:
+            settle(what, thing, remove)
+        except Bad as e:
+            sys.exit(str(e))
+        print("Done.")
     elif len(sys.argv) == 3 and sys.argv[1] == "backup":
         try:
             print(f"Backup made: {backup(sys.argv[2])}")
         except (Bad, OSError) as e:  # OSError: that disk is full, or read-only
             sys.exit(f"No backup made. {e}")
     elif sys.argv[1:]:  # never "ready" for a typo: throwing an attacker out must not only look done
-        sys.exit("Nothing done. Commands: users, logout NAME, reset-password NAME, reset-2fa NAME, backup FOLDER")
+        sys.exit("Nothing done. Commands: users, logout NAME, reset-password NAME, reset-2fa NAME, reports, remove KIND NUMBER, keep KIND NUMBER, backup FOLDER")
     else:
         print("users.db ready")

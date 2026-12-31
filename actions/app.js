@@ -348,6 +348,7 @@ function makeCard(work) {
 // through these, a click opens its own page. In "works" they would need an exception everywhere
 function madeCard({ what, id, title, text, cut, kind, file, collection, maker, username, display_name }) {
   const card = make('button', 'work made');
+  card.by = username;
   card.work = { id: `${what}-${id}`, title: title || t('Picture') };
   if (SHELF[what]) {  // a song or a book: on the profile of whoever likes it
     const box = make('span', 'card-poem');
@@ -389,6 +390,19 @@ function addCards(works, made = []) {
   }
   gallery.add(cards);
   cards.forEach(card => card.querySelector('.frame') && cardWatcher.observe(card));
+  hideBlocked();
+}
+
+// The wall is the same for everyone, so the page takes away what the people you blocked made
+function hideBlocked() {
+  if (!me?.blocked.length) return;
+  for (const card of [...$('grid').children]) {
+    if (me.blocked.includes(card.by)) gallery.remove(card);
+    else if (me.blocked.includes(card.work.poem?.username)) {
+      card.work.poem = undefined;
+      card.querySelector('.card-poem').remove();
+    }
+  }
 }
 
 let missed = 0;  // pictures that failed since the last one that came
@@ -623,15 +637,12 @@ function showEnd(meant, wider = {}, withheld = null) {
 async function endOfFollowing(isOld) {
   const box = $('message');
   if (offset < total) return box.replaceChildren();
-  if (total) return box.replaceChildren(make('p', '', t('That’s everything they made.')));
+  if (total) return box.replaceChildren(make('p', '', t('You’re up to date.')));
   if (!me) await refreshMe().catch(() => {});  // the page just opened: it may not know you yet
   if (isOld()) return;
   if (!me) {
     const button = make('button', 'main', t('Log in'));
-    button.onclick = () => showLogin(() => {
-      $('account').close();
-      newSearch();
-    });
+    button.onclick = () => showLogin(() => $('account').close());  // refreshMe() asks for the wall
     return box.replaceChildren(make('h2', '', t('See what your friends make')), make('p', '', t('Follow people, and their new poems, pictures and music are here.')), button);
   }
   if ($('search').value.trim() || $('department').value || $('era').value) {
@@ -641,7 +652,9 @@ async function endOfFollowing(isOld) {
   const people = await getJSON('/api/people/for-me').catch(() => []);
   if (isOld()) return;
   box.replaceChildren(make('h2', '', t('Nothing here yet')), make('p', '', t('Follow people, and their new poems, pictures and music are here.')),
-    people.length ? peopleToMeet(people) : widenButton(t('See all the art'), () => { $('sort').value = 'best'; }));
+    people.length ? peopleToMeet(people, () => {  // not by itself: you may want to follow a second one
+      if (!box.querySelector('.main')) box.append(widenButton(t('See what they make'), () => {}));
+    }) : widenButton(t('See all the art'), () => { $('sort').value = 'best'; }));
 }
 
 function widenButton(text, change) {
@@ -715,6 +728,7 @@ function showChosen() {
   // these three say so themselves: no chip for "For you", "Following" and "All poems"
   $('for-you').ariaPressed = String($('sort').value === 'foryou');
   $('following').ariaPressed = String($('sort').value === 'following');
+  $('highlights').disabled = $('sort').value === 'following';  // people's own things aren't highlights or not
   $('poems-only').ariaPressed = String($('sort').value.startsWith('poems'));
   const menus = [['department', ''], ['era', ''], ['sort', 'best']].filter(([id, none]) => ![none, 'poems', 'foryou', 'following'].includes($(id).value));
   const count = menus.length + Number(isOn($('highlights')));
@@ -891,6 +905,7 @@ function showText(work) {
   openAddMenu(false);
   showWorkPoems(work);
   showWorkShelf(work);
+  showWorkComments(work);
   $('met-link').href = 'https://www.metmuseum.org/art/collection/search/' + work.id;
 
   const facts = {
@@ -1837,6 +1852,7 @@ let me = null;                 // your profile when logged in, else null
 const LOGGED_OUT = t('You were logged out');
 const OTHER_ACCOUNT = t('Another account logged in from another tab: reload this page');
 
+let knowsYou = false;          // refreshMe() had its first answer
 let wallIsOld = false;         // you made or changed something: the wall behind doesn't show it yet
 
 // fetch() can't say how much of a big file is sent: this does, onSent(0 to 1)
@@ -1954,13 +1970,17 @@ async function refreshMe() {
     asked = saveCount;
     fresh = await getJSON('/api/me');
   } while (asked !== saveCount);  // you pressed Save meanwhile: this one doesn't know it, and would undo the button
+  const other = knowsYou && fresh?.username !== me?.username;
+  knowsYou = true;
   me = fresh;
+  if (other && /^(foryou|following)$/.test($('sort').value)) newSearch();  // these walls are someone's: not the next person's
   const button = $('account-button');
   button.replaceChildren();
   if (me?.avatar) button.append(makeAvatar('mini-avatar', me.avatar));
   button.append(me ? me.display_name : t('Log in'));
   button.classList.remove('asking');
   fillSaveBox();
+  hideBlocked();
 }
 
 // --- links and the Back button ---
@@ -2367,11 +2387,66 @@ async function showProfile(username) {
   if (profile.mine || profile.shelf.length) parts.push(named('part-shelf', shelfSection(profile)));
   if (profile.mine || profile.poems.length) parts.push(named('part-poems', poemSection(profile)));
   if (profile.liked?.length) parts.push(likedPoems(profile.liked));
-  if (profile.mine) parts.push(followingSection(profile.following));
-  if (profile.meet?.length) parts.push(sectionOf(t('People to discover'), peopleToMeet(profile.meet)));
+  if (profile.mine) {
+    let list = followingSection(profile.following);
+    parts.push(list);
+    const again = person => {  // followed just under your list: they are in it at once
+      profile.following = profile.following.filter(({ username }) => username !== person.username);
+      if (person.followed) profile.following.unshift(person);
+      const fresh = followingSection(profile.following);
+      list.replaceWith(fresh);
+      list = fresh;
+    };
+    if (profile.meet?.length) parts.push(sectionOf(t('People to discover'), peopleToMeet(profile.meet, again)));
+  }
   if (profile.mine && profile.recent?.length) parts.push(sectionOf(t('Recently opened'), recentCard(profile.recent)));
   if (profile.mine && profile.taste?.length) parts.push(sectionOf(t('Your taste'), tasteCard(profile.taste)));
+  if (me && !profile.mine && !profile.blocked) {
+    const foot = make('div', 'profile-foot');
+    foot.append(blockButton(profile), reportButton('account', profile.username, profile.display_name));
+    parts.push(foot);
+  }
   showPage('#user/' + profile.username, profile.display_name, ...parts);
+}
+
+// "Report": pick why, and whoever runs this server hears of it
+function reportButton(kind, thing, name) {
+  const button = make('button', 'quiet', t('Report'));
+  button.setAttribute('aria-label', t`Report ${name}`);
+  button.onclick = () => {
+    const why = make('select');
+    why.append(...[['rude', t('It’s rude or hurtful')], ['not theirs', t('It isn’t theirs')], ['spam', t('It’s an ad')], ['other', t('Something else')]]
+      .map(([value, words]) => new Option(words, value)));
+    const label = make('label', 'field', t('What’s wrong with it?'));
+    label.append(why);
+    const cancel = make('button', 'quiet', t('Cancel'));
+    const form = makeForm('', [{ label, input: why }], t('Send the report'), async () => {
+      await post('/api/report', { kind, thing, reason: why.value });
+      form.replaceWith(make('span', 'soft', t('Reported')));
+      toast(t('Thank you. Whoever runs this museum will look at it.'));
+    });
+    form.classList.add('report-form');
+    cancel.type = 'button';
+    cancel.onclick = () => putBack(button)(form);
+    form.append(cancel);
+    button.replaceWith(form);
+    why.focus();
+  };
+  return button;
+}
+
+// Block someone, or not any more
+function blockButton({ username, display_name, blocked }) {
+  const button = make('button', blocked ? '' : 'quiet danger', blocked ? t('Unblock') : t`Block ${display_name}`);
+  button.onclick = async () => {
+    if (!blocked && !confirm(t`Block ${display_name}? You won’t see each other’s comments, nor follow each other. They aren’t told.`)) return;
+    if (!await postOrToast(`/api/people/${username}/${blocked ? 'unblock' : 'block'}`)) return;
+    wallIsOld = true;
+    await refreshMe().catch(() => {});
+    showProfile(username);
+    toast(blocked ? t`${display_name} isn’t blocked any more` : t`You blocked ${display_name}. Settings has the list.`);
+  };
+  return button;
 }
 
 function joinedLine({ username, joined, followers }) {
@@ -2470,12 +2545,14 @@ function countAgain(profile) {
 // "Follow", on someone's profile and beside their name. done = how many follow them now
 function followButton(person, done = () => {}) {
   const button = make('button', 'follow');
+  button.person = person;
   const show = () => {
     button.textContent = person.followed ? t('Following ✓') : t('Follow');
     button.setAttribute('aria-label', person.followed ? t`Stop following ${person.display_name}` : t`Follow ${person.display_name}`);
     button.classList.toggle('on', Boolean(person.followed));
   };
   show();
+  button.show = show;
   const logInFirst = () => {
     onceLoggedIn = () => post(`/api/people/${person.username}/follow`).catch(() => {});  // it's you, or they're gone: the page says so
     onceLoggedIn.why = t`To follow ${person.display_name}`;
@@ -2489,7 +2566,11 @@ function followButton(person, done = () => {}) {
       person.followed = !person.followed;
       saveCount++;  // like a star: your profile under the viewer asks again
       if ($('sort').value === 'following') wallIsOld = true;
-      show();
+      for (const same of document.querySelectorAll('.follow')) {  // the same person can be in two lists
+        if (same.person.username !== person.username) continue;
+        same.person.followed = person.followed;
+        same.show();
+      }
       done(followers);
     } catch (problem) {
       if (problem.message === LOGGED_OUT) return logInFirst();
@@ -2502,14 +2583,14 @@ function followButton(person, done = () => {}) {
 }
 
 // Someone's face and name, a line under it, and the button that follows them
-function personRow(person, note) {
+function personRow(person, note, done) {
   const row = make('div', 'person-row');
   const open = make('button', 'quiet person');
   const name = make('span', '', person.display_name);
   name.append(make('span', 'soft', note));
   open.append(makeAvatar('avatar', person.avatar), name);
   open.onclick = () => showProfile(person.username);
-  row.append(open, followButton(person));
+  row.append(open, followButton(person, done));
   return row;
 }
 
@@ -2519,17 +2600,31 @@ const WHY_THEM = {
   work: what => t`You both saved “${short(what)}”`,
 };
 // /api/people/for-me, with why each of them
-function peopleToMeet(people) {
-  const card = cardWith(...people.map(person => personRow(person, WHY_THEM[person.why]?.(person.what) || '@' + person.username)));
+function peopleToMeet(people, done) {
+  const card = cardWith(...people.map(person => personRow(person, WHY_THEM[person.why]?.(person.what) || '@' + person.username, () => done?.(person))));
   card.classList.add('people-card');
   return card;
 }
 
 // On your profile, only for you
 function followingSection(following) {
-  const card = cardWith(...(following.length ? following.map(person => personRow({ ...person, followed: true }, '@' + person.username))
+  const rowsOf = people => people.map(person => personRow({ ...person, followed: true }, '@' + person.username));
+  const card = cardWith(...(following.length ? rowsOf(following.slice(0, 5))
     : [emptyRow('friend', t('Nobody yet. What they make will be under “Following”, above the art.'))]));
   card.classList.add('people-card');
+  const addMore = shown => {
+    const next = Math.min(following.length - shown, 50);
+    if (next <= 0) return;
+    const more = make('button', 'quiet row more', t`Show ${next} more`);
+    more.onclick = () => {
+      const rows = rowsOf(following.slice(shown, shown + next));
+      more.replaceWith(...rows);
+      addMore(shown + next);
+      rows[0].querySelector('button').focus({ preventScroll: true });
+    };
+    card.append(more);
+  };
+  addMore(5);
   return sectionOf(t('People you follow'), card);
 }
 
@@ -2540,7 +2635,8 @@ function profileActions(profile) {
     edit.onclick = () => showSettings();
     row.append(edit);
   }
-  if (!profile.mine) row.append(followButton(profile, followers => {
+  if (profile.blocked) row.append(blockButton(profile));
+  else if (!profile.mine) row.append(followButton(profile, followers => {
     profile.followers = followers;
     $('account-body').querySelector('.joined')?.replaceWith(joinedLine(profile));
   }));
@@ -3465,6 +3561,7 @@ function thingRow(thing, tools = []) {
       linkTo(thing.art ? thing.artist : words, () => searchFor(thing.artist), goes).setAttribute('aria-label', words);
     }
   }
+  if (me && (thing.theirs || (thing.username && thing.username !== me.username))) links.append(reportButton('thing', thing.id, thing.title));
   if (links.firstChild) text.append(links);
   if (tools.length) {
     const box = make('div', 'thing-tools');
@@ -3590,7 +3687,7 @@ function shelfSection(profile) {
   const rows = new Map();  // what a thing says -> its row, kept as long as it says the same
   const rowOf = thing => {
     const key = JSON.stringify(thing);
-    if (!rows.has(key)) rows.set(key, thingRow(thing, mine ? toolsOf(thing) : []));
+    if (!rows.has(key)) rows.set(key, thingRow({ ...thing, theirs: !mine }, mine ? toolsOf(thing) : []));
     return rows.get(key);
   };
   const changing = new Map();  // id -> the place of its open form: it stays when another row changes
@@ -3727,6 +3824,105 @@ async function showWorkShelf(work) {
     box.append(more);
   }
   box.hidden = false;
+}
+
+async function showWorkComments(work) {
+  const box = $('work-comments');
+  box.hidden = true;
+  box.replaceChildren();
+  if (work.isPicture) return;
+  const url = `/api/work/${work.id}/comments`;
+  const said = await getJSON(url + '?last=3').catch(() => null);  // a long talk would hide the rest of the page
+  if (!said || shown()[current] !== work) return;  // you moved on
+  fillComments(box, url, said, t`To say something about “${short(work.title)}”`);
+  box.hidden = false;
+}
+
+const halfSaid = new Map();  // url -> a comment you began: still there when you come back
+// What people say about a work or under a poem, in order, and a box to answer. why = what the account is for
+function fillComments(box, url, { count, comments }, why) {
+  const title = make('h3');
+  const list = make('ul', 'comments');
+  const countBy = by => {
+    count += by;
+    title.textContent = count ? t`Comments · ${count}` : t('Comments');
+  };
+  const openProfile = username => () => $('viewer').open ? leaveViewer('#user/' + username) : showProfile(username);
+  const rowOf = comment => {
+    const row = make('li');
+    const face = makeAvatar('avatar', comment.avatar);
+    face.onclick = openProfile(comment.username);  // for a finger or a mouse: the name beside it is the real button
+    const writer = make('button', 'quiet', comment.display_name);
+    writer.onclick = openProfile(comment.username);
+    const body = make('p', '', comment.body);
+    body.dir = 'auto';
+    const foot = make('div', 'soft', shortDate(comment.created));
+    if (comment.deletable) {
+      const remove = make('button', 'quiet', t('Delete'));
+      remove.setAttribute('aria-label', t`Delete the comment by ${comment.display_name}`);
+      remove.onclick = async () => {
+        if (!confirm(t('Delete this comment? This cannot be undone.'))) return;
+        if (!await postOrToast(`/api/comments/${comment.id}/delete`)) return;
+        row.remove();
+        countBy(-1);
+        title.tabIndex = -1;
+        title.focus({ preventScroll: true });
+      };
+      foot.append(remove);
+    }
+    if (me && comment.username !== me.username) foot.append(reportButton('comment', comment.id, t`the comment by ${comment.display_name}`));
+    const words = make('div');
+    words.append(writer, body, foot);
+    row.append(face, words);
+    return row;
+  };
+  const addEarlier = left => {
+    if (left <= 0) return;
+    const more = make('button', 'quiet more', t`Show ${Math.min(left, 20)} earlier`);
+    more.onclick = async () => {
+      if (more.ariaBusy === 'true') return;
+      more.ariaBusy = 'true';
+      const found = await getJSON(`${url}?before=${comments[0].id}`).catch(() => null);
+      more.ariaBusy = 'false';
+      if (!more.isConnected) return;
+      if (!found) return toast(SERVER_DOWN);
+      comments = [...found.comments, ...comments];
+      const rows = found.comments.map(rowOf);
+      more.remove();
+      list.prepend(...rows);
+      addEarlier(found.count - rows.length);
+      rows[0]?.querySelector('button').focus({ preventScroll: true });
+    };
+    list.before(more);
+  };
+  const answer = field(t('Your comment'), 'textarea', halfSaid.get(url) || '');
+  answer.input.maxLength = 1000;
+  answer.input.required = true;
+  answer.input.rows = 2;
+  answer.input.oninput = () => answer.input.value.trim() ? halfSaid.set(url, answer.input.value) : halfSaid.delete(url);
+  const form = makeForm('', [answer], t('Post'), async () => {
+    const body = answer.input.value;
+    if (!me) {  // what you typed waits here
+      onceLoggedIn = () => {};
+      onceLoggedIn.why = why;
+      return logInAgain();
+    }
+    const { id } = await post(url, { body });
+    const said = await getJSON(url).catch(() => null);
+    halfSaid.delete(url);
+    answer.input.value = '';
+    const mine = said?.comments.find(comment => comment.id === id);
+    if (!mine) return toast(t('Posted'));
+    const row = rowOf(mine);
+    list.append(row);
+    countBy(1);
+    row.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+  });
+  form.classList.add('comment-form');
+  countBy(0);
+  list.append(...comments.map(rowOf));
+  box.replaceChildren(title, list, form);
+  addEarlier(count - comments.length);
 }
 
 // "Add a song" under a work: its own page, like "Write a poem"
@@ -4215,7 +4411,10 @@ async function showPoem(id) {
     }));
   }
   page.append(tools);
-  showPage('#poem/' + id, poem.title, back, page, ...(poem.newer || poem.older ? [otherPoems(poem)] : []));
+  if (me && !poem.mine) tools.append(reportButton('poem', id, poem.title));
+  const talk = make('section', 'poem-comments');
+  if (poem.public) getJSON(`/api/poems/${id}/comments`).then(said => fillComments(talk, `/api/poems/${id}/comments`, said, t`To answer the poem “${short(poem.title)}”`)).catch(() => {});
+  showPage('#poem/' + id, poem.title, back, page, talk, ...(poem.newer || poem.older ? [otherPoems(poem)] : []));
 }
 
 // "Write a poem about it", from the viewer
@@ -4291,6 +4490,7 @@ function showSettings() {
               make('h3', '', t('Devices logged in')), sessionList(), logoutButton(),
               make('h3', '', t('Recent activity')), activityList(),
               make('h3', '', t('Feed')), hiddenList(), resetFeedButton(),
+              ...(me.blocked.length ? [make('h3', '', t('People you blocked')), blockedList()] : []),
               make('h3', '', t('Your data')), exportButton(), deleteAccountForm());
 }
 
@@ -4382,6 +4582,7 @@ function deleteAccountForm() {
   const form = makeForm(t('Delete account'), [password], t('Delete my account forever'), async () => {
     if (!confirm(t('Delete your account and everything in it: collections, pictures, poems, stories, songs, books and recordings? This cannot be undone.'))) return;
     await post('/api/account/delete', { password: password.input.value });
+    halfSaid.clear();
     keep('drafts', null);
     await refreshMe();
     showLogin();
@@ -4392,6 +4593,14 @@ function deleteAccountForm() {
 }
 
 // "Not interested" works, each with a way back. Folded away: most people never need it.
+function blockedList() {
+  return cardWith(...me.blocked.map(username => {
+    const open = make('button', 'quiet row', '@' + username);
+    open.onclick = () => showProfile(username);
+    return open;
+  }));
+}
+
 function hiddenList() {
   const details = make('details', 'hidden-works');
   const summary = make('summary', '', t('Works you said “Not interested” to'));
@@ -4622,6 +4831,7 @@ function logoutButton() {
   button.onclick = async () => {
     try {
       await post('/api/logout');
+      halfSaid.clear();
       keep('drafts', null);  // the next person here can't read them
       await refreshMe();
     } catch (problem) {
@@ -4635,6 +4845,7 @@ function logoutButton() {
   everywhere.onclick = async () => {
     if (!confirm(t('Log out on every device, this one too?'))) return;
     if (!await postOrToast('/api/logout/all')) return;
+    halfSaid.clear();
     keep('drafts', null);
     await refreshMe();
     showLogin();
@@ -4757,10 +4968,12 @@ async function showCollection(id) {
     actions.append(settings);
   }
 
+  const foot = make('div', 'profile-foot');
+  if (me && !collection.mine) foot.append(reportButton('collection', id, collection.name));
   showPage('#collection/' + id, collection.name, owner, make('h2', '', collection.name), make('p', 'bio', collection.description || ''),
               make('p', 'collection-meta', meta.join(' · ')), actions,
               ...(canMove ? [hint] : []),
-              grid, ...(collection.mine ? [dropZone(id, reload), editCollection(collection, reload)] : []));
+              grid, ...(collection.mine ? [dropZone(id, reload), editCollection(collection, reload)] : []), ...(foot.firstChild ? [foot] : []));
   const wall = everything.length ? makeWall(grid) : null;  // now that the page is open: it needs its width
   wall?.add(cards);
   if (canMove) enableDragging(grid.querySelectorAll('.mini'), wall, saveOrder);

@@ -875,8 +875,21 @@ async function play() {
   check('they are in your list', people().textContent.includes('@' + visit));
   people().querySelector('.follow').click();
   await until('not followed any more', () => people().querySelector('.follow').textContent === 'Follow');
+  // a log out: not one of their cards stays for the next person here
+  people().querySelector('.follow').click();
+  await until('followed again', () => people().querySelector('.follow').classList.contains('on'));
   $('account').close();
   await until('closed', () => location.hash === '');
+  await until('their things again', () => $('grid').children.length && !$('grid').classList.contains('stale'));
+  check('no highlights here', $('highlights').disabled);
+  await fetch('/api/logout', { method: 'POST' });
+  await refreshMe();
+  await until('nothing left on the wall', () => !$('grid').children.length && $('message').querySelector('button')?.textContent === 'Log in');
+  await post('/api/login', { username: fan, password: 'a long pass phrase' });
+  await refreshMe();
+  await until('and back with you', () => $('grid').children.length);
+  await post('/api/people/' + visit + '/unfollow');
+  newSearch();
   await until('nothing there now', () => !$('grid').children.length && $('message').querySelector('h2')?.textContent === 'Nothing here yet');
   $('following').click();
   await until('the wall is back', () => $('sort').value === 'best' && $('grid').children.length);
@@ -885,6 +898,26 @@ async function play() {
   $('account-body').querySelector('.liked-poem').click();
   await until('its page', () => $('account-body').querySelector('.poem-page'));
   check('the arrow goes back to your list', $('account-body').querySelector('.back').textContent === 'Your profile');
+  // they answer it, report it, then block who wrote it
+  const talk = () => $('account-body').querySelector('.poem-comments');
+  await until('its comments', () => talk().querySelector('form'));
+  talk().querySelector('textarea').value = ' <i>So</i> true ';
+  talk().querySelector('form').requestSubmit();
+  await until('the comment is there', () => talk().querySelector('.comments p')?.textContent === '<i>So</i> true');
+  check('and counted: ' + talk().querySelector('h3').textContent, talk().querySelector('h3').textContent === 'Comments · 1' && !talk().querySelector('textarea').value);
+  window.confirm = () => true;
+  [...talk().querySelectorAll('.comments button')].find(button => button.textContent === 'Delete').click();
+  await until('and deleted', () => !talk().querySelector('.comments li'));
+  [...$('account-body').querySelectorAll('.poem-tools button')].find(button => button.textContent === 'Report').click();
+  check('the report asks why', document.activeElement.matches('.report-form select'));
+  $('account-body').querySelector('.report-form').requestSubmit();
+  await until('reported', () => $('account-body').querySelector('.poem-tools').textContent.endsWith('Reported'));
+  await showProfile(visit);
+  $('account-body').querySelector('.profile-foot .danger').click();
+  await until('blocked', () => $('account-body').querySelector('.profile-actions').textContent.startsWith('Unblock'));
+  check('and in your list', me.blocked.join() === visit && !$('account-body').querySelector('.profile-foot'));
+  $('account-body').querySelector('.profile-actions button').click();
+  await until('not blocked any more', () => $('account-body').querySelector('.profile-actions .follow') && !me.blocked.length);
   await fetch('/api/logout', { method: 'POST' });
   await post('/api/login', { username: visit, password: 'another pass phrase' });
   await refreshMe();

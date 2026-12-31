@@ -116,7 +116,7 @@ class Visited(server.Handler):
 
 
 # in English only: the page never sends what gets these answers, or they are for the terminal
-NOT_SHOWN = {
+NOT_SHOWN = {'Nobody reported that', 'No {} {}', 
     "bad JSON", "bad Content-Length", "No user called {}", "No such folder: {}", "Less than 5 GB free on this disk",
     "Choose a folder outside the project: git could publish this one", "users.db is damaged: the backups before are kept"}
 

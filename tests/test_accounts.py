@@ -28,7 +28,7 @@ import types
 import unittest
 from pathlib import Path
 from unittest import mock
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
@@ -1343,6 +1343,52 @@ class Stories(TinyMuseum, Base):
         self.assertEqual({w["id"] for w in feed if w.get("reason") == "It inspired a poem"}, {1, 2})
 
 
+class LongStories(TinyMuseum, Base):
+    def test_only_their_start_is_sent(self):
+        self.build({"Object ID": 1, "Title": "Vase"})
+        users_db.add_poem(self.alice, "La forêt", "Il était une fois. " * 1500 + "Éléphant", True, 1, "story")
+        users_db.add_poem(self.alice, "Loin", "Là-bas. " * 2000, True, None, "story")
+        self.assertEqual(len(users_db.poems_about([1])[1]["poems"][0]["body"]), server.POEM_START)
+        made = server.feed({"sort": ["best"]}, None)["made"]
+        self.assertEqual([len(m["text"]) for m in made], [server.POEM_START])
+        # and still found by its last word, with or without accents, also after a change
+        found = lambda q: [w["id"] for w in server.poem_view({"q": [q]}, "")["items"]]
+        self.assertEqual((found("elephant"), found("éléphant foret alice"), found("girafe")), ([1], [1], []))
+        self.assertEqual(len(server.feed({"sort": ["foryou"], "q": ["bas"]}, None)["made"]), 1)
+        users_db.edit_poem(self.alice, 1, "La forêt", "Une girafe", True, 1, "story")
+        self.assertEqual((found("elephant"), found("girafe")), ([], [1]))
+
+
+def jpeg(width, height):
+    """The start and the end of a JPEG: enough for its size to be read."""
+    frame = b"\xff\xc0\x00\x11\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big") + b"\x03" + b"\x01\x11\x00" * 3
+    return b"\xff\xd8" + b"\xff\xe0\x00\x07JFIF\0" + frame + b"\xff\xda\x00\x02\xff\xd9"
+
+
+class SmallCopies(Base):
+    def test_the_wall_gets_the_small_one(self):
+        cid, small = users_db.create_collection(self.alice, "A", "", False), jpeg(800, 600)
+        site, sid = self.serve(), "sid=" + users_db.login("alice", "alicepassword")
+        def ask(method, path, body=None, **headers):
+            with contextlib.closing(http.client.HTTPConnection("localhost", site.server_port, timeout=10)) as con:
+                con.request(method, path, body, headers)
+                r = con.getresponse()
+                return r.status, r.read()
+        def upload(small, length):
+            self.assertEqual(ask("POST", f"/api/collections/{cid}/pics", PNG + small, Cookie=sid, **{"X-Small": length})[0], 200)
+            return max(users_db.collection(cid, self.alice)["items"], key=lambda item: item["position"])["filename"]
+        name = upload(small, str(len(small)))
+        self.assertEqual(ask("GET", f"/uploads/{name}?small", Cookie=sid), (200, small))
+        self.assertEqual(ask("GET", f"/uploads/{name}", Cookie=sid)[1], (users_db.UPLOADS / name).read_bytes())
+        self.assertEqual(ask("GET", f"/uploads/{name}?small")[0], 404)  # private, like the picture
+        self.assertEqual(ask("GET", f"/uploads/{users_db.small_name(name)}", Cookie=sid)[0], 404)  # only through the picture's name
+        big = upload(jpeg(5000, 5000), str(len(jpeg(5000, 5000))))  # not small: left out, and the picture takes its place
+        self.assertEqual(ask("GET", f"/uploads/{big}?small", Cookie=sid)[1], (users_db.UPLOADS / big).read_bytes())
+        self.assertEqual(len(list(users_db.UPLOADS.iterdir())), 3)
+        users_db.delete_collection(self.alice, cid)
+        self.assertEqual(list(users_db.UPLOADS.iterdir()), [])
+
+
 class SongsAndBooks(TinyMuseum, Base):
     def test_yours_and_next_to_the_art(self):
         self.build({"Object ID": 1, "Title": "Wheat Field", "Artist Display Name": "Vincent van Gogh"}, {"Object ID": 2, "Title": "Vase"},
@@ -1382,29 +1428,57 @@ class SongsAndBooks(TinyMuseum, Base):
             act()
         return e.exception.code
 
+    def test_undo_puts_it_back_in_its_place(self):
+        add = lambda title, back=None: users_db.add_thing(self.alice, "song", title, "", "", "", None, "", True, back=back)
+        titles = lambda: [thing["title"] for thing in users_db.profile("alice", self.alice)["shelf"]]
+        first, _, last = add("A"), add("B"), add("C")
+        for thing, title in ((first, "A"), (last, "C")):
+            users_db.delete_thing(self.alice, thing)
+            self.assertEqual(add(title, back=thing), thing)
+            self.assertEqual(titles(), ["C", "B", "A"])
+        for n, bad in enumerate((first, 10**15, -1, True, "2")):  # taken, too far, not a number: a new one
+            self.assertEqual(add("D", back=bad), last + 1 + n)
+
+    def file(self, data):
+        made = tempfile.TemporaryFile()
+        self.addCleanup(made.close)
+        made.write(data)
+        return made
+
+    def record(self, title, public=True):
+        return users_db.add_recording(self.alice, ("recording", title, "", "", "", None, "", public), self.file(self.SOUND))
+
     SOUND = (b"\xff\xfb\x90\x64" + bytes(413)) * 40  # one second of silence, as MP3
 
     def test_a_recording_loses_its_hidden_data(self):
+        mp3 = lambda data: b"".join(users_db.strip_mp3(data))
+        clean_m4a = lambda data: b"".join(users_db.strip_m4a(bytearray(data)))
         tag = b"ID3\x04\0\0\0\0\x01\x0a" + b"Cergy".ljust(138, b"\0")
-        self.assertEqual(users_db.strip_mp3(tag + self.SOUND + b"TAG" + b"Cergy".ljust(125)), self.SOUND)
+        self.assertEqual(mp3(tag + self.SOUND + b"TAG" + b"Cergy".ljust(125)), self.SOUND)
+        ape = b"APETAGEX" + bytes(24) + b"Location\0Cergy" + b"APETAGEX" + bytes(24)
+        half = len(self.SOUND) // 2
+        self.assertEqual(mp3(self.SOUND[:half] + ape + self.SOUND[half:] + ape + b"TAG" + bytes(125)), self.SOUND)
+        page = b"\xff\xfb\x90\x64<html><script>alert(1)</script>".ljust(5000)
+        self.assertEqual((mp3(page), mp3(self.SOUND[:417] + page)), (b"", b""))
+        self.assertEqual(mp3(b"\xff\xfb\x90\x64\0" * 300_000), b"")  # and it doesn't take minutes
         box = lambda kind, body: (8 + len(body)).to_bytes(4, "big") + kind + body
         hdlr = lambda what: box(b"hdlr", bytes(8) + what + bytes(12))
         def m4a(what=b"soun", *more):
             return box(b"ftyp", b"M4A \0\0\0\0") + box(b"moov", box(b"mvhd", bytes(4) + b"DATEDATE" + b"rest") + box(b"trak", box(b"mdia", hdlr(what))) + box(
                 b"udta", b"+48.8566+002.3522/")) + box(b"mdat", b"the sound") + b"".join(more)
-        clean = users_db.strip_m4a(m4a())
+        clean = clean_m4a(m4a())
         self.assertEqual(len(clean), len(m4a()))  # nothing moved
         self.assertIn(b"the sound", clean)
         self.assertIn(b"rest", clean)
         self.assertFalse([word for word in (b"48.8566", b"DATE", b"udta") if word in clean])
         for bad in (m4a(b"vide"), m4a()[:-3], box(b"ftyp", b"M4A "), m4a() + b"\0\0\0\2free", m4a() + b"junk"):
-            self.assertEqual(users_db.strip_m4a(bad), b"", bad[-20:])
+            self.assertEqual(clean_m4a(bad), b"", bad[-20:])
         for bad in (b"", b"<?php", b"ID3", tag, tag + b"<html>", b"\xff\xd8\xff\xe0 a photo", b"\xff\xfb"):
-            self.assertEqual(self.refused(lambda: users_db.save_sound(bad)), 415, bad[:9])
+            self.assertEqual(self.refused(lambda: users_db.save_sound(self.file(bad))), 415, bad[:9])
         self.assertEqual(list(users_db.UPLOADS.iterdir()), [])
 
     def test_a_recording_is_private_until_you_say(self):
-        rec = users_db.add_recording(self.alice, "Prelude", self.SOUND)
+        rec = self.record("Prelude", False)
         shelf = lambda viewer: users_db.profile("alice", viewer)["shelf"]
         file = shelf(self.alice)[0]["file"]
         see = lambda: [users_db.can_see_file(file, who) for who in (self.alice, self.bob, None)]
@@ -1418,15 +1492,28 @@ class SongsAndBooks(TinyMuseum, Base):
         self.assertEqual(self.refused(lambda: users_db.delete_thing(self.bob, rec)), 404)
         self.assertTrue((users_db.UPLOADS / file).exists())
         with mock.patch.object(users_db, "MAX_SOUNDS", 1):
-            self.assertEqual(self.refused(lambda: users_db.add_recording(self.alice, "B", self.SOUND)), 403)
+            self.assertEqual(self.refused(lambda: self.record("B")), 403)
         users_db.delete_thing(self.alice, rec)
         self.assertFalse((users_db.UPLOADS / file).exists())
-        users_db.add_recording(self.alice, "C", self.SOUND)
+        self.record("C")
         users_db.delete_account(self.alice, "alicepassword")
         self.assertEqual(list(users_db.UPLOADS.iterdir()), [])
 
+    def test_a_recording_arrives_with_its_form(self):
+        site, token = self.serve(), users_db.login("alice", "alicepassword")
+        def send(sound, **fields):
+            with contextlib.closing(http.client.HTTPConnection("localhost", site.server_port, timeout=10)) as con:
+                con.request("POST", "/api/recordings", sound, {"Cookie": "sid=" + token, "X-Fields": quote(json.dumps({"kind": "recording", **fields}))})
+                return con.getresponse().status
+        self.assertEqual(send(self.SOUND, title="Prélude", note="Été", public=True), 200)
+        self.assertEqual([send(self.SOUND, title=""), send(self.SOUND, title="A", kind="song"), send(b"<?php", title="A")], [400, 400, 415])
+        thing, = users_db.profile("alice", None)["shelf"]
+        self.assertEqual((thing["title"], thing["note"]), ("Prélude", "Été"))
+        self.assertEqual([file.name for file in users_db.UPLOADS.iterdir()], [thing["file"]])  # the refused ones left nothing
+        self.assertIn("3c3f706870", users_db.AUDIT_LOG.read_text(encoding="utf-8"))
+
     def test_the_player_gets_the_piece_it_asks_for(self):
-        rec = users_db.add_recording(self.alice, "Prelude", self.SOUND)
+        rec = self.record("Prelude", False)
         site, file = self.serve(), users_db.profile("alice", self.alice)["shelf"][0]["file"]
         def ask(**headers):
             with contextlib.closing(http.client.HTTPConnection("localhost", site.server_port, timeout=10)) as con:
@@ -1441,9 +1528,14 @@ class SongsAndBooks(TinyMuseum, Base):
         self.assertEqual(ask(Range="bytes=417-")[1:3], (self.SOUND[417:], f"bytes 417-{size - 1}/{size}"))
         self.assertEqual(ask(Range="bytes=-5")[1:3], (self.SOUND[-5:], f"bytes {size - 5}-{size - 1}/{size}"))
         self.assertEqual(ask(Range=f"bytes=5-{size * 9}")[2], f"bytes 5-{size - 1}/{size}")
+        tag = {"If-None-Match": f'"{file[:32]}"'}  # the browser has it already
+        self.assertEqual((ask(**tag)[:2], ask(**{"If-None-Match": '"x"'})[0]), ((304, b""), 200))
+        self.assertEqual(ask(Range="bytes=0-1", **{"If-Range": '"x"'})[0], 200)
         self.assertEqual((ask(Range=f"bytes={size}-")[0], ask(Range="bytes=5-2")[0], ask(Range="lines=1-2")[0]), (416, 416, 200))
+        users_db.edit_thing(self.alice, rec, "recording", "Prelude", "", "", "", None, "", False)
+        self.assertEqual(ask(**tag)[0], 404)  # private again: not even "you have it"
         with contextlib.closing(http.client.HTTPConnection("localhost", site.server_port, timeout=10)) as con:
-            con.putrequest("POST", "/api/recordings?title=A")  # a stranger: refused before the 20 MB
+            con.putrequest("POST", "/api/recordings")  # a stranger: refused before the 20 MB
             con.putheader("Content-Length", str(users_db.MAX_SOUND))
             con.endheaders()
             self.assertEqual(con.getresponse().status, 401)
@@ -1784,13 +1876,11 @@ class DiskFull(Base):
         return connect
 
     def test_half_an_upload_is_removed(self):
-        cid = users_db.create_collection(self.alice, "A", "")
-        def half(path, data):
-            with open(path, "wb") as f:
-                f.write(data[:5])
+        def half():
+            yield PNG[:5]
             raise OSError(28, "No space left on device")
-        with mock.patch.object(Path, "write_bytes", half), self.assertRaises(OSError):
-            users_db.add_pic(self.alice, cid, PNG)
+        with self.assertRaises(OSError):
+            users_db.store(half(), ".png")
         self.assertEqual(list(users_db.UPLOADS.iterdir()), [])
 
     def test_uploads_stop_before_the_disk_is_full(self):

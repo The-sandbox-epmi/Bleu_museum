@@ -26,7 +26,7 @@ from contextlib import closing, contextmanager, suppress
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import build_db
 import users_db
@@ -69,6 +69,7 @@ FILES = {
     "/zoom.js": ("actions/zoom.js", "text/javascript"),
     "/icon.png": ("icon.png", "image/png"),
     "/manifest.json": ("manifest.json", "application/manifest+json"),
+    **{f"/fonts/{font.name}": (f"fonts/{font.name}", "font/woff2") for font in (build_db.ROOT / "fonts").glob("*.woff2")},
 }
 PUBLIC = r"/api/(search|images|suggest|departments|work/\d+)$"  # answers with nothing about you in them
 squeeze = functools.lru_cache(8)(functools.partial(gzip.compress, mtime=0))  # mtime=0: same file, same bytes, same ETag
@@ -86,7 +87,7 @@ MAX_FORM = 256 * 1024  # bytes of JSON; the longest honest one is the new order 
 # What the page may load. Blocks injected scripts, and other sites framing us (clickjacking).
 # blob: = a picture you picked, previewed before it's uploaded; data: = the small SVG icons in style.css
 CSP = ("default-src 'self'; img-src 'self' blob: data: https://*.metmuseum.org; "
-       "style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; "
+       "style-src 'self'; font-src 'self'; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 # HTTPS when cert.pem and key.pem are next to this file (see README); then cookies are Secure too
 CERT, KEY = build_db.ROOT / "cert.pem", build_db.ROOT / "key.pem"
@@ -152,10 +153,24 @@ def singular(word):
         return "" if artists * 3 > count(f'"{word}"') * 2 else word[:-1]  # two thirds: "pears" and "cars" are makers too
 
 
-def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None):
+@functools.lru_cache(maxsize=64)
+def in_rounds(query, args, museum):
+    """The ids of a feed, best first, at most 2 works per artist in each "round", so one artist can't fill the page.
+    query gives (id, artist, score). Kept for the next pages: the works only change with the file (museum = which one)."""
+    # shortcut: first 18 letters = same artist ("Katsushika Hokusai" = "Katsushika Hokusai 葛飾北斎"); an artist id column would be exact
+    with closing(connect()) as con:
+        works = sorted((score, oid, (artist or "")[:18] or oid) for oid, artist, score in con.execute(query, args))
+    before, rounds = Counter(), []
+    for score, oid, maker in works:
+        rounds.append((before[maker] // 2, score, oid))
+        before[maker] += 1
+    return tuple(oid for *_, oid in sorted(rounds))
+
+
+def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None, just_ids=False):
     """match = extra FTS query (the feed's taste), skip = art ids to leave out, only = art ids to choose from,
     boost = departments to push up (feed only), limit = works per page,
-    offset = instead of the page's."""
+    offset = instead of the page's, just_ids = only the ids, all of them."""
     get = lambda k: param(p, k)
     where, args, source = [], [], "art"
     start, end, text = century_of(get("q").lower())
@@ -227,28 +242,21 @@ def search(p, match=None, skip=(), boost=(), limit=PAGE, offset=None, only=None)
         order, order_args = "(art.id * ?) % 999983, art.id", [max(1, num(p, "seed"))]
 
     with closing(connect()) as con:
-        total = con.execute(f"SELECT count(*) FROM {source} {cond}", args).fetchone()[0]
+        if just_ids:
+            return {r[0] for r in con.execute(f"SELECT art.id FROM {source} {cond}", args)}
         query = f"SELECT art.* FROM {source} {cond} ORDER BY {order} LIMIT ? OFFSET ?"
         score_args = []
         if match:
-            # feed: at most 2 works per artist in each "round", so one artist can't fill the page.
-            # bm25 can't go inside a window function, so score first, then rank in an outer query.
-            # shortcut: first 18 letters = same artist ("Katsushika Hokusai" = "Katsushika Hokusai 葛飾北斎"); an artist id column would be exact
             score = order.removesuffix(", art.id")
             if boost:  # your favourite departments come a bit earlier
                 score += f" - (art.department IN ({','.join('?' * len(boost))})) * 3"
                 score_args = list(boost)
-            query = f"""SELECT * FROM (SELECT art.*, {score} AS score
-                                        FROM {source} {cond})
-                        ORDER BY (row_number() OVER (PARTITION BY coalesce(substr(nullif(artist, ''), 1, 18), id)
-                                                     ORDER BY score, id) - 1) / 2, score, id
-                        LIMIT ? OFFSET ?"""
-        # placeholders in SELECT come before the ones in WHERE, so score_args go first
-        found = con.execute(query, [*score_args, *args, *order_args, limit, max(0, num(p, "offset") if offset is None else offset)]).fetchall()
-    items = [as_work(r) for r in found]
-    for item in items:
-        item.pop("score", None)
-    return {"total": total, "page": PAGE, "items": items}
+            ids = in_rounds(f"SELECT art.id, art.artist, {score} FROM {source} {cond}", (*score_args, *args), build_db.DB.stat().st_ino)
+            start = max(0, num(p, "offset") if offset is None else offset)
+            return {"total": len(ids), "page": PAGE, "items": arts(ids[start:start + limit])}
+        total = con.execute(f"SELECT count(*) FROM {source} {cond}", args).fetchone()[0]
+        found = con.execute(query, [*args, *order_args, limit, max(0, num(p, "offset") if offset is None else offset)]).fetchall()
+    return {"total": total, "page": PAGE, "items": [as_work(r) for r in found]}
 
 
 def wider(p):
@@ -354,14 +362,15 @@ def audited_upload(save, uid, ip, *args):
         return save(uid, *args)
     except users_db.Bad as e:
         if e.code in (413, 415, 507):  # 507: the disk is nearly full, maybe someone is filling it
-            users_db.audit("upload_rejected", users_db.username_of(uid), ip, reason=str(e), head=args[-1][:8].hex())
+            data = args[-1]
+            if not isinstance(data, bytes):  # a sound: an open file
+                data.seek(0)
+                data = data.read(8)
+            users_db.audit("upload_rejected", users_db.username_of(uid), ip, reason=str(e), head=data[:8].hex())
         raise
 
 
-@functools.lru_cache(maxsize=512)
-def plain(text):
-    """Small letters without accents, like the search index."""
-    return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(c))
+plain = functools.lru_cache(maxsize=512)(users_db.plain)
 
 
 def suggest(text):
@@ -569,7 +578,7 @@ def thing_form(f, public=True):
             museum_spelling(f.get("artist")), f.get("public", public) is True)
 
 
-POEM_START = 800  # characters of a poem on the wall: a whole sonnet. The rest is one click away
+POEM_START = users_db.POEM_START
 
 
 def poem_view(p, kind):
@@ -579,7 +588,7 @@ def poem_view(p, kind):
     out = search({**p, "sort": ["old"]}, limit=len(ids), offset=0, only=ids)
     match = {}  # the poems with these words: the card shows one of them
     if words := plain(param(p, "q")).split():  # the words of the poem count too, not only the work's
-        match = {poem_id: art_id for poem_id, art_id, text in users_db.poem_texts(ids, kind) if all(word in plain(text) for word in words)}
+        match = users_db.poems_saying(words, ids, kind)
         said = list(set(match.values()) - {w["id"] for w in out["items"]})
         more = search({**p, "q": [""], "sort": ["old"]}, limit=len(said), offset=0, only=said)
         out = {**out, "total": out["total"] + more["total"], "items": out["items"] + more["items"]}
@@ -746,24 +755,25 @@ def feed(p, uid):
     else:
         out, uid = search(p), None  # the wall is the same for everyone
     page = max(0, num(p, "offset")) // PAGE
-    pool = users_db.made_by_people()
-    about = {m["art_id"] for m in pool if m["art_id"]}
-    fits = {w["id"]: w for w in search({**p, "sort": ["best"], "hl": ["0"]}, None, users_db.hidden_works(uid) if uid else (),
-                                       limit=len(about), offset=0, only=about)["items"]}
     words = plain(param(p, "q")).split()
+    pool = users_db.made_by_people(texts=bool(words))  # words to look for: the whole poems. Else their start, only of this page's
+    about = {m["art_id"] for m in pool if m["art_id"]}
+    fits = search({**p, "sort": ["best"], "hl": ["0"]}, None, users_db.hidden_works(uid) if uid else (), only=about, just_ids=True)
     filtered = any(param(p, key) for key in ("dept", "from", "to"))  # only works have a department and a date
     pool = [m for m in pool if (m["art_id"] in fits if m["art_id"] else
                                 not filtered and all(word in plain(f"{m['title']} {m['text']} {m['maker']} {m['display_name']}") for word in words))]
     here = pool[page * MADE_PER_PAGE:(page + 1) * MADE_PER_PAGE]
+    works = {w["id"]: w for w in arts([m["art_id"] for m in here if m["art_id"]])}
+    starts = {} if words else users_db.poem_starts([m["id"] for m in here if m["what"] == "poem"])
     mixed = [w for w in out["items"] if w["id"] not in {m["art_id"] for m in here}]
     for i, m in enumerate(here):
         if m["art_id"]:
-            m = {**fits[m["art_id"]], "reason": "It inspired a poem"}
+            m = {**works[m["art_id"]], "reason": "It inspired a poem"}
         mixed.insert(2 + i * (PAGE // MADE_PER_PAGE + 1), m)
     out["items"], out["made"] = [], []
     for thing in mixed:
         if "what" in thing:
-            out["made"].append({**thing, "text": thing["text"][:POEM_START], "at": len(out["items"])})
+            out["made"].append({**thing, "text": (thing["text"] or starts.get(thing["id"] if thing["what"] == "poem" else None, ""))[:POEM_START], "at": len(out["items"])})
         else:
             out["items"].append(thing)
     return out
@@ -779,11 +789,12 @@ def taste_feed(p, uid):
     mine = search(p, f"{ABOUT_THE_ART} : ({' OR '.join(map(phrase, terms))})", skip, favourite_departments(weighted),
                   TASTE_PER_PAGE, page * TASTE_PER_PAGE)
     pages = math.ceil(mine["total"] / TASTE_PER_PAGE)
-    # when the matches run out (few teapots match your taste), go on with everything else the search finds.
-    # "best" is a shuffle when no word is typed
-    limit, offset = ((EXPLORE_PER_PAGE, page * EXPLORE_PER_PAGE) if page < pages
-                     else (PAGE, pages * EXPLORE_PER_PAGE + (page - pages) * PAGE))
-    surprise = search({**p, "sort": ["best"]}, None, skip, limit=limit, offset=offset)
+    # the surprises are masterpieces: shuffling all 260,000 works for 8 took 0.15 s. When the matches run out (few teapots
+    # match your taste), go on with everything the search finds. "best" is a shuffle when no word is typed
+    if page < pages:
+        surprise = search({**p, "sort": ["best"], "hl": ["1"]}, None, skip, limit=EXPLORE_PER_PAGE, offset=page * EXPLORE_PER_PAGE)
+    else:
+        surprise = search({**p, "sort": ["best"]}, None, skip, limit=PAGE, offset=(page - pages) * PAGE)
     last_page = len(mine["items"]) < TASTE_PER_PAGE
     # another print of a work you saved or hid (the Met has several Great Waves) is the same work to you
     # shortcut: dropped after the query, so a page can have a few less; a "work group" column would be exact
@@ -807,7 +818,7 @@ def taste_feed(p, uid):
     if last_page:
         items += extra  # last page of matches: keep the surprises, then stop
     # the page counts in steps of PAGE, so "total" is in the same unit: PAGE per page with matches, then the rest
-    rest = max(0, surprise["total"] - pages * EXPLORE_PER_PAGE)
+    rest = surprise["total"] if page >= pages else PAGE  # not counted before you get there: "more" is enough
     return {"total": pages * PAGE + rest, "page": PAGE, "items": items, "taste": terms}
 
 
@@ -893,7 +904,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self, code, body, kind="application/json", headers=()):
         self.send_response(code)
-        self.send_header("Content-Type", kind if kind.startswith(("image/", "audio/")) else kind + "; charset=utf-8")
+        self.send_header("Content-Type", kind if kind.startswith(("image/", "audio/", "font/")) else kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         if kind == "application/json":
             self.send_header("Cache-Control", "no-store")  # answers can hold private data
@@ -963,8 +974,13 @@ class Handler(BaseHTTPRequestHandler):
     def send_sound(self, file, kind):
         """A recording, or the piece the player asks for ("Range: bytes=1000-"): Safari plays nothing without it,
         and nobody could jump to the middle."""
-        size, headers = file.stat().st_size, [("Accept-Ranges", "bytes"), ("Cache-Control", "no-cache")]  # like a picture: private at once
+        tag = f'"{file.stem}"'  # its name: the file never changes
+        size, headers = file.stat().st_size, [("Accept-Ranges", "bytes"), ("ETag", tag), ("Cache-Control", "no-cache")]  # like a picture: private at once
+        if self.headers.get("If-None-Match") == tag:
+            return self.send_revalidated(b"", kind, tag)
         asked = re.fullmatch(r"bytes=(\d{0,15})-(\d{0,15})", self.headers.get("Range", ""))
+        if self.headers.get("If-Range", tag) != tag:  # the rest of another file: all of this one
+            asked = None
         if not asked or not (asked[1] or asked[2]):
             return self.send(200, file.read_bytes(), kind, headers)
         first = int(asked[1]) if asked[1] else max(0, size - int(asked[2]))  # "-500": the last 500
@@ -1030,6 +1046,9 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in FILES:
             name, kind = FILES[u.path]
             body = (build_db.ROOT / name).read_bytes()
+            if kind == "font/woff2":  # packed already, and a new version would get a new name
+                self.send(200, body, kind, [("Cache-Control", "public, max-age=31536000")])
+                return SENT
             headers = [("Vary", "Accept-Encoding")]
             # only public things (see PUBLIC too): compressed answers with private data can leak it through their size (BREACH)
             if "gzip" in self.headers.get("Accept-Encoding", ""):
@@ -1041,11 +1060,15 @@ class Handler(BaseHTTPRequestHandler):
         # only names we made ourselves (32 hex + .jpg/.png): no "../" tricks possible
         if m := re.fullmatch(r"/uploads/([0-9a-f]{32})\.(jpg|png)", u.path):
             file = users_db.UPLOADS / f"{m[1]}.{m[2]}"
+            small = users_db.UPLOADS / users_db.small_name(file.name)
             if not file.exists() or not users_db.can_see_file(file.name, uid):  # 404 either way: nothing revealed
                 raise users_db.Bad(404, "not found")
             # asked again every time (a 304 costs almost nothing): a picture made private stops showing,
             # even in the browser of someone who saw it while it was public
-            self.send_revalidated(file.read_bytes(), "image/jpeg" if m[2] == "jpg" else "image/png", f'"{m[1]}"')
+            if u.query == "small" and small.exists():  # its copy for the wall. The picture itself decides who may see it
+                self.send_revalidated(small.read_bytes(), "image/jpeg", f'"{m[1]}-small"')
+            else:
+                self.send_revalidated(file.read_bytes(), "image/jpeg" if m[2] == "jpg" else "image/png", f'"{m[1]}"')
             return SENT
         if m := re.fullmatch(r"/uploads/([0-9a-f]{32}\.(mp3|m4a))", u.path):
             file = users_db.UPLOADS / m[1]
@@ -1130,6 +1153,14 @@ class Handler(BaseHTTPRequestHandler):
         users_db.audit("unknown_path", users_db.username_of(uid) if uid else None, self.client_address[0],
                        method=self.command, path=self.path[:200])
 
+    def receive(self, size):
+        users_db.UPLOADS.mkdir(exist_ok=True)
+        file = tempfile.TemporaryFile(dir=users_db.UPLOADS)  # not /tmp: often that is the memory
+        while size and (piece := self.rfile.read(min(size, 65536))):
+            file.write(piece)
+            size -= len(piece)
+        return file
+
     def post(self, u, uid):
         size = self.headers.get("Content-Length", "0")
         if not re.fullmatch(r"[0-9]{1,15}", size):  # isdigit() says yes to "²", and int() then crashes
@@ -1143,11 +1174,12 @@ class Handler(BaseHTTPRequestHandler):
                 raise users_db.Bad(413, "Recordings must be under 20 MB")
         elif size > (users_db.MAX_UPLOAD if picture else MAX_FORM):
             raise users_db.Bad(413, "Pictures must be under 5 MB" if picture else "Request too big")
-        body = self.rfile.read(size)
-        if len(body) < size:  # the tab was closed halfway: not half a picture
+        # a sound waits on the disk, not in the memory: 32 of 20 MB may come at once. The file has no name, and goes with this request
+        body = self.receive(size) if sound else self.rfile.read(size)
+        if (body.tell() if sound else len(body)) < size:  # the tab was closed halfway: not half a picture
             raise users_db.Bad(400, "Only part of it arrived")
 
-        def form():
+        def form(body=body):
             try:
                 f = json.loads(body or b"{}")
                 json.dumps(f, ensure_ascii=False).encode()  # half a character ("\ud800") can't be stored or hashed
@@ -1299,9 +1331,10 @@ class Handler(BaseHTTPRequestHandler):
             f = form()
             return {"id": users_db.add_poem(uid, *poem_form(f))}
         if sound:
-            return {"id": audited_upload(users_db.add_recording, uid, ip, param(parse_qs(u.query), "title"), body)}
+            return {"id": audited_upload(users_db.add_recording, uid, ip, thing_form(form(unquote(self.headers.get("X-Fields", "")))), body)}
         if u.path == "/api/shelf":
-            return {"id": users_db.add_thing(uid, *thing_form(form()))}
+            f = form()
+            return {"id": users_db.add_thing(uid, *thing_form(f), back=f.get("back"))}
         with denials_logged(uid, ip, u.path):  # someone else's collection, picture or poem answers 404
             if m := re.fullmatch(r"/api/shelf/(\d{1,9})/(edit|delete)", u.path):
                 if m[2] == "delete":
@@ -1328,7 +1361,10 @@ class Handler(BaseHTTPRequestHandler):
                     f = form()
                     users_db.update_collection(uid, cid, f.get("name"), f.get("description"), f.get("public"))
                 elif action == "pics":
-                    audited_upload(users_db.add_pic, uid, ip, cid, body)
+                    # the small copy comes after the picture, in the same body: X-Small says how long it is
+                    small = int(self.headers["X-Small"]) if re.fullmatch(r"[1-9]\d{0,6}", self.headers.get("X-Small", "")) else 0
+                    cut = max(0, size - small)
+                    audited_upload(lambda uid, cid, data: users_db.add_pic(uid, cid, data, body[cut:]), uid, ip, cid, body[:cut])
                 elif action == "order":
                     users_db.reorder(uid, cid, form().get("order"))
                 else:

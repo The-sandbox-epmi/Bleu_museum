@@ -2,6 +2,9 @@
 
 Needs Chrome (nothing else to install). It visits twice at once: on a computer, and on an upright tablet that
 blocks storage and pinches like an iPad. On a small museum of its own, and offline: the Met is never asked.
+
+The same visits in Safari's engine and Firefox too, with Playwright (npm install playwright-core, npx playwright-core install webkit firefox):
+    PLAYWRIGHT=/its/folder/node_modules/playwright-core python3 -m unittest tests.test_page
 """
 import contextlib
 import json
@@ -38,6 +41,18 @@ if (visit === 'tablet') {
 }
 """
 ended = queue.Queue()  # (visit, what went wrong)
+
+PLAYWRIGHT = os.environ.get("PLAYWRIGHT")
+# node -e OTHERS playwright-core browser width height address: opens the page and stays, until it is stopped
+OTHERS = """
+const [folder, browser, width, height, address] = process.argv.slice(1);
+require(folder)[browser].launch().then(async open => {
+  const page = await open.newPage({ viewport: { width: +width, height: +height }, locale: 'en-US' });
+  await page.route(url => url.hostname !== 'localhost', route => route.abort());
+  page.on('console', line => console.error(line.text()));
+  await page.goto(address);
+});
+"""
 
 
 class Visited(server.Handler):
@@ -81,8 +96,31 @@ class French(unittest.TestCase):
 
 
 class Page(test_accounts.TinyMuseum, test_accounts.Base):
-    @unittest.skipUnless(CHROME, "needs Chrome")
+    maxDiff = None
+    browser = "chrome"
+
+    def open(self, visit, width, height, address):
+        """The browser, started on that page. What it says goes in the file that comes back."""
+        said = tempfile.TemporaryFile()
+        self.addCleanup(said.close)
+        if self.browser == "chrome":
+            profile = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, profile, ignore_errors=True)
+            command = [CHROME, "--headless=new", f"--user-data-dir={profile}", f"--window-size={width},{height}", "--no-first-run",
+                       "--use-mock-keychain", "--password-store=basic",  # it must not ask for your keychain
+                       "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost",  # offline
+                       address]
+        else:
+            command = ["node", "-e", OTHERS, os.path.abspath(PLAYWRIGHT), self.browser, str(width), str(height), address]
+        running = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=said,
+                                   env={**os.environ, "LANGUAGE": "en", "LANG": "en_US.UTF-8"})  # page.js reads the English page
+        self.addCleanup(running.wait)
+        self.addCleanup(running.kill if self.browser == "chrome" else running.terminate)  # node closes its browser first
+        return said
+
     def test_a_visit(self):
+        if not (CHROME if self.browser == "chrome" else PLAYWRIGHT):
+            self.skipTest(f"no {self.browser} here: see the top of this file")
         cat = {"Title": "Sleeping cat", "Artist Display Name": "Utagawa Kuniyoshi|Hobbs, Brockunier and Company", "Tags": "Cats", "Is Highlight": "True"}
         self.build({"Object ID": 1, **cat}, {"Object ID": 2, **cat, "Title": "Two cats"},
                    {"Object ID": 3, "Title": "Vase", "Is Highlight": "True"}, {"Object ID": 4, "Title": "Bowl", "Is Highlight": "True"},
@@ -94,21 +132,9 @@ class Page(test_accounts.TinyMuseum, test_accounts.Base):
             con.execute("UPDATE images SET large = '/icon.png?front', extra = '[\"/icon.png?back\"]' WHERE id = 1")
         site = self.serve(Visited)
 
-        said = {}  # visit -> what Chrome prints: only worth reading when its visit never ends
-        for visit, size in ("computer", "1280,900"), ("tablet", "820,1180"):
-            profile = tempfile.mkdtemp()
-            self.addCleanup(shutil.rmtree, profile, ignore_errors=True)
-            said[visit] = tempfile.TemporaryFile()
-            self.addCleanup(said[visit].close)
-            chrome = subprocess.Popen(
-                [CHROME, "--headless=new", f"--user-data-dir={profile}", f"--window-size={size}", "--no-first-run",
-                 "--use-mock-keychain", "--password-store=basic",  # it must not ask for your keychain
-                 "--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost",  # offline
-                 f"http://localhost:{site.server_port}/?visit={visit}#work/3"],  # a link to a work, as someone shares it
-                stdout=subprocess.DEVNULL, stderr=said[visit],
-                env={**os.environ, "LANGUAGE": "en", "LANG": "en_US.UTF-8"})  # page.js reads the English page
-            self.addCleanup(chrome.wait)
-            self.addCleanup(chrome.kill)
+        # visit -> what the browser prints: only worth reading when its visit never ends
+        said = {visit: self.open(visit, *size, f"http://localhost:{site.server_port}/?visit={visit}#work/3")  # a link to a work, as someone shares it
+                for visit, *size in (("computer", 1280, 900), ("tablet", 820, 1180))}
         found = {}
         with contextlib.suppress(queue.Empty):
             while len(found) < len(said):
@@ -117,6 +143,14 @@ class Page(test_accounts.TinyMuseum, test_accounts.Base):
         for visit, output in said.items():
             if visit not in found:
                 output.seek(0)
-                found[visit] = "never ended. Chrome said: " + output.read().decode(errors="replace")[-1000:]
-        self.assertEqual(found, {"computer": [], "tablet": []})
+                found[visit] = "never ended. The browser said: " + output.read().decode(errors="replace")[-1000:]
+        self.assertEqual(found, dict.fromkeys(said, []))
         self.assertNotIn("server_error", users_db.AUDIT_LOG.read_text(encoding="utf-8"))
+
+
+class Safari(Page, test_accounts.Base):  # its engine
+    browser = "webkit"
+
+
+class Firefox(Page, test_accounts.Base):
+    browser = "firefox"

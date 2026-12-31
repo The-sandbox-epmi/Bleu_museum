@@ -25,6 +25,12 @@ All the tests, about 80 seconds with 4 at a time (the sum of the "Ran" lines is 
 grep -oP '^class \K\w+(?=\(.*(TestCase|Base)\))' tests/test_*.py | grep -v ':Base$' | sed 's|/|.|; s|\.py:|.|' | xargs -P4 -n1 python3 -m unittest
 ```
 
+The same visit in the three browsers, one after the other (Playwright: see the top of `tests/test_page.py`):
+
+```
+PLAYWRIGHT=FOLDER/node_modules/playwright-core python3 -m unittest tests.test_page
+```
+
 ## Allowed
 - **Commit** finished, tested work to local `main` without asking. One change, one commit.
 - **Undo** your own commit with `git revert` if the live site breaks.
@@ -47,6 +53,9 @@ Its instructions: [.claude/agents/reviewer.md](.claude/agents/reviewer.md). It h
 - **What:** bugs, speed, finish, ease, access, safety, code. **Everything it finds goes in `TASK.md`**, small things too.
 - **It never fixes.** The builder commits the list, then takes the tasks from the top.
 - **One pass, then stop.** A fix is checked by its "Done when", not by a new review of the whole site.
+
+## The designer
+Its instructions: [.claude/agents/designer.md](.claude/agents/designer.md). For a redesign the owner asks for, with the apple-design skill (installed in `~/.claude/skills`, from github.com/dickwu/apple-design-skill). Same loop, own copy, one page at a time. The agent that called it looks at the pictures, then merges.
 
 ## By itself
 When new tasks arrive in `TASK.md`, the loop starts on them without being asked: `.claude/new-tasks.py` checks each time Claude is about to stop. "Ideas" don't count.

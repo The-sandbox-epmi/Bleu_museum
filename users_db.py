@@ -2,6 +2,7 @@ import base64
 import hashlib
 import hmac
 import json
+import mmap
 import os
 import re
 import secrets
@@ -33,7 +34,8 @@ upload_lock = threading.Lock()  # one upload (or delete of files) at a time: see
 request = threading.local()  # the HTTP request this thread is answering: server.py puts its ip and User-Agent here
 SESSION_DAYS = 30
 MAX_SESSIONS = 20  # devices logged in at once, per account: the oldest is logged out
-MAX_UPLOAD = 5 * 1024 * 1024  # 5 MB
+MAX_UPLOAD = 5 * 1024 * 1024  # 5 MB, with its small copy
+MAX_SMALL = 400 * 1024        # that small copy
 MAX_PIXELS = 25_000_000  # per picture; the page shrinks uploads to 2400 px a side (5.8 million)
 MAX_PICS = 500         # per account: with 5 MB each, one account can't fill the disk
 MIN_FREE = 5 * 1024**3  # bytes: ten accounts can (25 GB). Under 5 GB free, no more pictures: the computer needs the rest
@@ -44,8 +46,9 @@ MAX_ARTISTS = 50       # favorite artists on a profile
 MAX_THINGS = 200      # songs, books and recordings on a profile
 MAX_SOUND = 20 * 1024 * 1024  # 20 MB: about 20 minutes of music
 MAX_SOUNDS = 30       # recordings per account: 600 MB
-MAX_POEMS = 100        # per account: a profile sends them all, 5,000 characters each
+MAX_POEMS = 100        # poems and stories per account
 POEM_KINDS = ("free", "haiku", "tanka", "quatrain", "cinquain", "limerick", "sonnet", "acrostic", "story")  # like KINDS in app.js
+POEM_START = 800       # characters of a poem on the wall or beside its work: a whole sonnet. The rest is one click away
 MAX_STORY = 30_000     # characters: about ten pages. A poem: 5,000
 # feed: how much each signal says about your taste
 SAVE_WEIGHT = 3     # you saved it in a collection
@@ -156,7 +159,8 @@ CREATE TABLE IF NOT EXISTS poems (
     public  INTEGER NOT NULL DEFAULT 1,
     art_id  INTEGER,  -- the work it's about, if any
     kind    TEXT NOT NULL DEFAULT 'free',  -- one of POEM_KINDS
-    pinned  INTEGER NOT NULL DEFAULT 0  -- 1 = first on the profile, one per person
+    pinned  INTEGER NOT NULL DEFAULT 0,  -- 1 = first on the profile, one per person
+    plain   TEXT  -- its title and words in small letters without accents, to search in
 );
 CREATE INDEX IF NOT EXISTS poems_user ON poems(user_id);
 CREATE TABLE IF NOT EXISTS poem_likes (
@@ -238,6 +242,12 @@ def init():
             con.execute("ALTER TABLE poems ADD COLUMN kind TEXT NOT NULL DEFAULT 'free'")
         if "pinned" not in columns("poems"):
             con.execute("ALTER TABLE poems ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        if "plain" not in columns("poems"):
+            con.execute("ALTER TABLE poems ADD COLUMN plain TEXT")
+        for row in con.execute("SELECT id, title, body FROM poems WHERE plain IS NULL").fetchall():
+            con.execute("UPDATE poems SET plain = ? WHERE id = ?", (plain(f"{row['title']} {row['body']}"), row["id"]))
+        # everything the feed asks about poems, except their words
+        con.execute("CREATE INDEX IF NOT EXISTS poems_made ON poems(public, art_id, user_id, created, kind, title)")
         if "file" not in columns("shelf"):
             con.execute("ALTER TABLE shelf ADD COLUMN file TEXT")
         con.execute("CREATE INDEX IF NOT EXISTS poems_art ON poems(art_id)")  # here: an old table has no art_id before
@@ -866,6 +876,11 @@ def reorder_artists(uid, names):
                         [(uid, name, added[name]) for name in names])
 
 
+def plain(text):
+    """Small letters without accents, like the search index."""
+    return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(c))
+
+
 def poem_fields(title, body, public, art_id, kind):
     if kind not in POEM_KINDS:
         raise Bad(400, "No such type of poem")
@@ -894,7 +909,7 @@ def poems_about(art_ids, each=1, kind="", viewer=None, first=(), before=0):
     before = only the poems older than this one, counted from there."""
     with closing(connect()) as con:
         rows = con.execute(f"""SELECT * FROM (
-                                 SELECT m.id, m.title, m.body, m.kind, m.art_id, u.username, p.display_name, {LIKES},
+                                 SELECT m.id, m.title, substr(m.body, 1, {POEM_START}) AS body, m.kind, m.art_id, u.username, p.display_name, {LIKES},
                                         count(*) OVER (PARTITION BY m.art_id) AS n,
                                         row_number() OVER (PARTITION BY m.art_id ORDER BY m.id IN ({','.join('?' * len(first))}) DESC, m.id DESC) AS place
                                  FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
@@ -917,15 +932,22 @@ def works_with_poems(kind="", limit=500):
                                              GROUP BY art_id ORDER BY max(id) DESC LIMIT ?""", (kind, kind, limit))]
 
 
-def made_by_people(limit=1000):
-    """What people made and show to everyone, for the feed: poems, pictures, songs, books, collections with a saved work
+def poem_starts(ids):
+    """{poem id: how it begins}"""
+    with closing(connect()) as con:
+        return dict(tuple(r) for r in con.execute(f"SELECT id, substr(body, 1, ?) FROM poems WHERE id IN ({','.join('?' * len(ids))})", (POEM_START, *ids)))
+
+
+def made_by_people(limit=1000, texts=True):
+    """What people made and show to everyone, for the feed: poems, pictures, songs, books, recordings, collections with a saved work
     (one of pictures only shows through its pictures).
     Everyone's newest first, then everyone's second newest: 30 pictures by one person don't hide the others.
-    what = poem, pic, collection, song or book. A work with poems is there once, by its newest."""
+    what = poem, pic, collection, song, book or recording. A work with poems is there once, by its newest.
+    texts = with the words of the poems (reading 1,000 long stories takes 0.3 s; without, an index is enough)."""
     with closing(connect()) as con:
         return [dict(r) for r in con.execute(f"""
             WITH made AS (
-              SELECT 'poem' AS what, id, user_id, title, body AS text, kind, art_id, created, NULL AS file, NULL AS collection, '' AS maker
+              SELECT 'poem' AS what, id, user_id, title, {'body' if texts else "''"} AS text, kind, art_id, created, NULL AS file, NULL AS collection, '' AS maker
               FROM poems WHERE public = 1 AND (art_id IS NULL OR id IN (SELECT max(id) FROM poems WHERE public = 1 GROUP BY art_id))
               UNION ALL
               SELECT 'pic', p.id, c.user_id, coalesce(p.title, ''), c.name, '', NULL, p.created, p.filename, c.id, ''
@@ -941,13 +963,15 @@ def made_by_people(limit=1000):
                      made.created DESC, what, made.id DESC LIMIT ?""", (limit,))]
 
 
-def poem_texts(art_ids, kind=""):
-    """[(poem id, art id, title + words + writer)] of the public poems about these works, to search in."""
+def poems_saying(words, art_ids, kind=""):
+    """{poem id: art id} of the public poems about these works that have all these words (plain ones) in their title, their lines
+    or their writer's name."""
     with closing(connect()) as con:
-        return [tuple(r) for r in con.execute(f"""SELECT m.id, m.art_id, m.title || ' ' || m.body || ' ' || p.display_name
-                                                  FROM poems m JOIN profiles p ON p.user_id = m.user_id
-                                                  WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))})
-                                                  AND (? = '' OR m.kind = ?)""", (*art_ids, kind, kind))]
+        con.create_function("plain", 1, plain, deterministic=True)
+        return dict(tuple(r) for r in con.execute(f"""SELECT m.id, m.art_id FROM poems m JOIN profiles p ON p.user_id = m.user_id
+                                                      WHERE m.public = 1 AND m.art_id IN ({','.join('?' * len(art_ids))}) AND (? = '' OR m.kind = ?)
+                                                      {'AND (instr(m.plain, ?) OR instr(plain(p.display_name), ?))' * len(words)}""",
+                                                  (*art_ids, kind, kind, *(word for word in words for _ in range(2)))))
 
 
 def add_poem(uid, title, body, public=True, art_id=None, kind="free"):
@@ -956,14 +980,15 @@ def add_poem(uid, title, body, public=True, art_id=None, kind="free"):
         con.execute("BEGIN IMMEDIATE")  # like create_collection
         if con.execute("SELECT count(*) FROM poems WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_POEMS:
             raise Bad(403, f"You have {MAX_POEMS} poems, the most there can be: delete one first")
-        return con.execute("INSERT INTO poems (title, body, public, art_id, kind, user_id) VALUES (?, ?, ?, ?, ?, ?)", (*fields, uid)).lastrowid
+        return con.execute("INSERT INTO poems (title, body, public, art_id, kind, plain, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                           (*fields, plain(f"{fields[0]} {fields[1]}"), uid)).lastrowid
 
 
 def edit_poem(uid, poem_id, title, body, public, art_id, kind="free"):
     fields = poem_fields(title, body, public, art_id, kind)
     with closing(connect()) as con, con:
-        if not con.execute("UPDATE poems SET title = ?, body = ?, public = ?, art_id = ?, kind = ? WHERE id = ? AND user_id = ?",
-                           (*fields, poem_id, uid)).rowcount:
+        if not con.execute("UPDATE poems SET title = ?, body = ?, public = ?, art_id = ?, kind = ?, plain = ? WHERE id = ? AND user_id = ?",
+                           (*fields, plain(f"{fields[0]} {fields[1]}"), poem_id, uid)).rowcount:
             raise Bad(404, "No such poem")
 
 
@@ -1017,7 +1042,8 @@ def thing_fields(kind, title, maker, link, note, art_id, artist, public):
             art_id, text(artist or "", "Artist", 0, 100) or None, int(bool(public)))
 
 
-def add_thing(uid, *fields):
+def add_thing(uid, *fields, back=None):
+    """back = the id it had, for Undo: it goes back to its place, if that id is free and isn't after the newest."""
     fields = thing_fields(*fields)
     if fields[0] == "recording":  # only add_recording() has the sound
         raise Bad(400, "A song or a book")
@@ -1025,13 +1051,18 @@ def add_thing(uid, *fields):
         con.execute("BEGIN IMMEDIATE")  # like create_collection
         if con.execute("SELECT count(*) FROM shelf WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_THINGS:
             raise Bad(403, f"You have {MAX_THINGS} songs and books, the most there can be: delete one first")
-        return con.execute("""INSERT INTO shelf (kind, title, maker, link, note, art_id, artist, public, user_id)
-                              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", (*fields, uid)).lastrowid
+        newest = con.execute("SELECT max(id) FROM shelf").fetchone()[0] or 0
+        free = type(back) is int and 0 < back <= newest + 1 and not con.execute("SELECT 1 FROM shelf WHERE id = ?", (back,)).fetchone()
+        return con.execute("""INSERT INTO shelf (kind, title, maker, link, note, art_id, artist, public, user_id, id, created)
+                              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, coalesce((SELECT min(created) FROM shelf WHERE id > ?), CURRENT_TIMESTAMP))""",
+                           (*fields, uid, back if free else None, back if free else None)).lastrowid
 
 
-def add_recording(uid, title, data):
-    """The sound first, private: edit_thing() adds the rest of the form, and shows it to others."""
-    title = text(title, "Title", 1, 150)
+def add_recording(uid, fields, sound):
+    """sound = an open file: read here, one at a time, or twenty uploads at once would fill the memory."""
+    fields = thing_fields(*fields)
+    if fields[0] != "recording":
+        raise Bad(400, "A song or a book")
     with upload_lock:  # like add_pic
         with closing(connect()) as con:
             every, sounds = con.execute("SELECT count(*), count(file) FROM shelf WHERE user_id = ?", (uid,)).fetchone()
@@ -1039,10 +1070,11 @@ def add_recording(uid, title, data):
             raise Bad(403, f"You have {MAX_SOUNDS} recordings, the most there can be: delete one first")
         if every >= MAX_THINGS:
             raise Bad(403, f"You have {MAX_THINGS} songs and books, the most there can be: delete one first")
-        name = save_sound(data)
+        name = save_sound(sound)
         try:
             with closing(connect()) as con, con:
-                return con.execute("INSERT INTO shelf (kind, title, file, public, user_id) VALUES ('recording', ?, ?, 0, ?)", (title, name, uid)).lastrowid
+                return con.execute("""INSERT INTO shelf (kind, title, maker, link, note, art_id, artist, public, user_id, file)
+                                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""", (*fields, uid, name)).lastrowid
         except Exception:
             remove_file(name)
             raise
@@ -1075,41 +1107,74 @@ def things_about(art_id, makers, viewer, limit=30):
             ORDER BY s.art_id IS ? DESC, s.id DESC LIMIT ?""", (art_id, *makers, viewer or 0, art_id, limit))]
 
 
-def save_sound(data):
-    """Check a recording (MP3 or M4A), take its hidden data out and save it under a random name. Returns that name."""
-    if len(data) > MAX_SOUND:
+def save_sound(sound):
+    """Check a recording (an open file: MP3 or M4A), take its hidden data out and save it under a random name. Returns that name."""
+    size = sound.seek(0, os.SEEK_END)
+    if size > MAX_SOUND:
         raise Bad(413, "Recordings must be under 20 MB")
-    ext = ".m4a" if data[4:8] == b"ftyp" else ".mp3"
-    data = strip_m4a(data) if ext == ".m4a" else strip_mp3(data)
-    if not data:
+    pieces = []
+    if size:  # read from the disk where it is: Python keeps the memory of 20 MB copies. What strip_m4a() blanks isn't written to that file
+        data = mmap.mmap(sound.fileno(), 0, access=mmap.ACCESS_COPY)
+        ext, strip = (".m4a", strip_m4a) if data[4:8] == b"ftyp" else (".mp3", strip_mp3)
+        pieces = strip(data)
+    if not pieces:
         raise Bad(415, "Only MP3 or M4A recordings")
-    return store(data, ext)
+    return store(pieces, ext)
+
+
+MP3_FRAME = re.compile(rb"\xff[\xe2\xe3\xf2\xf3\xfa\xfb][\x10-\xef]")  # eleven ones, a version, layer 3, and a bit rate that exists
+MP3_RATES = {True: (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320), False: (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)}
+
+
+def mp3_frame(data, at):
+    """The size of the piece of sound (1/40 of a second) that starts here. 0: none does."""
+    head = data[at:at + 4]
+    if len(head) < 4 or not MP3_FRAME.match(head) or head[2] & 12 == 12:
+        return 0
+    version = head[1] >> 3 & 3  # 3: MPEG 1. 2: MPEG 2, half the frequency. 0: MPEG 2.5, a quarter
+    hertz = (44100, 48000, 32000)[head[2] >> 2 & 3] // {3: 1, 2: 2, 0: 4}[version]
+    return (144 if version == 3 else 72) * 1000 * MP3_RATES[version == 3][head[2] >> 4] // hertz + (head[2] >> 1 & 1)
 
 
 def strip_mp3(data):
-    """Only the sound: not the tags before and after it (title, comments, cover, sometimes a place). b"" when it's no MP3."""
-    while data[:3] == b"ID3" and len(data) > 10:
+    """Only the pieces of sound, one after the other: what is before, between and after them goes, whatever its format
+    (ID3, APE, Lyrics3: title, comments, cover, sometimes a place). [] when it's no MP3."""
+    at = 0
+    while data[at:at + 3] == b"ID3" and len(data) > at + 10:  # its size is written: a cover may look like sound
         size = 0
-        for byte in data[6:10]:  # 7 bits in each
+        for byte in data[at + 6:at + 10]:  # 7 bits in each
             size = size << 7 | byte & 127
-        data = data[10 + size + (10 if data[5] & 16 else 0):]
-    data = data.lstrip(b"\0")
-    if data[-128:-125] == b"TAG":
-        data = data[:-128]
-    # a frame starts with 11 ones; then a version, a layer, a bit rate and a frequency that exist
-    real = len(data) > 4 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0 and data[1] & 0x18 != 8 and data[1] & 6 == 2 \
-        and data[2] & 0xF0 != 0xF0 and data[2] & 0x0C != 0x0C
-    return data if real else b""
+        at += 10 + size + (10 if data[at + 5] & 16 else 0)
+    runs, end, frames, misses = [], -1, 0, 0  # runs: [from, to], pieces that follow each other
+    while found := MP3_FRAME.search(data, at):
+        at = found.start()
+        size = mp3_frame(data, at)
+        after = at + size
+        # right after another piece, or followed by one: four bytes alone can be chance
+        if size and after <= len(data) and (at == end or after == len(data) or mp3_frame(data, after)):
+            if at == end:
+                runs[-1][1] = after
+            else:
+                runs.append([at, after])
+            at = end = after
+            frames += 1
+        else:
+            at += 1
+            misses += 1
+            if misses > 100_000:  # made to keep the server busy
+                return []
+    view = memoryview(data)
+    return [view[start:stop] for start, stop in runs] if frames >= 10 else []  # a quarter of a second
 
 
 def strip_m4a(data):
-    """The same file with its tags and dates blank (a voice memo may say where you were). Each box keeps its size:
-    the file says where the sound is by counting bytes. b"" when it's no M4A, or has pictures: a video."""
-    out, seen = bytearray(data), set()
+    """The same file, changed in place: its tags and dates are blank (a voice memo may say where you were). Each box keeps its size:
+    the file says where the sound is by counting bytes. [] when it's no M4A, or has pictures: a video."""
+    seen = set()
 
     def walk(at, end):
         while at + 8 <= end:
-            size, kind, head = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8], 8
+            size, kind, head = int.from_bytes(data[at:at + 4], "big"), bytes(data[at + 4:at + 8]), 8
             if size == 1:  # a long one: 64 bits, after the name
                 size, head = int.from_bytes(data[at + 8:at + 16], "big"), 16
             size = size or end - at  # 0: to the end
@@ -1121,17 +1186,17 @@ def strip_m4a(data):
                 if not walk(body, at + size):
                     return False
             elif kind in (b"udta", b"meta", b"uuid"):
-                out[at + 4:at + 8] = b"free"
-                out[body:at + size] = bytes(size - head)
+                data[at + 4:at + 8] = b"free"
+                data[body:at + size] = bytes(size - head)
             elif kind in (b"mvhd", b"tkhd", b"mdhd"):  # made, changed: 4 bytes each, or 8
                 dates = min(16 if data[body] else 8, size - head - 4)
-                out[body + 4:body + 4 + dates] = bytes(max(0, dates))
+                data[body + 4:body + 4 + dates] = bytes(max(0, dates))
             elif kind == b"hdlr":
-                seen.add(data[body + 8:body + 12])
+                seen.add(bytes(data[body + 8:body + 12]))
             at += size
         return at == end
 
-    return bytes(out) if walk(0, len(data)) and {b"moov", b"mdat", b"soun"} <= seen and b"vide" not in seen else b""
+    return [data] if walk(0, len(data)) and {b"moov", b"mdat", b"soun"} <= seen and b"vide" not in seen else []
 
 
 def save_upload(data):
@@ -1146,16 +1211,17 @@ def save_upload(data):
         raise Bad(415, "That picture can't be read: save it again as JPEG or PNG")
     if width * height > MAX_PIXELS:  # 5 MB can hold 50000 x 50000 px of one colour: it'd freeze every viewer's tab
         raise Bad(413, f"That picture is too big: at most {MAX_PIXELS // 1_000_000} million pixels")
-    return store((strip_jpeg if ext == ".jpg" else strip_png)(data), ext)
+    return store([(strip_jpeg if ext == ".jpg" else strip_png)(data)], ext)
 
 
-def store(data, ext):
+def store(pieces, ext):
     UPLOADS.mkdir(exist_ok=True)
     if shutil.disk_usage(UPLOADS).free < MIN_FREE:
         raise Bad(507, "The server has no room for more pictures")
     name = secrets.token_hex(16) + ext  # random: users never choose a path on our disk
     try:
-        (UPLOADS / name).write_bytes(data)
+        with open(UPLOADS / name, "wb") as file:
+            file.writelines(pieces)
     except OSError:  # disk full halfway: half a file that no row points to would stay forever
         remove_file(name)
         raise
@@ -1221,6 +1287,7 @@ def can_see_file(name, viewer):
 def remove_file(name):
     if name:
         (UPLOADS / name).unlink(missing_ok=True)
+        (UPLOADS / small_name(name)).unlink(missing_ok=True)
 
 
 def set_avatar(uid, data):
@@ -1408,7 +1475,13 @@ def remove_art(uid, cid, art_id):
 
 # ---------- 7. Pictures ----------
 
-def add_pic(uid, cid, data):
+def small_name(name):
+    """The small copy of a picture, for the wall and the lists: beside it on the disk. Pictures from before have none."""
+    return name.rsplit(".", 1)[0] + "-small.jpg"
+
+
+def add_pic(uid, cid, data, small=b""):
+    """small = the page's own small copy (a JPEG). One that isn't small, or isn't a JPEG, is left out."""
     # one upload at a time: 10 sent at once would all pass the count before any row exists
     with upload_lock:
         with closing(connect()) as con, con:
@@ -1419,6 +1492,8 @@ def add_pic(uid, cid, data):
                 raise Bad(403, f"You have {MAX_PICS} pictures, the most there can be: delete some first")
         name = save_upload(data)
         try:
+            if small.startswith(b"\xff\xd8\xff") and len(small) <= MAX_SMALL and 0 < max(picture_size(small)) <= 1000:
+                (UPLOADS / small_name(name)).write_bytes(strip_jpeg(small))
             with closing(connect()) as con, con:
                 return con.execute("INSERT INTO pics (collection_id, filename, position) VALUES (?, ?, ?)",
                                    (cid, name, next_position(con, cid))).lastrowid

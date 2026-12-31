@@ -55,8 +55,6 @@ function iconOf(id) {
   return $(id).querySelector('svg').cloneNode(true);
 }
 
-$('title-font').media = 'all';  // see index.html: the page is there already, now the titles get their font
-
 function newSeed() {
   return 1 + Math.floor(Math.random() * 900000);
 }
@@ -369,7 +367,7 @@ function madeCard({ what, id, title, text, kind, file, collection, maker, userna
     return card;
   }
   const [, type, key] = what === 'pic' ? ['', 'pic', file] : file.match(/^(\w+):(.*)$/);
-  if (type === 'pic') card.work.images = Promise.resolve({ small: '/uploads/' + key, large: '', extra: [] });
+  if (type === 'pic') card.work.images = Promise.resolve(uploaded(key));
   else card.work.images = getImages({ id: Number(key) });
   const label = make('span', 'label');
   const name = make('b', '', card.work.title);
@@ -589,7 +587,7 @@ function showEnd(meant, wider = {}, withheld = null) {
         make('p', '', t('Neither in the poems, nor in the works they are about.')),
         widenButton(t('Clear the search'), () => { $('search').value = ''; }));
     }
-    return box.replaceChildren(make('h2', '', t('No poem like this yet')), make('p', '', t('Yours can be the first: open a work, then “Write a poem”.')),
+    return box.replaceChildren(make('h2', '', t('No poem like this yet')), make('p', '', t('Yours can be the first: open a work, then “Add…”.')),
       widenButton(t('See all the art'), () => { $('sort').value = 'best'; }));
   }
   if (total > 0) {
@@ -687,8 +685,10 @@ function showChosen() {
     };
     return button;
   };
-  $('poems-only').ariaPressed = String($('sort').value.startsWith('poems'));  // it says so itself: no chip for "All poems"
-  const menus = [['department', ''], ['era', ''], ['sort', 'best']].filter(([id, none]) => ![none, 'poems'].includes($(id).value));
+  // these two say so themselves: no chip for "For you" and "All poems"
+  $('for-you').ariaPressed = String($('sort').value === 'foryou');
+  $('poems-only').ariaPressed = String($('sort').value.startsWith('poems'));
+  const menus = [['department', ''], ['era', ''], ['sort', 'best']].filter(([id, none]) => ![none, 'poems', 'foryou'].includes($(id).value));
   const count = menus.length + Number(isOn($('highlights')));
   $('more-filters').querySelector('span').textContent = t('Filters') + (count ? ' · ' + count : '');
   $('chosen').replaceChildren(
@@ -857,6 +857,7 @@ function showText(work) {
   if (atListen && $('listen').hidden) $('play').focus({ preventScroll: true });  // a hidden button loses the keyboard
   if (guide && !$('listen').hidden) readWork();
   $('write').hidden = Boolean(work.isPicture);
+  openAddMenu(false);
   showWorkPoems(work);
   showWorkShelf(work);
   $('met-link').href = 'https://www.metmuseum.org/art/collection/search/' + work.id;
@@ -963,6 +964,7 @@ function readAloud(button, parts, lang = 'en-US', secret = false) {
 
 // From the part where it was, one at a time: Chrome goes quiet in the middle of a long text
 function readOn() {
+  stopSounds();
   const { button, parts, lang, secret, at } = speaking;
   const voice = naturalVoice(lang, secret);
   if (voice === undefined) {
@@ -1052,8 +1054,29 @@ function showPlayer() {
   player.append(menu);
 }
 
+// what you can add to a work: one button, five choices
+function openAddMenu(on) {
+  $('add-menu').hidden = !on;
+  $('write').ariaExpanded = String(on);
+}
 $('write').onclick = () => {
-  leaveViewer('#write/' + shown()[current].id);
+  if (!$('add-menu').firstChild) {
+    const choices = [[t('Write a poem'), id => '#write/' + id], [t('Write a story'), id => `#write/${id}/story`],
+      ...Object.keys(SHELF).map(kind => [SHELF[kind].title, id => `#add/${kind}/${id}`])];
+    $('add-menu').append(...choices.map(([text, address]) => {
+      const choice = make('button', 'quiet', text);
+      choice.onclick = () => leaveViewer(address(shown()[current].id));
+      return choice;
+    }));
+  }
+  openAddMenu($('add-menu').hidden);
+  if (!$('add-menu').hidden) $('add-menu').firstChild.focus();
+};
+$('add-menu').onkeydown = event => {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();  // or the whole viewer closes
+  openAddMenu(false);
+  $('write').focus();
 };
 
 // from the viewer on to another page: Back comes back to the work
@@ -1127,13 +1150,31 @@ async function loadPicture(link) {
 }
 
 // Show the small image right away, then swap in the full-size one.
+// the links of a picture someone uploaded, like the ones getImages() gives for a work
+function uploaded(file) {
+  return { small: `/uploads/${file}?small`, large: '/uploads/' + file, extra: [] };
+}
+
+let fullDetail = () => {};  // zoom.js: you zoom in, so the full-size picture is needed
 function showBigImage(work, images) {
+  fullDetail = () => {};
   const bigImage = $('big-image');
   bigImage.src = images.small;
   $('full-image').href = images.large || images.small;  // the Met's works here are public domain: yours to keep
   if (!images.large) return;
 
   const stillHere = () => shown()[current] === work && bigImage.getAttribute('src') === images.small;
+  fullDetail = () => {
+    fullDetail = () => {};
+    showFullDetail(work, images, stillHere);
+  };
+  // up to 8 MB: a phone doesn't show more with it, until you zoom. A picture from here is lighter, and its small copy smaller
+  if (images.large.startsWith('/uploads/') || !phone.matches && !navigator.connection?.saveData) fullDetail();
+}
+const phone = matchMedia('(max-width: 48em)');
+
+function showFullDetail(work, images, stillHere) {
+  const bigImage = $('big-image');
   $('detail-status').textContent = t('Loading full detail…');
   loadPicture(images.large).then(async loaded => {
     // the swap holds the page up for a moment: not while a hand is moving the picture
@@ -1397,31 +1438,34 @@ async function suggestArtists(input = $('search'), list = $('suggestions')) {
   list.replaceChildren(...names.filter(name => name !== text).map(name => new Option('', name)));
 }
 
-// little room: Poems and Shuffle stay in sight beside the Filters button, they aren't filters
+// little room: For you, Poems and Shuffle stay in sight beside the Filters button, they aren't filters
 const narrow = matchMedia('(max-width: 74em)');
 function placeButtons() {
   const focused = document.activeElement;  // moving a button takes its focus away
-  if (narrow.matches) $('chosen').before($('poems-only'), $('shuffle'));
-  else $('start-slideshow').before($('poems-only'), $('shuffle'));
+  if (narrow.matches) $('chosen').before($('for-you'), $('poems-only'), $('shuffle'));
+  else $('start-slideshow').before($('for-you'), $('poems-only'), $('shuffle'));
   if (focused !== document.activeElement) focused.focus({ preventScroll: true });
 }
 narrow.addEventListener('change', placeButtons);
 placeButtons();
 
-// how the wall was before you pressed Poems (a variable too: some browsers block storage)
-let beforePoems = kept('beforePoems', 'sessionStorage') || { sort: 'best', highlights: true };
-$('poems-only').onclick = () => {
-  const on = isOn($('poems-only'));
-  if (!on) {
-    beforePoems = { sort: $('sort').value, highlights: isOn($('highlights')) || widening === 'did' };
-    keep('beforePoems', beforePoems, 'sessionStorage');
-    $('sort').value = 'poems';
-    return $('sort').onchange();
-  }
-  $('sort').value = beforePoems.sort;
-  $('highlights').ariaPressed = String(beforePoems.highlights);
-  newSearch();
-};
+// how the wall was before you pressed For you or Poems (a variable too: some browsers block storage)
+let wallBefore = kept('wallBefore', 'sessionStorage') || { sort: 'best', highlights: true };
+for (const [id, sort] of [['for-you', 'foryou'], ['poems-only', 'poems']]) {
+  $(id).onclick = () => {
+    if (!isOn($(id))) {
+      if (!/^(foryou|poems)/.test($('sort').value)) {  // from one to the other: off is still the wall
+        wallBefore = { sort: $('sort').value, highlights: isOn($('highlights')) || widening === 'did' };
+        keep('wallBefore', wallBefore, 'sessionStorage');
+      }
+      $('sort').value = sort;
+      return $('sort').onchange();
+    }
+    $('sort').value = wallBefore.sort;
+    $('highlights').ariaPressed = String(wallBefore.highlights);
+    newSearch();
+  };
+}
 
 document.querySelector('header').addEventListener('keydown', event => {
   if (event.key !== 'Escape' || $('more-filters').ariaExpanded !== 'true') return;
@@ -1495,7 +1539,7 @@ $('viewer').onclose = () => {
 
 $('viewer').onkeydown = event => {
   // with Cmd/Ctrl/Alt it's the browser's shortcut (Cmd+← = Back, Cmd+S = save the page), not ours
-  if (event.target.matches('input, select, textarea') || event.metaKey || event.ctrlKey || event.altKey) return;
+  if (event.target.matches('input, select, textarea, audio') || event.metaKey || event.ctrlKey || event.altKey) return;
   if (event.key === 'ArrowRight' && !isZoomed()) goTo(1);  // zoomed: the arrows move the picture (zoom.js)
   if (event.key === 'ArrowLeft' && !isZoomed()) goTo(-1);
   if (event.repeat) return;  // a key held down: S and F would flip on and off
@@ -1764,12 +1808,12 @@ const OTHER_ACCOUNT = t('Another account logged in from another tab: reload this
 let wallIsOld = false;         // you made or changed something: the wall behind doesn't show it yet
 
 // POST to the server. body = an object (sent as JSON) or a picture file (sent as it is).
-async function post(url, body = {}) {
+async function post(url, body = {}, headers = {}) {
   const isFile = body instanceof Blob;
   const response = await fetch(url, {
     method: 'POST',
     // who this page thinks you are: the server refuses if another tab changed the account
-    headers: { 'Content-Type': isFile ? body.type : 'application/json', ...me && { 'X-Account': me.username } },
+    headers: { 'Content-Type': isFile ? body.type : 'application/json', ...me && { 'X-Account': me.username }, ...headers },
     body: isFile ? body : JSON.stringify(body),
   }).catch(() => { throw new Error(SERVER_DOWN); });  // not the browser's "Failed to fetch"
   const answer = await response.json().catch(() => ({}));
@@ -1796,9 +1840,27 @@ async function postOrToast(url, body) {
 }
 
 async function postPicture(url, file) {
-  const clean = await cleanPicture(file, url === '/api/avatar');
-  if (clean.size > MAX_PICTURE) throw new Error(t('Pictures must be under 5 MB'));
-  return post(url, clean);
+  const isFace = url === '/api/avatar';
+  const clean = await cleanPicture(file, isFace);
+  // a small one for the wall and the lists, in the same upload. A face is small already
+  const small = isFace || clean === file ? new Blob([]) : await smallCopy(clean);
+  if (clean.size + small.size > MAX_PICTURE) throw new Error(t('Pictures must be under 5 MB'));
+  return post(url, new Blob([clean, small], { type: clean.type }), small.size ? { 'X-Small': small.size } : {});
+}
+
+async function smallCopy(picture) {
+  const bitmap = await createImageBitmap(picture).catch(() => null);
+  if (!bitmap) return new Blob([]);
+  const scale = Math.min(1, 800 / Math.max(bitmap.width, bitmap.height));  // px: a card on a screen with 2 dots per px
+  const canvas = make('canvas');
+  canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+  canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+  const context = canvas.getContext('2d');
+  context.fillStyle = '#fff';  // JPEG has no see-through
+  context.fillRect(0, 0, canvas.width, canvas.height);
+  context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  bitmap.close();
+  return await new Promise(done => canvas.toBlob(done, 'image/jpeg', .8)) || new Blob([]);
 }
 
 // Redraw a picture before it leaves the computer. That drops its hidden data (EXIF: the GPS
@@ -1909,10 +1971,11 @@ async function openLinkedWork(id) {
   try {
     viewing = [await getJSON('/api/work/' + id)];
     openWork(0);
-  } catch {
+  } catch (problem) {
+    if (problem.message !== '404') return toast(SERVER_DOWN, { label: t('Try again'), run: () => location.hash === '#work/' + id && openLinkedWork(id) });  // the address stays
     history.replaceState(null, '', location.pathname + location.search);  // no such work: just the gallery
     $('account').close();  // the address is the gallery now: no account page left over it
-    toast(t('That work isn’t here (or the server is away)'));
+    toast(t('That work isn’t here'));
   }
 }
 
@@ -2370,7 +2433,7 @@ function collectionList(profile) {
       getImages({ id: collection.cover_art }).then(images => { cover.src = images.small; }).catch(() => {});
       button.append(cover);
     } else if (collection.cover_pic) {
-      cover.src = '/uploads/' + collection.cover_pic;
+      cover.src = uploaded(collection.cover_pic).small;
       button.append(cover);
     }
     const meta = [plural(collection.art_count, 'work')];
@@ -2777,7 +2840,9 @@ function versesOf({ kind, body }, tag = 'p') {
   const verses = make(tag, 'verses ' + kind);
   verses.lang = voiceOf(body);  // the right letters for Japanese or Chinese, and the right voice for a screen reader
   verses.dir = 'auto';  // Arabic and Hebrew start on the right
-  verses.append(...body.split('\n').map((line, i, all) => make('span', line.trim() ? 'verse' : 'gap', i < all.length - 1 ? line + '\n' : line)));
+  // French: « and » and ; : ! ? stay with their word. Only on the screen, and as many letters as before: Listen counts them
+  const lines = body.replace(/« /g, '«\u00a0').replace(/ (?=[»;:!?])/g, '\u00a0').split('\n');
+  verses.append(...lines.map((line, i, all) => make('span', line.trim() ? 'verse' : 'gap', i < all.length - 1 ? line + '\n' : line)));
   return verses;
 }
 
@@ -2822,7 +2887,15 @@ async function showWorkPoems(work) {
     by.append(writer);
     const heart = likeOf(poem, poem.username === me?.username);
     if (heart) by.append(heart);
-    card.append(read, versesOf(poem), by);
+    const verses = versesOf(poem);
+    card.append(read, verses, by);
+    requestAnimationFrame(() => {  // cut after 14 lines (style.css): the rest is on its page
+      if (verses.scrollHeight <= verses.clientHeight + 4) return;
+      const whole = make('button', 'quiet', t('Read it all'));
+      whole.setAttribute('aria-label', t`Read it all: ${poem.title}`);
+      whole.onclick = read.onclick;
+      verses.after(whole);
+    });
     return card;
   };
   // the button for the next ones: those already here, then 20 at a time from the server
@@ -3099,20 +3172,18 @@ function thingForm(kind, thing, buttonText, done) {
   sound.input.required = true;
   sound.input.onchange = () => { title.input.value ||= (sound.input.files[0]?.name || '').replace(/\.\w+$/, '').replace(/_/g, ' ').slice(0, 150); };
   const hasSound = kind === 'recording';
-  let sent = thing?.id;  // the sound is there already: if the rest is refused, the next try doesn't send it again
-  const form = makeForm('', [...(hasSound && !sent ? [sound] : []), title, maker, isPublic], buttonText, async () => {
-    if (hasSound && !sent) {
-      const file = sound.input.files[0];
-      if (file.size > MAX_SOUND) throw new Error(t('Recordings must be under 20 MB'));
-      ({ id: sent } = await post('/api/recordings?' + new URLSearchParams({ title: title.input.value }), file));
-      sound.label.hidden = true;
-      sound.input.required = false;
-    }
+  const form = makeForm('', [...(hasSound && !thing?.id ? [sound] : []), title, maker, isPublic], buttonText, async () => {
     const typed = link.input.value.trim();
     const fields = { kind, title: title.input.value, maker: maker.input.value, note: note.input.value, artist: artist.input.value,
       link: typed && !/^[a-z]+:/i.test(typed) ? 'https://' + typed : typed, art_id: art?.id, public: isPublic.input.checked };
-    const { id } = await post(sent ? `/api/shelf/${sent}/edit` : '/api/shelf', fields);
-    done(sent || id);
+    if (hasSound && !thing?.id) {
+      const file = sound.input.files[0];
+      if (file.size > MAX_SOUND) throw new Error(t('Recordings must be under 20 MB'));
+      // all in one go: nothing is left on the server if it fails. Not in the address: those are written in the log
+      return done((await post('/api/recordings', file, { 'X-Fields': encodeURIComponent(JSON.stringify(fields)) })).id);
+    }
+    const { id } = await post(thing?.id ? `/api/shelf/${thing.id}/edit` : '/api/shelf', fields);
+    done(thing?.id || id);
   });
   const row = make('div');
   const setArt = work => {
@@ -3146,6 +3217,7 @@ function shelfSection(profile) {
   const section = make('section');
   const list = make('ul', 'shelf');
   const key = 'shelf:' + username;
+  const changing = new Map();  // id -> the place of its open form: it stays when another row changes
   // after a change: the server has the last word (an artist's name as the museum writes it)
   const again = async id => {
     const fresh = await getJSON('/api/profile/' + username).catch(() => null);
@@ -3162,6 +3234,7 @@ function shelfSection(profile) {
     edit.setAttribute('aria-label', t('Edit ') + thing.title);
     edit.onclick = () => {
       const form = thingForm(thing.kind, thing, t('Save changes'), id => {
+        changing.delete(thing.id);
         form.remove();  // saved: nothing for offerUnsaved()
         again(id);
         toast(t('Saved'));
@@ -3169,11 +3242,13 @@ function shelfSection(profile) {
       const row = $('thing-' + thing.id);
       const place = make('li');
       canClose(form, () => {
+        changing.delete(thing.id);
         place.replaceWith(row);
         edit.focus();
       });
       place.append(form);
       row.replaceWith(place);
+      changing.set(thing.id, place);
       form.querySelector('input').focus();
     };
     const remove = make('button', 'quiet danger', t('Delete'));
@@ -3184,7 +3259,7 @@ function shelfSection(profile) {
       again();
       toast(t`Deleted “${short(thing.title)}”`, thing.file ? undefined : {
         label: t('Undo'),
-        run: async () => again((await post('/api/shelf', { ...thing, public: Boolean(thing.public) }).catch(problem => toast(problem.message)))?.id),
+        run: async () => again((await post('/api/shelf', { ...thing, public: Boolean(thing.public), back: thing.id }).catch(problem => toast(problem.message)))?.id),
       });
     };
     return [edit, remove];
@@ -3192,7 +3267,7 @@ function shelfSection(profile) {
   const draw = () => {
     const { shelf } = profile;
     const first = shelf.length > 8 && !unfolded.has(key) ? 6 : shelf.length;  // like the poems
-    list.replaceChildren(...shelf.slice(0, first).map(thing => thingRow(thing, mine ? toolsOf(thing) : [])));
+    list.replaceChildren(...shelf.slice(0, first).map(thing => changing.get(thing.id) || thingRow(thing, mine ? toolsOf(thing) : [])));
     if (!shelf.length) list.append(make('li', 'soft', t('Nothing here yet. A song that goes with a painting, a book you love…')));
     if (first < shelf.length) {
       const more = make('button', 'quiet more', t`Show ${shelf.length - first} more`);
@@ -3246,32 +3321,21 @@ async function showWorkShelf(work) {
   if (work.isPicture) return;
   const things = await getJSON(`/api/work/${work.id}/shelf`).catch(() => []);
   if (shown()[current] !== work) return;  // you moved on
-  if (things.length) {
-    const list = make('ul', 'shelf');
-    const rest = things.splice(things.length > 4 ? 3 : 4);  // a long list would hide the rest of the page
-    list.append(...things.map(thing => thingRow(thing)));
-    box.append(make('h3', '', t('Music and books')), list);
-    if (rest.length) {
-      const more = make('button', 'quiet more', t`Show ${rest.length} more`);
-      more.onclick = () => {
-        const rows = rest.map(thing => thingRow(thing));
-        list.append(...rows);
-        more.remove();
-        rows[0].querySelector('a, button').focus({ preventScroll: true });
-      };
-      box.append(more);
-    }
+  if (!things.length) return;
+  const list = make('ul', 'shelf');
+  const rest = things.splice(things.length > 4 ? 3 : 4);  // a long list would hide the rest of the page
+  list.append(...things.map(thing => thingRow(thing)));
+  box.append(make('h3', '', t('Music and books')), list);
+  if (rest.length) {
+    const more = make('button', 'quiet more', t`Show ${rest.length} more`);
+    more.onclick = () => {
+      const rows = rest.map(thing => thingRow(thing));
+      list.append(...rows);
+      more.remove();
+      rows[0].querySelector('a, button').focus({ preventScroll: true });
+    };
+    box.append(more);
   }
-  const tools = make('div', 'poem-tools');
-  tools.append(...Object.entries(SHELF).map(([kind, { title }]) => {
-    const add = make('button', 'quiet', title);
-    add.onclick = () => leaveViewer(`#add/${kind}/${work.id}`);
-    return add;
-  }));
-  const story = make('button', 'quiet', t('Write a story'));
-  story.onclick = () => leaveViewer(`#write/${work.id}/story`);
-  tools.append(story);
-  box.append(tools);
   box.hidden = false;
 }
 
@@ -3666,7 +3730,7 @@ function savePicture(poem, verses) {
 
 // ← and → go through the poems, like through the works in the viewer
 $('account').addEventListener('keydown', event => {
-  if (event.repeat || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
+  if (event.repeat || event.metaKey || event.ctrlKey || event.altKey || event.shiftKey || event.target.matches('input, select, textarea, audio')) return;
   const side = { ArrowLeft: '.previous', ArrowRight: '.next' }[event.key];
   if (side && !$('account-body').querySelector('.poem-form')) $('account-body').querySelector('.other-poems ' + side)?.click();  // not away from your changes
 });
@@ -3715,7 +3779,11 @@ async function showPoem(id) {
   const tools = make('div', 'poem-tools');
   const heart = likeOf(poem, poem.mine);
   if (heart) tools.append(heart);
-  if (window.speechSynthesis) tools.append(listenToPoem(poem, verses));
+  if (window.speechSynthesis && isStory(poem)) {  // up here: the end of a story is ten screens away
+    const listen = make('div', 'poem-tools');
+    listen.append(listenToPoem(poem, verses));
+    verses.before(listen);
+  } else if (window.speechSynthesis) tools.append(listenToPoem(poem, verses));
   if (poem.public) tools.append(shareButton(location.origin + '/#poem/' + id));
   if (!isStory(poem)) tools.append(savePicture(poem, verses));  // too long for a picture
   if (poem.mine) {
@@ -4192,7 +4260,7 @@ async function showCollection(id) {
         position: item.position,
         title: item.title || t('Picture'),
         artist: t`Uploaded by ${collection.display_name}`,
-        images: Promise.resolve({ small: '/uploads/' + item.filename, large: '', extra: [] }),
+        images: Promise.resolve(uploaded(item.filename)),
       });
   const metWorks = everything.filter(work => !work.isPicture);
   const openAt = (work, thumbnail) => {
@@ -4717,7 +4785,8 @@ $('account-button').onclick = () => (me ? showProfile(me.username) : showLogin()
 $('account-close').onclick = () => $('account').close();
 
 // the first box on the page with text you typed and didn't save
-const unsavedBox = () => [...$('account-body').querySelectorAll('input, textarea')].find(input => 'saved' in input && input.value !== input.saved);
+const unsavedBoxes = () => [...$('account-body').querySelectorAll('input, textarea')].filter(input => 'saved' in input && input.value !== input.saved);
+const unsavedBox = () => unsavedBoxes()[0];
 
 // the museum's name, with text you didn't save: like the X, with a way back to it. A new page would lose it
 $('account-home').onclick = event => {
@@ -4726,10 +4795,9 @@ $('account-home').onclick = event => {
   $('account').close();
 };
 
-// closing the tab or reloading with a poem half written, and no draft of it (storage blocked): the browser asks first
+// closing the tab or reloading with something half written, and no draft of it (only poems have one): the browser asks first
 addEventListener('beforeunload', event => {
-  const typed = $('account').open && unsavedBox();
-  if (typed && typed.closest('.poem-form') && !isDraft(typed)) event.preventDefault();
+  if ($('account').open && unsavedBoxes().some(box => !isDraft(box))) event.preventDefault();
 });
 
 // you left a page with text you typed and didn't save: a way back to it

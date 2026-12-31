@@ -60,6 +60,7 @@ function setZoom(newZoom, pointX = 0, pointY = 0) {
   moveX = pointX - (pointX - moveX) * ratio;
   moveY = pointY - (pointY - moveY) * ratio;
   zoom = newZoom;
+  if (isZoomed()) fullDetail();
   drawZoom();
 }
 

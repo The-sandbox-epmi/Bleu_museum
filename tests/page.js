@@ -39,7 +39,7 @@ function twoFingers() {
   const { left, top, width, height } = stage.getBoundingClientRect();
   const at = away => ({ clientX: left + width / 2 + away, clientY: top + height / 2 + away, bubbles: true, cancelable: true });
   const finger = (type, pointerId, away) => stage.dispatchEvent(new PointerEvent(type, { ...at(away), pointerId, pointerType: 'touch' }));
-  const safari = (type, scale) => visit === 'tablet' && stage.dispatchEvent(Object.assign(new MouseEvent(type, at(0)), { scale }));
+  const safari = (type, scale) => window.GestureEvent && stage.dispatchEvent(Object.assign(new MouseEvent(type, at(0)), { scale }));
   stage.setPointerCapture = () => {};  // only for real fingers
   setZoom(2);
   finger('pointerdown', 1, -20);
@@ -67,7 +67,7 @@ async function play() {
   // the address is a shared link to a work: it opens over the gallery
   await until('the linked work opens', () => $('viewer').open && $('work-title').textContent === 'Vase' && !$('big-image').classList.contains('changing'));
   toast('Hello');
-  check('a message is in the middle, under the picture', Math.abs(middle(document.querySelector('.toast')) - middle($('stage'))) < 2);
+  await until('a message is in the middle, under the picture', () => Math.abs(middle(document.querySelector('.toast')) - middle($('stage'))) < 2);
   $('lights').click();
   check('the lights go off', $('viewer-layout').classList.contains('lights-off'));
   $('close').click();
@@ -104,7 +104,7 @@ async function play() {
   check('a search leaves the open work alone', shown()[current]?.id === 1);
   await until('the search behind it is done', () => works.length && !loading);
   await back('the viewer over a search');
-  check('the wall has the new search', shown() === works);
+  await until('the wall has the new search', () => shown() === works);  // the viewer's close event comes a moment later
   await until('the wall is drawn', () => document.querySelectorAll('#grid img.loaded').length === 4);
 
   // the slideshow, closed while it asks for its first picture: it must not come back by itself, picture or not
@@ -252,8 +252,26 @@ async function play() {
   check('it has its work', $('account-body').querySelector('.thing .about-work')?.textContent === 'Vase');
   check('the form is a button again', adds.every(add => add.isConnected));
   check('anyone sees it next to the work', (await getJSON('/api/work/3/shelf')).filter(thing => thing.username === visit).length === 1);
+  // a second song, half changed, while the first is deleted: what you typed stays. Then Undo, in the same place
+  await post('/api/shelf', { kind: 'song', title: 'Clair de lune' });
+  $('account').close();
+  await until('closed, to see the second song', () => document.title === 'Bleu Museum' && !loading);
+  location.hash = '#user/' + visit;
+  const songs = () => [...$('account-body').querySelectorAll('.thing b')].map(title => title.textContent).join();
+  await until('two songs', () => songs() === 'Clair de lune,<i>La mer</i>');
+  $('account-body').querySelector('.thing .edit').click();
+  const half = $('account-body').querySelector('.shelf form input');
+  half.value = 'Clair de l';
   $('account-body').querySelector('.thing .danger').click();
   await until('the song is gone', () => !$('account-body').querySelector('.thing'));
+  check('the form is still there, with its text', half.isConnected && half.value === 'Clair de l');
+  document.querySelector('.toast button').click();
+  await until('the song is back', () => songs() === '<i>La mer</i>');
+  check('after the other one, where it was', $('account-body').querySelector('.shelf').lastChild.matches('.thing'));
+  half.value = half.saved;
+  half.form.querySelector('.quiet[type=button]:last-child').click();
+  check('Cancel puts its row back', songs() === 'Clair de lune,<i>La mer</i>');
+  adds.splice(0, adds.length, ...$('account-body').querySelectorAll('.add'));
 
   adds.find(button => button.textContent.includes('artist')).click();
   const artist = $('account-body').querySelector('input[list=artist-names]');
@@ -277,7 +295,7 @@ async function play() {
     jump.click();
     check('a count takes you to its part: ' + document.activeElement.textContent, document.activeElement.matches('h3'));
   }
-  check('the count follows: ' + stats(), stats().endsWith('2 artists') && !/(^|\D)0 /.test(stats()));
+  check('the count follows: ' + stats(), stats().endsWith('2 artists2 songs') && !/(^|\D)0 /.test(stats()));
   await until('the server has that order', async () => (await getJSON('/api/profile/' + visit)).artists?.map(({ name }) => name).join() === 'Rodin,Hokusai');
   adds.find(button => button.textContent.includes('poem')).click();
   const poem = $('account-body').querySelector('.poem-form');
@@ -331,6 +349,10 @@ async function play() {
   await back('the haiku');
   await until('the haiku is closed for good, and the wall has it', () => document.title === 'Bleu Museum' && !loading);
   await open('Vase');
+  $('write').click();
+  check('Add has its five choices, in sight', $('add-menu').children.length === 5 && $('add-menu').offsetHeight > 200 && document.activeElement === $('add-menu').firstChild);
+  $('add-menu').firstChild.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  check('Escape closes only the menu', $('add-menu').hidden && $('viewer').open && document.activeElement === $('write'));
   await until('it is in the viewer', () => !$('work-poems').hidden);
   [...$('work-poems').children].at(-1).matches('button') && $('work-poems').lastChild.click();
   [...$('work-poems').querySelectorAll('article > button')].find(button => button.textContent === 'Pond of ' + visit).click();
@@ -375,8 +397,10 @@ async function play() {
   // the poems, one press away
   $('poems-only').click();
   check('Poems shows the works with a poem', $('sort').value === 'poems' && isOn($('poems-only')) && !isOn($('highlights')));
-  $('poems-only').click();
-  check('and back', $('sort').value === 'best' && !isOn($('poems-only')));
+  $('for-you').click();
+  check('For you takes its place', $('sort').value === 'foryou' && isOn($('for-you')) && !isOn($('poems-only')));
+  $('for-you').click();
+  check('and back', $('sort').value === 'best' && !isOn($('for-you')) && !isOn($('poems-only')) && isOn($('highlights')));
 
   $('sort').value = 'old';
   $('poems-only').click();
@@ -479,10 +503,12 @@ async function play() {
   await until('the feed has the cat outside the highlights', () => wall().includes('Cat in the snow') && !loading);
   check('it says why', card('Cat in the snow').querySelector('.reason')?.textContent.startsWith('Because you like'));
   check('a poem is beside its work', card('Vase').querySelector('.card-poem .verses').textContent.startsWith('An old silent pond\nA frog'));
-  check('its end says that is everything', $('message').textContent === 'That’s everything.');
+  scrollTo(0, 1e6);  // the last page comes when you get there
+  await until('its end says that is everything', () => $('message').textContent === 'That’s everything.');
   $('highlights').click();
   await until('only its highlights', () => !loading && !wall().includes('Cat in the snow'));
-  check('its end says that is every highlight', $('message').textContent.startsWith('That’s every highlight.'));
+  scrollTo(0, 1e6);
+  await until('its end says that is every highlight', () => $('message').textContent.startsWith('That’s every highlight.'));
 
   // log out, a wrong password, and in again
   $('account-button').click();

@@ -57,7 +57,7 @@ ABOUT_THE_ART = "{title artist culture medium kind classification tags}"
 FEED_TERMS = 8  # how many of your favourite artists/tags/cultures the feed looks for
 FEED_FIELDS = (("artist", 3), ("culture", 2), ("tags", 2), ("classification", 1))  # an artist says most
 TASTE_PER_PAGE = 32  # feed page = 32 works matching your taste...
-POEMS_PER_PAGE = 3  # works someone wrote a poem about, put into each feed page on top of those
+MADE_PER_PAGE = 8  # things people made (poems, pictures, collections), put into each feed page on top of those 40: 1 in 6
 EXPLORE_PER_PAGE = 8  # ...+ 8 random highlights outside it, so you don't get stuck in a bubble
 API = "https://collectionapi.metmuseum.org/public/collection/v1/objects/{}"
 # the only files the browser may ask for
@@ -563,6 +563,12 @@ def poem_form(f, public=True):
             art_id_of(f) if f.get("art_id") is not None else None, f.get("kind", "free"))
 
 
+def thing_form(f, public=True):
+    """A song or a book. public: like poem_form()."""
+    return (f.get("kind"), f.get("title"), f.get("maker"), f.get("link"), f.get("note"), art_id_of(f) if f.get("art_id") is not None else None,
+            museum_spelling(f.get("artist")), f.get("public", public) is True)
+
+
 POEM_START = 800  # characters of a poem on the wall: a whole sonnet. The rest is one click away
 
 
@@ -726,17 +732,40 @@ def my_taste(uid):
     return taste(weighted, users_db.favorite_artists(uid) if uid else ()), weighted, skip
 
 
+def is_feed(p):
+    """For you, and the wall as you find it. Not when you look for something, nor when the works are in order of date."""
+    sort = param(p, "sort") or "best"
+    return sort == "foryou" or sort in ("best", "mix") and not any(param(p, key).strip() for key in ("q", "dept", "from", "to"))
+
+
 def feed(p, uid):
-    """For you: the feed below, with a few works that have a poem spread over each page."""
-    out = taste_feed(p, uid)
+    """The works, and at least 1 in 6 is something people made, spread over each page, as long as there is some.
+    "items" are works (one with a poem counts); "made" the rest, each with "at": it comes before that work."""
+    if param(p, "sort") == "foryou":
+        out = taste_feed(p, uid)
+    else:
+        out, uid = search(p), None  # the wall is the same for everyone
     page = max(0, num(p, "offset")) // PAGE
-    written = search({**p, "sort": ["best"]}, None, users_db.hidden_works(uid) if uid else (), limit=POEMS_PER_PAGE,
-                     offset=page * POEMS_PER_PAGE, only=users_db.works_with_poems())["items"]
-    here = {w["id"] for w in written}
-    out["items"] = [w for w in out["items"] if w["id"] not in here]
-    for i, w in enumerate(written):
-        w["reason"] = "It inspired a poem"
-        out["items"].insert(2 + i * (PAGE // POEMS_PER_PAGE), w)
+    pool = users_db.made_by_people()
+    about = {m["art_id"] for m in pool if m["art_id"]}
+    fits = {w["id"]: w for w in search({**p, "sort": ["best"], "hl": ["0"]}, None, users_db.hidden_works(uid) if uid else (),
+                                       limit=len(about), offset=0, only=about)["items"]}
+    words = plain(param(p, "q")).split()
+    filtered = any(param(p, key) for key in ("dept", "from", "to"))  # only works have a department and a date
+    pool = [m for m in pool if (m["art_id"] in fits if m["art_id"] else
+                                not filtered and all(word in plain(f"{m['title']} {m['text']} {m['maker']} {m['display_name']}") for word in words))]
+    here = pool[page * MADE_PER_PAGE:(page + 1) * MADE_PER_PAGE]
+    mixed = [w for w in out["items"] if w["id"] not in {m["art_id"] for m in here}]
+    for i, m in enumerate(here):
+        if m["art_id"]:
+            m = {**fits[m["art_id"]], "reason": "It inspired a poem"}
+        mixed.insert(2 + i * (PAGE // MADE_PER_PAGE + 1), m)
+    out["items"], out["made"] = [], []
+    for thing in mixed:
+        if "what" in thing:
+            out["made"].append({**thing, "text": thing["text"][:POEM_START], "at": len(out["items"])})
+        else:
+            out["items"].append(thing)
     return out
 
 
@@ -864,7 +893,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def send(self, code, body, kind="application/json", headers=()):
         self.send_response(code)
-        self.send_header("Content-Type", kind if kind.startswith("image/") else kind + "; charset=utf-8")
+        self.send_header("Content-Type", kind if kind.startswith(("image/", "audio/")) else kind + "; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         if kind == "application/json":
             self.send_header("Cache-Control", "no-store")  # answers can hold private data
@@ -930,6 +959,21 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         else:
             self.send(200, body, kind, [("ETag", tag), ("Cache-Control", "no-cache"), *headers])
+
+    def send_sound(self, file, kind):
+        """A recording, or the piece the player asks for ("Range: bytes=1000-"): Safari plays nothing without it,
+        and nobody could jump to the middle."""
+        size, headers = file.stat().st_size, [("Accept-Ranges", "bytes"), ("Cache-Control", "no-cache")]  # like a picture: private at once
+        asked = re.fullmatch(r"bytes=(\d{0,15})-(\d{0,15})", self.headers.get("Range", ""))
+        if not asked or not (asked[1] or asked[2]):
+            return self.send(200, file.read_bytes(), kind, headers)
+        first = int(asked[1]) if asked[1] else max(0, size - int(asked[2]))  # "-500": the last 500
+        last = min(size - 1, int(asked[2])) if asked[1] and asked[2] else size - 1
+        if first > last:
+            return self.send(416, b"", kind, [("Content-Range", f"bytes */{size}")])
+        with file.open("rb") as sound:
+            sound.seek(first)
+            self.send(206, sound.read(last - first + 1), kind, [("Content-Range", f"bytes {first}-{last}/{size}"), *headers])
 
     def do_GET(self):
         self.answer(self.get)
@@ -1003,11 +1047,17 @@ class Handler(BaseHTTPRequestHandler):
             # even in the browser of someone who saw it while it was public
             self.send_revalidated(file.read_bytes(), "image/jpeg" if m[2] == "jpg" else "image/png", f'"{m[1]}"')
             return SENT
+        if m := re.fullmatch(r"/uploads/([0-9a-f]{32}\.(mp3|m4a))", u.path):
+            file = users_db.UPLOADS / m[1]
+            if not file.exists() or not users_db.can_see_file(m[1], uid):
+                raise users_db.Bad(404, "not found")
+            self.send_sound(file, "audio/mpeg" if m[2] == "mp3" else "audio/mp4")
+            return SENT
         if u.path == "/api/search":
             p = parse_qs(u.query)
             if view := re.fullmatch(r"poems(?::(\w+))?", param(p, "sort")):  # "poems", "poems:haiku"
                 return poem_view(p, view[1] or "")
-            found = feed(p, uid) if p.get("sort") == ["foryou"] else search(p)
+            found = feed(p, uid) if is_feed(p) else search(p)
             if found["total"] <= 20 and p.get("sort") != ["foryou"]:
                 found["withheld"] = withheld(p)
             if found["total"] <= FEW and param(p, "q") and (not found.get("withheld") or found["withheld"]["works"] < 20):  # 20 works: a name, no typo
@@ -1053,12 +1103,16 @@ class Handler(BaseHTTPRequestHandler):
             out = users_db.profile(m[1], uid)
             out["artists"] = [artist_card(name) for name in out["artists"]]
             out["poems"] = with_art(out["poems"])
+            out["shelf"] = with_art(out["shelf"])
             if out["mine"]:  # only you see what the feed thinks you like, and what you opened
                 out["taste"] = my_taste(uid)[0]
                 out["recent"] = arts(users_db.recent_views(uid))
             return out
         if m := re.fullmatch(r"/api/work/(\d{1,9})/poems", u.path):  # everyone's public ones, the newest first, 20 at a time
             return users_db.poems_about([int(m[1])], 20, viewer=uid, before=num(parse_qs(u.query), "before")).get(int(m[1]), {"poems": [], "count": 0})
+        if m := re.fullmatch(r"/api/work/(\d{1,9})/shelf", u.path):
+            work = arts([int(m[1])])
+            return users_db.things_about(int(m[1]), work[0]["makers"] if work else [], uid)
         if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
             return with_art([users_db.poem(int(m[1]), uid)])[0]
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
@@ -1082,7 +1136,12 @@ class Handler(BaseHTTPRequestHandler):
             raise users_db.Bad(400, "bad Content-Length")
         size = int(size)
         picture = u.path.endswith(("/pics", "/avatar"))
-        if size > (users_db.MAX_UPLOAD if picture else MAX_FORM):
+        if sound := u.path == "/api/recordings":
+            if not uid:  # before reading 20 MB from a stranger
+                raise users_db.Bad(401, "Log in first")
+            if size > users_db.MAX_SOUND:
+                raise users_db.Bad(413, "Recordings must be under 20 MB")
+        elif size > (users_db.MAX_UPLOAD if picture else MAX_FORM):
             raise users_db.Bad(413, "Pictures must be under 5 MB" if picture else "Request too big")
         body = self.rfile.read(size)
         if len(body) < size:  # the tab was closed halfway: not half a picture
@@ -1239,7 +1298,17 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/poems":
             f = form()
             return {"id": users_db.add_poem(uid, *poem_form(f))}
+        if sound:
+            return {"id": audited_upload(users_db.add_recording, uid, ip, param(parse_qs(u.query), "title"), body)}
+        if u.path == "/api/shelf":
+            return {"id": users_db.add_thing(uid, *thing_form(form()))}
         with denials_logged(uid, ip, u.path):  # someone else's collection, picture or poem answers 404
+            if m := re.fullmatch(r"/api/shelf/(\d{1,9})/(edit|delete)", u.path):
+                if m[2] == "delete":
+                    users_db.delete_thing(uid, int(m[1]))
+                else:
+                    users_db.edit_thing(uid, int(m[1]), *thing_form(form(), public=False))
+                return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(like|unlike)", u.path):
                 return {"likes": users_db.like_poem(uid, int(m[1]), m[2] == "like")}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(pin|unpin)", u.path):

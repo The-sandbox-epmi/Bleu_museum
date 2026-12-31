@@ -41,8 +41,12 @@ MAX_COLLECTIONS = 200  # per account
 MAX_SAVES = 10_000     # saved works per account (200 collections x every work would be 52 million rows); and hidden ones
 KEEP_BACKUPS = 7       # in the backup folder; older ones go
 MAX_ARTISTS = 50       # favorite artists on a profile
+MAX_THINGS = 200      # songs, books and recordings on a profile
+MAX_SOUND = 20 * 1024 * 1024  # 20 MB: about 20 minutes of music
+MAX_SOUNDS = 30       # recordings per account: 600 MB
 MAX_POEMS = 100        # per account: a profile sends them all, 5,000 characters each
-POEM_KINDS = ("free", "haiku", "tanka", "quatrain", "cinquain", "limerick", "sonnet", "acrostic")  # like KINDS in app.js
+POEM_KINDS = ("free", "haiku", "tanka", "quatrain", "cinquain", "limerick", "sonnet", "acrostic", "story")  # like KINDS in app.js
+MAX_STORY = 30_000     # characters: about ten pages. A poem: 5,000
 # feed: how much each signal says about your taste
 SAVE_WEIGHT = 3     # you saved it in a collection
 VIEW_WEIGHT = 1     # you opened it (counted up to 3 times)
@@ -162,6 +166,24 @@ CREATE TABLE IF NOT EXISTS poem_likes (
     PRIMARY KEY (poem_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS likes_user ON poem_likes(user_id);
+-- songs and books you like, and your own recordings, on your profile. With art_id or artist: also next to that work, or that artist's works
+CREATE TABLE IF NOT EXISTS shelf (
+    id      INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind    TEXT NOT NULL,  -- song, book or recording
+    title   TEXT NOT NULL,
+    maker   TEXT NOT NULL DEFAULT '',  -- who sings or wrote it
+    link    TEXT NOT NULL DEFAULT '',
+    note    TEXT NOT NULL DEFAULT '',  -- why you like it
+    art_id  INTEGER,
+    artist  TEXT COLLATE NOCASE,
+    public  INTEGER NOT NULL DEFAULT 1,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    file    TEXT  -- a recording's sound, in uploads/
+);
+CREATE INDEX IF NOT EXISTS shelf_user ON shelf(user_id);
+CREATE INDEX IF NOT EXISTS shelf_art ON shelf(art_id);
+CREATE INDEX IF NOT EXISTS shelf_artist ON shelf(artist);
 """
 
 def connect():
@@ -216,6 +238,8 @@ def init():
             con.execute("ALTER TABLE poems ADD COLUMN kind TEXT NOT NULL DEFAULT 'free'")
         if "pinned" not in columns("poems"):
             con.execute("ALTER TABLE poems ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+        if "file" not in columns("shelf"):
+            con.execute("ALTER TABLE shelf ADD COLUMN file TEXT")
         con.execute("CREATE INDEX IF NOT EXISTS poems_art ON poems(art_id)")  # here: an old table has no art_id before
         pics = columns("pics")
         if "title" not in pics:
@@ -672,13 +696,22 @@ def delete_account(uid, password):
         files = [r[0] for r in con.execute("""SELECT p.filename FROM pics p
                                               JOIN collections c ON c.id = p.collection_id
                                               WHERE c.user_id = ?
-                                              UNION SELECT avatar FROM profiles WHERE user_id = ?""", (uid, uid))]
+                                              UNION SELECT avatar FROM profiles WHERE user_id = ?
+                                              UNION SELECT file FROM shelf WHERE user_id = ?""", (uid, uid, uid))]
         con.execute("DELETE FROM users WHERE id = ?", (uid,))
     for f in files:
         remove_file(f)
 
 
 # ---------- 4. Profiles ----------
+
+# the first thing in collection c: "art:436535" or "pic:<file>", NULL when it's empty
+COVER = """(SELECT kind || ':' || value FROM
+              (SELECT 'art' AS kind, art_id AS value, position, id FROM collection_items WHERE collection_id = c.id
+               UNION ALL
+               SELECT 'pic', filename, position, id FROM pics WHERE collection_id = c.id)
+            ORDER BY position, id LIMIT 1)"""
+
 
 def profile(username, viewer):
     """A user's profile + their collections. viewer = id of who is looking (or None)."""
@@ -690,15 +723,10 @@ def profile(username, viewer):
             raise Bad(404, "No such user")
         mine = p["id"] == viewer
         # cover = the first thing in the collection (drag a work to the front to make it the cover)
-        cols = con.execute("""SELECT id, name, description, public,
+        cols = con.execute(f"""SELECT id, name, description, public,
                                 (SELECT count(*) FROM collection_items WHERE collection_id = c.id) AS art_count,
                                 (SELECT count(*) FROM pics WHERE collection_id = c.id) AS pic_count,
-                                (SELECT kind || ':' || value FROM
-                                   (SELECT 'art' AS kind, art_id AS value, position, id FROM collection_items
-                                    WHERE collection_id = c.id
-                                    UNION ALL
-                                    SELECT 'pic', filename, position, id FROM pics WHERE collection_id = c.id)
-                                 ORDER BY position, id LIMIT 1) AS cover
+                                {COVER} AS cover
                               FROM collections c WHERE user_id = ? AND (public = 1 OR ?)
                               ORDER BY created, id""", (p["id"], mine))
         out = dict(p)
@@ -711,6 +739,8 @@ def profile(username, viewer):
         out["poems"] = [dict(r) for r in con.execute(
             f"SELECT id, title, body, public, art_id, kind, pinned, {LIKES} FROM poems m WHERE user_id = ? AND (public = 1 OR ?) ORDER BY pinned DESC, id DESC",
             (viewer, p["id"], mine))]
+        out["shelf"] = [dict(r) for r in con.execute(
+            f"SELECT {THING} FROM shelf s WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC", (p["id"], mine))]
         if mine:  # only you see what you like
             out["liked"] = [dict(r) for r in con.execute("""SELECT m.id, m.title, m.kind, w.display_name
                 FROM poem_likes l JOIN poems m ON m.id = l.poem_id JOIN profiles w ON w.user_id = m.user_id
@@ -756,6 +786,8 @@ def export_data(uid):
             "collections": collections,
             "favorite_artists": rows("SELECT name, added FROM favorite_artists WHERE user_id = ? ORDER BY rowid"),
             "poems": rows("SELECT title, body, kind, public, pinned, art_id, created FROM poems WHERE user_id = ? ORDER BY id"),
+            "songs_and_books": rows("""SELECT kind, title, maker, link, note, art_id, artist, public, created, file
+                                       FROM shelf WHERE user_id = ? ORDER BY id"""),
             "liked_poems": rows("""SELECT l.poem_id, CASE WHEN m.public THEN m.title END AS title, l.added  -- private now: its title too
                                    FROM poem_likes l JOIN poems m ON m.id = l.poem_id WHERE l.user_id = ? ORDER BY l.rowid"""),
             "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
@@ -837,7 +869,7 @@ def reorder_artists(uid, names):
 def poem_fields(title, body, public, art_id, kind):
     if kind not in POEM_KINDS:
         raise Bad(400, "No such type of poem")
-    return text(title, "Title", 1, 100), text(body, "Poem", 1, 5000), int(bool(public)), art_id, kind
+    return text(title, "Title", 1, 100), (text(body, "Story", 1, MAX_STORY) if kind == "story" else text(body, "Poem", 1, 5000)), int(bool(public)), art_id, kind
 
 
 def poem(poem_id, viewer):
@@ -883,6 +915,30 @@ def works_with_poems(kind="", limit=500):
         return [r[0] for r in con.execute("""SELECT art_id FROM poems WHERE public = 1 AND art_id IS NOT NULL
                                              AND (? = '' OR kind = ?)
                                              GROUP BY art_id ORDER BY max(id) DESC LIMIT ?""", (kind, kind, limit))]
+
+
+def made_by_people(limit=1000):
+    """What people made and show to everyone, for the feed: poems, pictures, songs, books, collections with a saved work
+    (one of pictures only shows through its pictures).
+    Everyone's newest first, then everyone's second newest: 30 pictures by one person don't hide the others.
+    what = poem, pic, collection, song or book. A work with poems is there once, by its newest."""
+    with closing(connect()) as con:
+        return [dict(r) for r in con.execute(f"""
+            WITH made AS (
+              SELECT 'poem' AS what, id, user_id, title, body AS text, kind, art_id, created, NULL AS file, NULL AS collection, '' AS maker
+              FROM poems WHERE public = 1 AND (art_id IS NULL OR id IN (SELECT max(id) FROM poems WHERE public = 1 GROUP BY art_id))
+              UNION ALL
+              SELECT 'pic', p.id, c.user_id, coalesce(p.title, ''), c.name, '', NULL, p.created, p.filename, c.id, ''
+              FROM pics p JOIN collections c ON c.id = p.collection_id WHERE c.public = 1
+              UNION ALL
+              SELECT 'collection', c.id, c.user_id, c.name, coalesce(c.description, ''), '', NULL, c.created, {COVER}, c.id, ''
+              FROM collections c WHERE c.public = 1 AND EXISTS (SELECT 1 FROM collection_items WHERE collection_id = c.id)
+              UNION ALL
+              SELECT kind, id, user_id, title, note, '', NULL, created, NULL, NULL, maker FROM shelf WHERE public = 1)
+            SELECT what, made.id, title, text, kind, art_id, file, collection, maker, u.username, p.display_name
+            FROM made JOIN users u ON u.id = made.user_id JOIN profiles p ON p.user_id = made.user_id
+            ORDER BY row_number() OVER (PARTITION BY what, made.user_id ORDER BY made.created DESC, made.id DESC),
+                     made.created DESC, what, made.id DESC LIMIT ?""", (limit,))]
 
 
 def poem_texts(art_ids, kind=""):
@@ -945,6 +1001,139 @@ def like_poem(uid, poem_id, on):
         return con.execute("SELECT count(*) FROM poem_likes WHERE poem_id = ?", (poem_id,)).fetchone()[0]
 
 
+# ---------- Songs and books ----------
+
+THING = "s.id, s.kind, s.title, s.maker, s.link, s.note, s.art_id, s.artist, s.public, s.file"
+
+
+def thing_fields(kind, title, maker, link, note, art_id, artist, public):
+    if kind not in ("song", "book", "recording"):
+        raise Bad(400, "A song or a book")
+    link = text(link or "", "Link", 0, 500)
+    # http only: "javascript:…" would run in the page of whoever clicks. No "@": https://met.org@evil.com goes to evil.com
+    if link and not re.fullmatch(r"https?://[^\s/@\\?#]+([/?#]\S*)?", link):
+        raise Bad(400, "Link: a web address, like https://example.com")
+    return (kind, text(title, "Title", 1, 150), text(maker or "", "By", 0, 100), link, text(note or "", "Note", 0, 500),
+            art_id, text(artist or "", "Artist", 0, 100) or None, int(bool(public)))
+
+
+def add_thing(uid, *fields):
+    fields = thing_fields(*fields)
+    if fields[0] == "recording":  # only add_recording() has the sound
+        raise Bad(400, "A song or a book")
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")  # like create_collection
+        if con.execute("SELECT count(*) FROM shelf WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_THINGS:
+            raise Bad(403, f"You have {MAX_THINGS} songs and books, the most there can be: delete one first")
+        return con.execute("""INSERT INTO shelf (kind, title, maker, link, note, art_id, artist, public, user_id)
+                              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""", (*fields, uid)).lastrowid
+
+
+def add_recording(uid, title, data):
+    """The sound first, private: edit_thing() adds the rest of the form, and shows it to others."""
+    title = text(title, "Title", 1, 150)
+    with upload_lock:  # like add_pic
+        with closing(connect()) as con:
+            every, sounds = con.execute("SELECT count(*), count(file) FROM shelf WHERE user_id = ?", (uid,)).fetchone()
+        if sounds >= MAX_SOUNDS:
+            raise Bad(403, f"You have {MAX_SOUNDS} recordings, the most there can be: delete one first")
+        if every >= MAX_THINGS:
+            raise Bad(403, f"You have {MAX_THINGS} songs and books, the most there can be: delete one first")
+        name = save_sound(data)
+        try:
+            with closing(connect()) as con, con:
+                return con.execute("INSERT INTO shelf (kind, title, file, public, user_id) VALUES ('recording', ?, ?, 0, ?)", (title, name, uid)).lastrowid
+        except Exception:
+            remove_file(name)
+            raise
+
+
+def edit_thing(uid, thing_id, *fields):
+    fields = thing_fields(*fields)
+    with closing(connect()) as con, con:
+        if not con.execute("""UPDATE shelf SET kind = ?, title = ?, maker = ?, link = ?, note = ?, art_id = ?, artist = ?, public = ?
+                              WHERE id = ? AND user_id = ? AND (file IS NOT NULL) = ?""", (*fields, thing_id, uid, fields[0] == "recording")).rowcount:
+            raise Bad(404, "It isn't on your profile any more")
+
+
+def delete_thing(uid, thing_id):
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT file FROM shelf WHERE id = ? AND user_id = ?", (thing_id, uid)).fetchone()
+        if not row:
+            raise Bad(404, "It isn't on your profile any more")
+        con.execute("DELETE FROM shelf WHERE id = ?", (thing_id,))
+    remove_file(row["file"])
+
+
+def things_about(art_id, makers, viewer, limit=30):
+    """The songs and books that go with this work, then with its artists. Public ones, and your own."""
+    with closing(connect()) as con:
+        return [dict(r) for r in con.execute(f"""
+            SELECT {THING}, u.username, p.display_name FROM shelf s JOIN users u ON u.id = s.user_id JOIN profiles p ON p.user_id = u.id
+            WHERE (s.art_id = ? OR s.artist IN ({','.join('?' * len(makers))})) AND (s.public = 1 OR s.user_id = ?)
+            ORDER BY s.art_id IS ? DESC, s.id DESC LIMIT ?""", (art_id, *makers, viewer or 0, art_id, limit))]
+
+
+def save_sound(data):
+    """Check a recording (MP3 or M4A), take its hidden data out and save it under a random name. Returns that name."""
+    if len(data) > MAX_SOUND:
+        raise Bad(413, "Recordings must be under 20 MB")
+    ext = ".m4a" if data[4:8] == b"ftyp" else ".mp3"
+    data = strip_m4a(data) if ext == ".m4a" else strip_mp3(data)
+    if not data:
+        raise Bad(415, "Only MP3 or M4A recordings")
+    return store(data, ext)
+
+
+def strip_mp3(data):
+    """Only the sound: not the tags before and after it (title, comments, cover, sometimes a place). b"" when it's no MP3."""
+    while data[:3] == b"ID3" and len(data) > 10:
+        size = 0
+        for byte in data[6:10]:  # 7 bits in each
+            size = size << 7 | byte & 127
+        data = data[10 + size + (10 if data[5] & 16 else 0):]
+    data = data.lstrip(b"\0")
+    if data[-128:-125] == b"TAG":
+        data = data[:-128]
+    # a frame starts with 11 ones; then a version, a layer, a bit rate and a frequency that exist
+    real = len(data) > 4 and data[0] == 0xFF and data[1] & 0xE0 == 0xE0 and data[1] & 0x18 != 8 and data[1] & 6 == 2 \
+        and data[2] & 0xF0 != 0xF0 and data[2] & 0x0C != 0x0C
+    return data if real else b""
+
+
+def strip_m4a(data):
+    """The same file with its tags and dates blank (a voice memo may say where you were). Each box keeps its size:
+    the file says where the sound is by counting bytes. b"" when it's no M4A, or has pictures: a video."""
+    out, seen = bytearray(data), set()
+
+    def walk(at, end):
+        while at + 8 <= end:
+            size, kind, head = int.from_bytes(data[at:at + 4], "big"), data[at + 4:at + 8], 8
+            if size == 1:  # a long one: 64 bits, after the name
+                size, head = int.from_bytes(data[at + 8:at + 16], "big"), 16
+            size = size or end - at  # 0: to the end
+            if size < head or at + size > end:
+                return False
+            seen.add(kind)
+            body = at + head
+            if kind in (b"moov", b"trak", b"mdia"):
+                if not walk(body, at + size):
+                    return False
+            elif kind in (b"udta", b"meta", b"uuid"):
+                out[at + 4:at + 8] = b"free"
+                out[body:at + size] = bytes(size - head)
+            elif kind in (b"mvhd", b"tkhd", b"mdhd"):  # made, changed: 4 bytes each, or 8
+                dates = min(16 if data[body] else 8, size - head - 4)
+                out[body + 4:body + 4 + dates] = bytes(max(0, dates))
+            elif kind == b"hdlr":
+                seen.add(data[body + 8:body + 12])
+            at += size
+        return at == end
+
+    return bytes(out) if walk(0, len(data)) and {b"moov", b"mdat", b"soun"} <= seen and b"vide" not in seen else b""
+
+
 def save_upload(data):
     """Check a picture and save it under a random name. Returns that name."""
     if len(data) > MAX_UPLOAD:
@@ -957,7 +1146,10 @@ def save_upload(data):
         raise Bad(415, "That picture can't be read: save it again as JPEG or PNG")
     if width * height > MAX_PIXELS:  # 5 MB can hold 50000 x 50000 px of one colour: it'd freeze every viewer's tab
         raise Bad(413, f"That picture is too big: at most {MAX_PIXELS // 1_000_000} million pixels")
-    data = (strip_jpeg if ext == ".jpg" else strip_png)(data)
+    return store((strip_jpeg if ext == ".jpg" else strip_png)(data), ext)
+
+
+def store(data, ext):
     UPLOADS.mkdir(exist_ok=True)
     if shutil.disk_usage(UPLOADS).free < MIN_FREE:
         raise Bad(507, "The server has no room for more pictures")
@@ -1021,7 +1213,8 @@ def can_see_file(name, viewer):
     Avatars and pictures in public collections are for everyone."""
     with closing(connect()) as con:
         row = con.execute("""SELECT c.public, c.user_id FROM pics p JOIN collections c ON c.id = p.collection_id
-                             WHERE p.filename = ?""", (name,)).fetchone()
+                             WHERE p.filename = ?
+                             UNION ALL SELECT public, user_id FROM shelf WHERE file = ?""", (name, name)).fetchone()
     return not row or row["public"] or row["user_id"] == viewer
 
 

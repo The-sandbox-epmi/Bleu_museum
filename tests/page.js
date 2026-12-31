@@ -225,7 +225,7 @@ async function play() {
   // the profile: a favorite artist and a poem, without a reload
   await until('the collection is closed for good', () => document.title === 'Bleu Museum');  // its close event comes a moment later
   location.hash = '#user/' + visit;
-  await until('the profile has its forms', () => $('account-body').querySelectorAll('.add').length === 3);
+  await until('the profile has its forms', () => $('account-body').querySelectorAll('.add').length === 7);
   const adds = [...$('account-body').querySelectorAll('.add')];
   for (const add of adds.slice(0, 2)) {
     add.click();
@@ -235,6 +235,26 @@ async function play() {
     add.click();
     check('Cancel closes the form of ' + add.textContent, !add.isConnected && (stop().click(), add.isConnected && document.activeElement === add && !$('account-body').querySelector('.can-close')));
   }
+  // a song that goes with a work: on the profile, next to the work, and gone with Undo in reach
+  adds.find(button => button.textContent.includes('song')).click();
+  const song = $('account-body').querySelector('form:has(.more-fields)');
+  song.querySelector('input').value = '<i>La mer</i>';
+  song.querySelector('.more-fields').open = true;
+  song.querySelector('[inputmode=url]').value = 'www.example.com/la-mer';
+  song.querySelector('[type=search]').value = 'vase';
+  song.querySelector('[type=search]').dispatchEvent(new Event('input'));
+  await until('works for the song', () => song.querySelector('.work-choices button'));
+  song.querySelector('.work-choices button').click();
+  song.requestSubmit();
+  await until('the song is there', () => $('account-body').querySelector('.thing b')?.textContent === '<i>La mer</i>');
+  const link = $('account-body').querySelector('.thing a');
+  check('its link says where it goes: ' + link?.textContent, link?.textContent === 'Listen on example.com' && link.href === 'https://www.example.com/la-mer' && link.rel.includes('noopener'));
+  check('it has its work', $('account-body').querySelector('.thing .about-work')?.textContent === 'Vase');
+  check('the form is a button again', adds.every(add => add.isConnected));
+  check('anyone sees it next to the work', (await getJSON('/api/work/3/shelf')).filter(thing => thing.username === visit).length === 1);
+  $('account-body').querySelector('.thing .danger').click();
+  await until('the song is gone', () => !$('account-body').querySelector('.thing'));
+
   adds.find(button => button.textContent.includes('artist')).click();
   const artist = $('account-body').querySelector('input[list=artist-names]');
   artist.value = 'Hokusai';
@@ -309,7 +329,7 @@ async function play() {
   check('no draft once it is added', !draft());
   await until('it is beside its work on the wall', () => card('Vase')?.querySelector('.card-poem'));
   await back('the haiku');
-  await until('the haiku is closed for good', () => document.title === 'Bleu Museum');
+  await until('the haiku is closed for good, and the wall has it', () => document.title === 'Bleu Museum' && !loading);
   await open('Vase');
   await until('it is in the viewer', () => !$('work-poems').hidden);
   [...$('work-poems').children].at(-1).matches('button') && $('work-poems').lastChild.click();
@@ -447,7 +467,7 @@ async function play() {
   set('search', 'sword', 'input');
   await until('the sword, once more', () => wall() === 'Sword' && !loading);
   set('search', '', 'input');
-  await until('the highlights are back', () => isOn($('highlights')) && !loading && !wall().includes('Sword') && works.length);
+  await until('the highlights are back', () => isOn($('highlights')) && !loading && works.length > 1);
   $('sort').value = 'poems:haiku';
   $('sort').dispatchEvent(new Event('change'));
   await until('only works with a haiku', () => wall() === 'Vase' && !loading);

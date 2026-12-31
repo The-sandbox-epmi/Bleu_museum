@@ -1,0 +1,9 @@
+# Lessons
+
+Read before each task. One line each: date, what happened, cause, **rule**. 20 lines at most: merge the ones that say the same, remove the old ones. The owner can change any line.
+
+- 2026-12-29: the gallery was sometimes empty in Safari, because the script started before the styles. **Load a page many times in WebKit, not once.**
+- 2026-12-29: a new test failed although the site was right: the test data had a poem about that work. **When a new test fails, look at what the page really shows before changing the code.**
+- 2026-12-29: Escape closed the whole profile and lost the typed text. **Try each form with Escape, with and without text in it.**
+- 2026-12-31: agents answered "no change" for hours, because a goal had no end. **Every goal gets a finish line. Nothing left to do: stop.**
+- 2026-12-31: a new poem was in "For you" but not on the main wall, where the owner was looking. **Ask or check which page the owner means, and test from the page the site opens on.**

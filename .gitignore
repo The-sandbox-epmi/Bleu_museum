@@ -9,3 +9,4 @@ uploads/
 logs/
 cert.pem
 key.pem
+.claude/settings.local.json

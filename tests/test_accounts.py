@@ -1326,6 +1326,129 @@ class ArtistsAndPoems(Base):
             self.assertRefused(403, users_db.add_poem, self.alice, "Two", "x")
 
 
+class Stories(TinyMuseum, Base):
+    def test_longer_than_a_poem(self):
+        self.build({"Object ID": 1, "Title": "Vase"}, {"Object ID": 2, "Title": "Bowl"})
+        long = "Once. " * 4000
+        story = users_db.add_poem(self.alice, "The vase", long, True, 1, "story")
+        users_db.add_poem(self.alice, "Blue", "The sea", True, 2, "haiku")
+        self.assertEqual(users_db.poem(story, None)["body"], long.strip())
+        for kind, size in (("story", users_db.MAX_STORY + 1), ("free", 5001)):
+            with self.assertRaises(users_db.Bad) as e:
+                users_db.edit_poem(self.alice, story, "The vase", "x" * size, True, 1, kind)
+            self.assertEqual(e.exception.code, 400)
+        works = server.poem_view({"sort": ["poems:story"], "hl": ["0"]}, "story")["items"]
+        self.assertEqual([(w["id"], len(w["poem"]["body"])) for w in works], [(1, server.POEM_START)])  # the wall gets its start
+        feed = server.feed({"sort": ["foryou"], "hl": ["0"], "seed": ["1"]}, None)["items"]
+        self.assertEqual({w["id"] for w in feed if w.get("reason") == "It inspired a poem"}, {1, 2})
+
+
+class SongsAndBooks(TinyMuseum, Base):
+    def test_yours_and_next_to_the_art(self):
+        self.build({"Object ID": 1, "Title": "Wheat Field", "Artist Display Name": "Vincent van Gogh"}, {"Object ID": 2, "Title": "Vase"},
+                   {"Object ID": 3, "Title": "Irises", "Artist Display Name": "Vincent van Gogh"})
+        add = lambda uid, *fields: users_db.add_thing(uid, *fields)
+        vincent = add(self.alice, "song", "Vincent", "Don McLean", "https://example.com/v", "The stars", None, "vincent van gogh", True)
+        wheat = add(self.alice, "book", "Dear Theo", "", "", "", 1, "", True)
+        secret = add(self.alice, "book", "Secret", None, None, None, 1, None, False)
+        about = lambda art, viewer, makers=("Vincent van Gogh",): [t["id"] for t in users_db.things_about(art, list(makers), viewer)]
+        self.assertEqual(about(1, None), [wheat, vincent])  # this work first, then its artist
+        self.assertEqual(about(1, self.bob), [wheat, vincent])
+        self.assertEqual(about(1, self.alice), [secret, wheat, vincent])
+        self.assertEqual((about(3, None), about(2, None, [])), ([vincent], []))
+        shelf = lambda viewer: [t["title"] for t in users_db.profile("alice", viewer)["shelf"]]
+        self.assertEqual((shelf(self.alice), shelf(self.bob)), (["Secret", "Dear Theo", "Vincent"], ["Dear Theo", "Vincent"]))
+        self.assertEqual({m["title"] for m in users_db.made_by_people()}, {"Vincent", "Dear Theo"})
+        self.assertEqual(len(users_db.export_data(self.alice)["songs_and_books"]), 3)
+        for act in (lambda: users_db.delete_thing(self.bob, vincent), lambda: users_db.edit_thing(self.bob, vincent, "song", "Mine", "", "", "", None, "", True)):
+            self.assertEqual(self.refused(act), 404)  # not yours
+        users_db.edit_thing(self.alice, vincent, "song", "Starry", "", "", "", 2, "", False)
+        self.assertEqual((about(3, self.alice), about(2, self.alice, []), about(2, None, [])), ([], [vincent], []))
+        users_db.delete_thing(self.alice, vincent)
+        self.assertEqual(shelf(self.alice), ["Secret", "Dear Theo"])
+
+    def test_only_safe_links_and_real_words(self):
+        song = lambda link="", kind="song", title="A": lambda: users_db.add_thing(self.alice, kind, title, "", link, "", None, "", True)
+        for link in ("javascript:alert(1)", "data:text/html,x", "https://met.org@evil.com", "https://", "//evil.com", "https:/x", "ftp://a.b", "https://a.b/ c"):
+            self.assertEqual(self.refused(song(link)), 400, link)
+        for link in ("", "https://example.com", "http://example.com/a?b=c@d#e", "https://example.com?x"):
+            song(link)()
+        self.assertEqual((self.refused(song(kind="film")), self.refused(song(title=" "))), (400, 400))
+        with mock.patch.object(users_db, "MAX_THINGS", 4):
+            self.assertEqual(self.refused(song()), 403)
+
+    def refused(self, act):
+        with self.assertRaises(users_db.Bad) as e:
+            act()
+        return e.exception.code
+
+    SOUND = (b"\xff\xfb\x90\x64" + bytes(413)) * 40  # one second of silence, as MP3
+
+    def test_a_recording_loses_its_hidden_data(self):
+        tag = b"ID3\x04\0\0\0\0\x01\x0a" + b"Cergy".ljust(138, b"\0")
+        self.assertEqual(users_db.strip_mp3(tag + self.SOUND + b"TAG" + b"Cergy".ljust(125)), self.SOUND)
+        box = lambda kind, body: (8 + len(body)).to_bytes(4, "big") + kind + body
+        hdlr = lambda what: box(b"hdlr", bytes(8) + what + bytes(12))
+        def m4a(what=b"soun", *more):
+            return box(b"ftyp", b"M4A \0\0\0\0") + box(b"moov", box(b"mvhd", bytes(4) + b"DATEDATE" + b"rest") + box(b"trak", box(b"mdia", hdlr(what))) + box(
+                b"udta", b"+48.8566+002.3522/")) + box(b"mdat", b"the sound") + b"".join(more)
+        clean = users_db.strip_m4a(m4a())
+        self.assertEqual(len(clean), len(m4a()))  # nothing moved
+        self.assertIn(b"the sound", clean)
+        self.assertIn(b"rest", clean)
+        self.assertFalse([word for word in (b"48.8566", b"DATE", b"udta") if word in clean])
+        for bad in (m4a(b"vide"), m4a()[:-3], box(b"ftyp", b"M4A "), m4a() + b"\0\0\0\2free", m4a() + b"junk"):
+            self.assertEqual(users_db.strip_m4a(bad), b"", bad[-20:])
+        for bad in (b"", b"<?php", b"ID3", tag, tag + b"<html>", b"\xff\xd8\xff\xe0 a photo", b"\xff\xfb"):
+            self.assertEqual(self.refused(lambda: users_db.save_sound(bad)), 415, bad[:9])
+        self.assertEqual(list(users_db.UPLOADS.iterdir()), [])
+
+    def test_a_recording_is_private_until_you_say(self):
+        rec = users_db.add_recording(self.alice, "Prelude", self.SOUND)
+        shelf = lambda viewer: users_db.profile("alice", viewer)["shelf"]
+        file = shelf(self.alice)[0]["file"]
+        see = lambda: [users_db.can_see_file(file, who) for who in (self.alice, self.bob, None)]
+        self.assertEqual((shelf(self.bob), see()), ([], [True, False, False]))
+        users_db.edit_thing(self.alice, rec, "recording", "Prelude", "Me", "", "", None, "", True)
+        self.assertEqual((shelf(self.bob)[0]["file"], see()), (file, [True, True, True]))
+        self.assertEqual([m["what"] for m in users_db.made_by_people()], ["recording"])
+        # it can't become a song that has a file, nor the other way round
+        self.assertEqual(self.refused(lambda: users_db.edit_thing(self.alice, rec, "song", "A", "", "", "", None, "", True)), 404)
+        self.assertEqual(self.refused(lambda: users_db.add_thing(self.alice, "recording", "A", "", "", "", None, "", True)), 400)
+        self.assertEqual(self.refused(lambda: users_db.delete_thing(self.bob, rec)), 404)
+        self.assertTrue((users_db.UPLOADS / file).exists())
+        with mock.patch.object(users_db, "MAX_SOUNDS", 1):
+            self.assertEqual(self.refused(lambda: users_db.add_recording(self.alice, "B", self.SOUND)), 403)
+        users_db.delete_thing(self.alice, rec)
+        self.assertFalse((users_db.UPLOADS / file).exists())
+        users_db.add_recording(self.alice, "C", self.SOUND)
+        users_db.delete_account(self.alice, "alicepassword")
+        self.assertEqual(list(users_db.UPLOADS.iterdir()), [])
+
+    def test_the_player_gets_the_piece_it_asks_for(self):
+        rec = users_db.add_recording(self.alice, "Prelude", self.SOUND)
+        site, file = self.serve(), users_db.profile("alice", self.alice)["shelf"][0]["file"]
+        def ask(**headers):
+            with contextlib.closing(http.client.HTTPConnection("localhost", site.server_port, timeout=10)) as con:
+                con.request("GET", "/uploads/" + file, headers=headers)
+                r = con.getresponse()
+                return r.status, r.read(), r.getheader("Content-Range"), r.getheader("Content-Type")
+        self.assertEqual(ask()[0], 404)  # private
+        users_db.edit_thing(self.alice, rec, "recording", "Prelude", "", "", "", None, "", True)
+        size = len(self.SOUND)
+        self.assertEqual(ask(), (200, self.SOUND, None, "audio/mpeg"))
+        self.assertEqual(ask(Range="bytes=0-1"), (206, self.SOUND[:2], f"bytes 0-1/{size}", "audio/mpeg"))
+        self.assertEqual(ask(Range="bytes=417-")[1:3], (self.SOUND[417:], f"bytes 417-{size - 1}/{size}"))
+        self.assertEqual(ask(Range="bytes=-5")[1:3], (self.SOUND[-5:], f"bytes {size - 5}-{size - 1}/{size}"))
+        self.assertEqual(ask(Range=f"bytes=5-{size * 9}")[2], f"bytes 5-{size - 1}/{size}")
+        self.assertEqual((ask(Range=f"bytes={size}-")[0], ask(Range="bytes=5-2")[0], ask(Range="lines=1-2")[0]), (416, 416, 200))
+        with contextlib.closing(http.client.HTTPConnection("localhost", site.server_port, timeout=10)) as con:
+            con.putrequest("POST", "/api/recordings?title=A")  # a stranger: refused before the 20 MB
+            con.putheader("Content-Length", str(users_db.MAX_SOUND))
+            con.endheaders()
+            self.assertEqual(con.getresponse().status, 401)
+
+
 class OnTheProfile(TinyMuseum, Base):
     ask = ArtistsAndPoems.ask
 
@@ -1441,12 +1564,48 @@ class PoemsInTheFeed(TinyMuseum, Base):
         written = lambda items: {w["id"] for w in items if w.get("reason") == "It inspired a poem"}
         for uid in (None, self.alice):
             first, second = page(uid), page(uid, server.PAGE)
-            self.assertEqual(len(written(first)), 3)
-            self.assertEqual(written(first) | written(second), {150, 160, 170, 180})  # 200 isn't a highlight
+            self.assertEqual(written(first), {150, 160, 170, 180, 200})  # also 200, which isn't a highlight: someone wrote about it
+            self.assertEqual(written(second), set())  # never a second time
             self.assertEqual(len({w["id"] for w in first}), len(first))  # none twice
         self.assertIn(200, written(page(None, 0, "0")) | written(page(None, server.PAGE, "0")))
         users_db.hide(self.alice, 150)
         self.assertNotIn(150, written(page(self.alice)) | written(page(self.alice, server.PAGE)))
+
+    def test_one_in_six_is_made_by_people(self):
+        self.build(*({"Object ID": i, "Title": f"Work {i}", "Is Highlight": "True"} for i in range(1, 201)))
+        for i in range(12):
+            users_db.add_poem(self.bob, f"Poem {i}", "The sea", True, 150 + i if i % 2 else None)
+        users_db.add_poem(self.bob, "Secret", "The sea", False)
+        for n in range(6):
+            cid = users_db.create_collection(self.alice, f"Saved {n}", "")
+            users_db.add_art(self.alice, cid, 10 + n)
+            hers = users_db.create_collection(self.alice, f"Hers {n}", "", n > 0)  # the first one is private
+            with contextlib.closing(users_db.connect()) as con, con:
+                con.execute("INSERT INTO pics (collection_id, filename, title) VALUES (?, ?, ?)", (hers, f"{n}.png", f"Picture {n}"))
+        users_db.create_collection(self.alice, "Empty", "")
+        feed = lambda uid, offset, **p: server.feed({"sort": ["foryou"], "hl": ["0"], "seed": ["1"], "offset": [str(offset)], **p}, uid)
+        for uid in (None, self.alice):
+            seen = []
+            for offset in (0, server.PAGE):  # 23 things: two full pages, then what is left
+                out = feed(uid, offset)
+                poems = [w["id"] for w in out["items"] if w.get("reason") == "It inspired a poem"]
+                self.assertGreaterEqual(6 * (len(out["made"]) + len(poems)), len(out["made"]) + len(out["items"]))
+                self.assertLess(max(m["at"] for m in out["made"]), len(out["items"]) + 1)
+                seen += poems + [(m["what"], m["id"]) for m in out["made"]]
+            seen += [(m["what"], m["id"]) for m in feed(uid, 2 * server.PAGE)["made"]] + [
+                w["id"] for w in feed(uid, 2 * server.PAGE)["items"] if w.get("reason") == "It inspired a poem"]
+            self.assertEqual((len(seen), len(set(seen))), (23, 23))  # all of them, none twice
+            self.assertEqual(feed(uid, 3 * server.PAGE)["made"], [])
+        titles = {m["title"] for page in range(3) for m in feed(None, page * server.PAGE)["made"]}
+        self.assertFalse(titles & {"Secret", "Picture 0", "Empty", "Hers 1"})
+        self.assertNotIn("user_id", feed(None, 0)["made"][0])
+        self.assertEqual({m["title"] for m in feed(None, 0, q=["picture 3"])["made"]}, {"Picture 3"})  # only what you search for
+        self.assertEqual(feed(None, 0, dept=["Asian Art"])["made"], [])
+        # the wall as you find it has them too; a search, a filter or an order of date doesn't
+        wall = feed(self.alice, 0, sort=["best"], hl=["1"])
+        self.assertEqual((len(wall["items"]) + len(wall["made"]), wall["total"]), (48, 200))
+        self.assertTrue(all(server.is_feed(p) for p in ({}, {"sort": ["best"], "q": [" "]}, {"sort": ["mix"]}, {"sort": ["foryou"], "q": ["cat"]})))
+        self.assertFalse(any(server.is_feed(p) for p in ({"q": ["cat"]}, {"dept": ["Asian Art"]}, {"sort": ["old"]}, {"to": ["1500"]})))
 
 
 class PoemView(TinyMuseum, Base):

@@ -2918,6 +2918,22 @@ section > .stack {
   overflow: hidden;
 }
 
+/* a story: paragraphs, not lines */
+.verses.story > span {
+  padding-inline-start: 0;
+  text-indent: 0;
+}
+
+.verses.story > .verse + .verse {
+  margin-top: .6em;
+}
+
+.poem-page .verses.story {
+  max-width: 34em;
+  font-size: 1.25rem;
+  line-height: 1.65;
+}
+
 /* a limerick's short lines, and the last two of a sonnet, stand in from the others */
 .limerick > .verse:nth-child(5n + 3 of .verse),
 .limerick > .verse:nth-child(5n + 4 of .verse),
@@ -3839,6 +3855,11 @@ button.quiet.add,
   -webkit-line-clamp: 3;  /* 100 letters may be more lines than the poem */
 }
 
+/* in the feed, a poem about no work: the sheet alone */
+.made > .card-poem:first-child {
+  margin-top: 0;
+}
+
 #grid .card-poem .by {
   margin-top: 14px;
   padding-top: 10px;
@@ -3986,4 +4007,99 @@ button.quiet.add,
   display: block;
   color: var(--text-soft);
   font-size: .8125rem;
+}
+
+/* ========== SONGS AND BOOKS ========== */
+.shelf {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.shelf li {
+  min-width: 0;
+  padding: 16px 20px;
+  background: #fff;
+  border-radius: 14px;
+}
+
+.thing {
+  display: grid;
+  justify-items: start;
+  gap: 4px;
+  scroll-margin-top: 72px;  /* not under the ✕ */
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.thing > .soft {
+  color: var(--text-soft);
+  font-size: .8125rem;
+}
+
+.thing b {
+  color: var(--blue);
+  font: 600 1.375rem/1.2 var(--serif);
+}
+
+.thing p {
+  margin: 4px 0;
+  white-space: pre-line;
+}
+
+.thing audio {
+  width: 100%;
+  margin: 8px 0 4px;
+}
+
+.thing .poem-tools {
+  align-items: center;
+  font-size: .9375rem;
+}
+
+.thing .poem-tools > * {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  text-align: start;
+  white-space: normal;
+}
+
+#account .shelf + .add {
+  margin-top: 12px;
+}
+
+#account .shelf ~ .add + .add {
+  margin-top: 0;  /* the rows of one box */
+}
+
+.can-close {
+  text-align: start;
+}
+
+#work-shelf .thing {
+  padding: 14px 18px;
+}
+
+#work-shelf h3 {
+  margin: 0 0 12px;
+  font-size: .9375rem;
+}
+
+/* only the title is needed: the rest is behind one press */
+.more-fields > * + * {
+  margin-top: 16px;
+}
+
+.more-fields summary {
+  min-height: 44px;
+  color: var(--accent-text);
+  line-height: 44px;
+  cursor: pointer;
+}
+
+.card-poem .note {
+  font: 500 1.125rem/1.4 var(--serif);
 }

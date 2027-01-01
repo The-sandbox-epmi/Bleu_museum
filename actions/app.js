@@ -579,7 +579,8 @@ async function loadMore() {
       : $('sort').value === 'following' ? total ? t('From the people you follow') : ''
       : learning ? ''  // explainFeed() says it, where everyone sees it
         : plural(total, 'work') + (widening === 'did' && $('sort').value === 'best' && works[0]?.highlight ? t(' · highlights first') : '');
-    $('see-awake').hidden = !page.day || Boolean($('search').value.trim());
+    if (offset === page.page) showTheme(page.theme);
+    $('today').hidden = !page.day || Boolean($('search').value.trim());
     if (learning && offset === page.page) explainFeed();
     if ($('sort').value === 'following') endOfFollowing(isOld);
     else showEnd(page.meant, page.wider, page.withheld);
@@ -860,7 +861,7 @@ async function openWork(position, thumbnail) {
   }
 
   // the feed learns from what you open (not from the slideshow flipping by itself)
-  if (me && !slideTimer && !work.isPicture) post('/api/view', { art_id: work.id, away: AWAY() }).catch(() => {});
+  if (me && !slideTimer && !work.isPicture) post('/api/view', { art_id: work.id, zone: ZONE }).catch(() => {});
   $('hide').hidden = !me || viewing !== null || $('sort').value !== 'foryou';
   $('hide').textContent = t('Not interested');
   // an uploaded picture: no Met page, nothing to save
@@ -1172,7 +1173,7 @@ function showPlayer() {
   player.append(menu);
 }
 
-// what you can add to a work: one button, five choices
+// what you can do with a work: one button, six choices
 function openAddMenu(on) {
   $('add-menu').hidden = !on;
   $('write').ariaExpanded = String(on);
@@ -1180,7 +1181,7 @@ function openAddMenu(on) {
 $('write').onclick = () => {
   if (!$('add-menu').firstChild) {
     const choices = [[t('Write a poem'), id => '#write/' + id], [t('Write a story'), id => `#write/${id}/story`],
-      ...Object.keys(SHELF).map(kind => [SHELF[kind].title, id => `#add/${kind}/${id}`])];
+      ...Object.keys(SHELF).map(kind => [SHELF[kind].title, id => `#add/${kind}/${id}`]), [t('Send as a postcard'), id => '#send/' + id]];
     $('add-menu').append(...choices.map(([text, address]) => {
       const choice = make('button', 'quiet', text);
       choice.onclick = () => leaveViewer(address(shown()[current].id));
@@ -1749,7 +1750,7 @@ setLights(kept('lights') === 'off');
 
 // phones: swipe the picture left for the next work, right for the one before, down to close
 // (not while zoomed: then a drag moves the picture; not with a second finger: that's a pinch)
-const AWAY = () => -new Date().getTimezoneOffset();  // the server's clock is London's: the minutes to yours
+const ZONE = Intl.DateTimeFormat().resolvedOptions().timeZone || '';  // "Europe/Paris": the server's clock is London's
 let swipe = null;
 $('stage').addEventListener('pointerdown', event => {
   $('viewer').classList.remove('pulled');  // a second finger, mid-pull
@@ -2128,6 +2129,7 @@ async function refreshMe() {
   const other = knowsYou && fresh?.username !== me?.username;
   knowsYou = true;
   me = fresh;
+  for (const [key, { by }] of halfSaid) if (me && by && by !== me.username) halfSaid.delete(key);  // not for the next account
   if (other && /^(foryou|following)$/.test($('sort').value)) newSearch();  // these walls are someone's: not the next person's
   const button = $('account-button');
   button.replaceChildren();
@@ -2170,12 +2172,16 @@ function route(back = false) {
   }
   const add = location.hash.match(/^#add\/(song|book|recording)\/(\d+)$/);
   if (add) return showAdding(add[1], Number(add[2]));
-  const match = location.hash.match(/^#(user|collection|poem|hang)\/(\w+)$/);
+  const send = location.hash.match(/^#send\/(\d+)(?:\/(\w+))?$/);
+  if (send) return showSending(Number(send[1]), send[2]);
+  const match = location.hash.match(/^#(user|collection|poem|hang|postcard)\/(\w+)$/);
   if (match?.[1] === 'user') showProfile(match[2]);
   else if (match?.[1] === 'collection') showCollection(Number(match[2]));
   else if (match?.[1] === 'poem') showPoem(Number(match[2]));
+  else if (match?.[1] === 'postcard') showPostcard(Number(match[2]));
   else if (match?.[1] === 'hang') showHung(Number(match[2]));
   else if (location.hash === '#awake') showAwake();
+  else if (location.hash === '#guess') showGuess();
   else if (/^#year\/20\d\d$/.test(location.hash)) showYear(Number(location.hash.slice(6)));
   else if (location.hash === '#settings') me ? showSettings() : showLogin(showSettings);  // log in, then on to Settings
   else {
@@ -2512,7 +2518,7 @@ function showLogin(then = () => showProfile(me.username), why = '') {
 // --- profile page ---
 
 async function showProfile(username) {
-  const profile = await fetchPage(`/api/profile/${encodeURIComponent(username)}?away=${AWAY()}`, '#user/' + username,
+  const profile = await fetchPage(`/api/profile/${encodeURIComponent(username)}?zone=${encodeURIComponent(ZONE)}`, '#user/' + username,
     () => showProfile(username), [t('Nobody here'), t`There is no “${username}” in this museum.`]);
   if (!profile) return;
   if ((me?.username === profile.username) !== profile.mine) {  // logged out from another device, or another account in another tab
@@ -2536,6 +2542,8 @@ async function showProfile(username) {
 
   const parts = [head];
   if (profile.mine && profile.news.length) parts.push(newsSection(profile.news));
+  if (profile.postcards?.length) parts.push(postcardSection(profile.postcards));
+  if (profile.common.artists.length || profile.common.works.length) parts.push(commonSection(profile));
   const winter = [0, 11].includes(new Date().getMonth());  // when people look back
   if (profile.memories?.length || profile.mine && winter) parts.push(memorySection(profile, winter));
   const named = (id, part) => Object.assign(part, { id });  // where the counts at the top take you
@@ -2682,7 +2690,7 @@ function short(text, max = 40) {
 
 function plural(n, word) {
   const many = language === 'fr' ? n >= 2 : n !== 1;  // French: 0 œuvre
-  return `${n.toLocaleString(LOCALE)} ${language === 'fr' ? PLURALS[word][Number(many)] : !many ? word : word === 'story' ? 'stories' : word + 's'}`;
+  return `${n.toLocaleString(LOCALE)} ${language === 'fr' ? PLURALS[word][Number(many)] : !many ? word : word === 'person' ? 'people' : word === 'story' ? 'stories' : word + 's'}`;
 }
 
 // Only what there is: a new profile doesn't start with zeros
@@ -2806,7 +2814,7 @@ function yearRow({ joined }) {
 // #year/2026: what you did here, for you alone
 async function showYear(year) {
   if (!me) return showLogin(() => showYear(year));
-  const past = await fetchPage(`/api/year/${year}?away=${AWAY()}`, '#year/' + year, () => showYear(year), []);
+  const past = await fetchPage(`/api/year/${year}?zone=${encodeURIComponent(ZONE)}`, '#year/' + year, () => showYear(year), []);
   if (!past) return;
   const page = make('article', 'year');
   page.append(make('h2', '', t`Your year ${year} in the museum`), make('p', 'soft', t('Only you see this page.')));
@@ -2848,6 +2856,11 @@ async function showYear(year) {
 }
 
 // What happened to you: comments, hearts, followers. Opening your profile is reading it
+function openTold({ comment, first, poem_id, art_id }) {
+  newsOf = comment ? { url: `/api/${poem_id ? 'poems' : 'work'}/${poem_id || art_id}/comments`, comment, first } : null;
+  return poem_id ? showPoem(poem_id) : openLinkedWork(art_id);
+}
+
 function newsSection(news) {
   const rowOf = item => {
     const { what, text, count, title, poem_id, art_id, display_name, avatar, created } = item;
@@ -2855,10 +2868,11 @@ function newsSection(news) {
     const row = make('button', 'quiet row news-row');
     const words = make('span', '', what === 'invite' ? t`${display_name} asks you to fill “${about}” together` : what === 'turn' ? item.yours ? t`${display_name} went on from your haiku “${about}”` : t`${display_name} also went on from “${about}”`
       : what === 'comment' && item.answered ? t`${display_name} answered you about “${about}”`
+      : what === 'postcard' ? t`${display_name} sent you a postcard`
       : what === 'comment hearts' ? t`${plural(count, 'heart')} on your comment about “${about}”`
       : what === 'comment' && item.named ? t`${display_name} spoke of you about “${about}”`
       : what === 'comment' ? item.yours ? t`${display_name} about your poem “${about}”` : t`${display_name} also spoke about “${about}”`
-      : what === 'hearts' ? t`${plural(count, 'heart')} on “${about}”`
+      : what.endsWith('hearts') ? t`${plural(count, 'heart')} on “${about}”`
         : count === 1 ? t('1 person follows you') : t`${count} people follow you`);
     if (text) words.append(make('span', 'said', text));
     words.append(make('span', 'soft', shortDate(created)));
@@ -2870,7 +2884,7 @@ function newsSection(news) {
     }
     row.prepend(avatar !== undefined ? makeAvatar('avatar', avatar) : make('span', 'tile ' + (what.endsWith('hearts') ? 'heart' : 'friend')), words);
     if (what === 'followers') row.disabled = true;  // nobody sees who: nothing to open
-    else row.onclick = () => what === 'invite' ? showCollection(item.collection) : poem_id ? showPoem(poem_id) : openLinkedWork(art_id);
+    else row.onclick = () => what === 'postcard' ? showPostcard(item.postcard) : /^(song|book|recording) /.test(what) ? document.getElementById('part-shelf')?.scrollIntoView() : what === 'invite' ? showCollection(item.collection) : openTold(item);
     return row;
   };
   const fresh = news.filter(item => item.new).length;
@@ -3510,6 +3524,13 @@ function keepDraft(owner, about, fields) {
 const isDraft = box => Boolean(box.closest('.poem-form')) && Object.values(draftsOf(me?.username)).some(fields => [fields.title, fields.body].includes(box.value));
 
 // The form for a new poem or an old one
+const FIRST_LINES = {
+  en: ['Nobody told the river', 'The light came in without knocking', 'I kept the window open for you', 'This morning the sea was quiet', 'There is a door I never tried', 'The colors were awake before me',
+    'My grandmother had a word for this', 'Somebody left their coat', 'If the walls could hum', 'It rained on the day we didn’t speak', 'The smallest boat goes first', 'I was the last one in the room'],
+  fr: ['Personne n’a prévenu la rivière', 'La lumière est entrée sans frapper', 'J’ai gardé la fenêtre ouverte pour toi', 'Ce matin la mer se taisait', 'Il y a une porte que je n’ai jamais poussée', 'Les couleurs étaient réveillées avant moi',
+    'Ma grand-mère avait un mot pour ça', 'Quelqu’un a oublié son manteau', 'Si les murs pouvaient fredonner', 'Il a plu le jour où l’on ne s’est rien dit', 'Le plus petit bateau part devant', 'Dans la salle il ne restait que moi'],
+};
+
 function poemForm(poem, buttonText, done, cancel) {
   const about = poem?.id ? 'poem' + poem.id : poem?.art?.id || (poem?.kind === 'story' ? 'story' : 'profile');
   const owner = me.username;  // your session may end while you write
@@ -3543,9 +3564,21 @@ function poemForm(poem, buttonText, done, cancel) {
   }
   const saveDraft = () => keepDraft(owner, about, [title, body].some(({ input }) => input.value !== input.saved)
     ? { title: title.input.value, body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art: art || null } : null);
+  // an empty page is the hardest part: a line to go on from. Never over your own words
+  let given = '';
+  const start = make('button', 'quiet first-line', t('Give me a first line'));
+  start.onclick = () => {
+    const lines = FIRST_LINES[language === 'fr' ? 'fr' : 'en'].filter(line => line !== given);
+    body.input.value = given = lines[Math.floor(Math.random() * lines.length)];
+    start.textContent = t('Another line');
+    body.input.focus();
+    body.input.oninput();
+  };
+  const showStart = () => { start.hidden = poem?.locked || kind.input.value === 'acrostic' || Boolean(body.input.value.trim()) && body.input.value !== given; };
   title.input.oninput = isPublic.input.onchange = saveDraft;
   kind.input.onchange = body.input.oninput = () => {
     guide();
+    showStart();
     saveDraft();
   };
   guide();
@@ -3558,6 +3591,8 @@ function poemForm(poem, buttonText, done, cancel) {
     for (const work of new Set([poem?.id && poem.art?.id, art?.id])) repaintPoem(work);
   });
   form.classList.add('poem-form');
+  body.label.after(start);
+  showStart();
   if (draft) {
     const note = make('p', 'soft', t('Your draft is back, as you left it.'));
     note.setAttribute('role', 'status');
@@ -3916,7 +3951,10 @@ function thingRow(thing, tools = []) {
       linkTo(thing.art ? thing.artist : words, () => searchFor(thing.artist), goes).setAttribute('aria-label', words);
     }
   }
-  if (me && (thing.theirs || (thing.username && thing.username !== me.username))) links.append(reportButton('thing', thing.id, thing.title));
+  const mine = thing.username ? thing.username === me?.username : !thing.theirs;
+  const heart = heartOf(thing, mine, '/api/shelf/' + thing.id, thing.title, t`To like “${short(thing.title)}”`);
+  if (heart) links.prepend(heart);
+  if (me && !mine) links.append(reportButton('thing', thing.id, thing.title));
   if (links.firstChild) text.append(links);
   if (tools.length) {
     const box = make('div', 'thing-tools');
@@ -4190,7 +4228,7 @@ async function firstPicture() {
 
 async function showWorkComments(work) {
   const box = $('work-comments');
-  box.hidden = true;
+  box.hidden = $('woken').hidden = true;
   box.replaceChildren();
   if (work.isPicture) return;
   const url = `/api/work/${work.id}/comments`;
@@ -4198,12 +4236,30 @@ async function showWorkComments(work) {
   if (!said || shown()[current] !== work) return;  // you moved on
   fillComments(box, url, said, t`To say something about “${short(work.title)}”`, true);
   box.hidden = false;
+  sayWoken(work, said.woken);
+}
+
+// A masterpiece that is awake: who answered it first, and a way there
+function sayWoken(work, by) {
+  const line = $('woken');
+  line.hidden = !by;
+  if (!by) return;
+  const { what, id, first, display_name: name } = by;
+  line.textContent = ({ poem: t`${name} woke it up with a poem`, story: t`${name} woke it up with a story`, song: t`${name} woke it up with a song`, book: t`${name} woke it up with a book`,
+    recording: t`${name} woke it up with a recording`, comment: t`${name} woke it up with a few words` })[what];
+  line.title = shortDate(by.created);
+  line.onclick = () => {
+    if (what === 'poem' || what === 'story') return leaveViewer('#poem/' + id);
+    if (what !== 'comment') return $('work-shelf').scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+    newsOf = { url: `/api/work/${work.id}/comments`, comment: id, first };
+    showWorkComments(work);
+  };
 }
 
 // "@lina" is a way to her profile, if she was told
 function withNames({ body, names }, openProfile) {
   const known = new Map(names.map(name => [name.toLowerCase(), name]));
-  return body.split(/(^|[^\w@.])(@\w{3,20})\b/).map(part => {
+  return body.split(/(^|[^\p{L}\p{N}_@.])(@[A-Za-z0-9_]{3,20})(?![\p{L}\p{N}_])/u).map(part => {
     const name = part[0] === '@' && known.get(part.slice(1).toLowerCase());
     if (!name) return part;
     const link = make('button', 'quiet named', part);
@@ -4213,16 +4269,32 @@ function withNames({ body, names }, openProfile) {
 }
 
 // Type "@li": who it may be, under the box. Press one, and the name is written
-function suggestNames(box) {
+// whole = the box is only for a name, without "@"
+function suggestNames(box, whole = false) {
   const list = make('div', 'names');
   list.setAttribute('role', 'group');
   list.setAttribute('aria-label', t('People'));
+  const count = make('span', 'sr-only');
+  count.setAttribute('role', 'status');
   let timer;
-  const typed = () => box.value.slice(0, box.selectionStart).match(/(?:^|[^\w@.])@(\w{2,20})$/)?.[1];
+  const close = () => {
+    list.replaceChildren();
+    count.textContent = '';
+  };
+  const typed = () => whole ? box.value.trim().replace(/^@/, '').slice(0, 60) : box.value.slice(0, box.selectionStart).match(/(?:^|[^\p{L}\p{N}_@.])@([\p{L}\p{N}_]{2,20})$/u)?.[1];
+  for (const event of ['keyup', 'click']) box.addEventListener(event, () => typed() || close());  // the cursor left the name
+  for (const part of [box, list]) part.addEventListener('keydown', event => {
+    if (event.key !== 'Escape' || !list.firstChild) return;
+    event.preventDefault();  // only the list closes, not the page
+    event.stopPropagation();
+    close();
+    box.focus();
+  });
   box.addEventListener('input', () => {
     clearTimeout(timer);
     const start = typed();
-    if (!start) return list.replaceChildren();
+    if (!start || start.length < 2) return close();
+    const end = box.selectionStart;
     timer = setTimeout(async () => {
       const people = await getJSON('/api/people?q=' + encodeURIComponent(start)).catch(() => []);
       if (typed() !== start) return;
@@ -4231,23 +4303,78 @@ function suggestNames(box) {
         pick.type = 'button';
         pick.append(make('span', 'soft', '@' + username));
         pick.onclick = () => {
-          const end = box.selectionStart;
-          box.setRangeText(username + ' ', end - start.length, end, 'end');
-          list.replaceChildren();
+          if (whole) box.value = username;
+          else box.setRangeText(username + ' ', end - start.length, end, 'end');  // where it was typed, not where the cursor is now
+          close();
           box.focus();
-          box.dispatchEvent(new Event('input'));
+          if (!whole) box.dispatchEvent(new Event('input'));
         };
         return pick;
       }));
+      count.textContent = list.children.length ? plural(list.children.length, 'person') : '';
     }, 200);
   });
-  return list;
+  const both = document.createDocumentFragment();
+  both.append(list, count);
+  return both;
 }
 
+let newsOf = null;  // { url, comment, first }: the comment you pressed in your news
 const halfSaid = new Map();  // url -> { by, text }, a comment you began: still there when you come back, not for the next account
+// "Point at a spot", for a box where you write about a work. pointed = where you did already. keep = called when it changes
+function spotButtons(input, pointed, keep) {
+  pointed ||= null;
+  const point = make('button', 'quiet point');
+  point.type = 'button';
+  const move = make('button', 'quiet point move', t('Move the spot'));
+  move.type = 'button';
+  const sayPoint = () => {
+    point.textContent = pointed ? t('Remove the spot') : t('Point at a spot');
+    move.hidden = !pointed;
+  };
+  const clear = () => {
+    if (!pointed) return;
+    pointed = null;
+    hideSpot();
+    sayPoint();
+    keep();
+  };
+  const isElsewhere = () => Boolean($('other-views').querySelector('[aria-current=true]:not(:first-child)'));  // another view of the work
+  const place = () => showSpot(pointed, at => {
+    if (at) pointed = at;
+    else {  // done: on to the words
+      showSpot(pointed);
+      input.focus({ preventScroll: true });
+      input.scrollIntoView({ block: 'center', behavior: calm.matches ? 'auto' : 'smooth' });
+    }
+    keep();
+  });
+  point.onclick = () => pointed ? clear() : move.onclick();
+  move.onclick = async () => {
+    await firstPicture();
+    pointed ??= middleSpot();
+    sayPoint();
+    keep();
+    place();
+    bringSpot();
+    $('spot').focus({ preventScroll: true });
+    $('stage').scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+    toast(t('Press the picture where you mean, then the ring to go on writing'));
+  };
+  const show = () => {
+    mySpot = () => pointed && showSpot(pointed);
+    if (!isElsewhere()) mySpot();
+  };
+  input.addEventListener('focus', show);  // back from someone else's
+  sayPoint();
+  const buttons = make('div', 'two');
+  buttons.append(move, point);
+  return { buttons, clear, show, spot: () => pointed };
+}
+
 // What people say about a work or under a poem, in order, and a box to answer. why = what the account is for
 // onPicture = a comment can point at a spot of it
-function fillComments(box, url, { count, total = count, comments }, why, onPicture = false) {
+function fillComments(box, url, { count, total = count, comments, spots = 0 }, why, onPicture = false) {
   const title = make('h3');
   const list = make('ul', 'comments');
   const countBy = by => {
@@ -4256,51 +4383,61 @@ function fillComments(box, url, { count, total = count, comments }, why, onPictu
   };
   const openProfile = username => () => $('viewer').open ? leaveViewer('#user/' + username) : showProfile(username);
   // A box under a comment, to answer it or to change it. What you typed waits in halfSaid, like in the big one
-  const smallForm = (key, label, before, button, send, closed) => {
-    const began = halfSaid.get(key);
+  const smallForm = (key, label, before, button, send, closed, canPoint) => {
+    const began = isMine(key) && halfSaid.get(key);
     const { label: box, input } = field(label, 'textarea', began ? began.text : before);
     input.maxLength = 1000;
     input.required = true;
     input.rows = 2;
-    input.oninput = () => input.value.trim() && input.value !== before ? halfSaid.set(key, { by: me?.username, text: input.value }) : halfSaid.delete(key);
+    const keep = () => input.value.trim() && input.value !== before || points?.spot() ? halfSaid.set(key, { by: me?.username, text: input.value, spot: points?.spot() }) : halfSaid.delete(key);
+    const points = canPoint ? spotButtons(input, began?.spot, keep) : null;
+    input.oninput = keep;
     const form = makeForm('', [{ label: box, input }], button, async () => {
       if (!me) {
         onceLoggedIn = () => {};
         onceLoggedIn.why = why;
         return logInAgain();
       }
-      await send(input.value);
-      halfSaid.delete(key);
+      await send(input.value, () => {
+        points?.clear();
+        halfSaid.delete(key);
+      }, points?.spot());
     });
     form.classList.add('comment-form', 'small');
     box.after(suggestNames(input));
     const cancel = make('button', 'quiet', t('Cancel'));
     cancel.type = 'button';
     cancel.onclick = () => {
+      points?.clear();
       halfSaid.delete(key);
       form.remove();
       closed();
     };
     const buttons = make('div', 'two');
     buttons.append(form.querySelector('[type=submit]'), cancel);
+    if (points) form.querySelector('.names').after(points.buttons);
     form.append(buttons);
     return form;
   };
   const isMine = key => halfSaid.has(key) && [undefined, me?.username].includes(halfSaid.get(key).by);
   const see = row => row.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+  const answersTo = comment => comment.answers.length + comment.more;
   // first = the comment this one answers, and its row
-  const rowOf = (comment, first) => {
+  // open = all its answers are there, and stay there
+  const rowOf = (comment, first, open) => {
     const top = first?.comment || comment;
     const row = make('li');
     row.dataset.id = comment.id;
+    row.isOpen = open;
     // the whole conversation again, as it is now; the keyboard goes back to what you pressed
     const refresh = async (id, button) => {
       const old = first?.row || row;
       const now = (await getJSON(`${url}?only=${top.id}`).catch(() => null))?.comments[0];
       if (!now || !old.isConnected) return;
-      const fresh = rowOf(now);
+      const wasOpen = old.isOpen || !now.answers.slice(-3).concat(now).some(one => one.id === id);
+      const fresh = rowOf(now, undefined, wasOpen);
       old.replaceWith(fresh);
-      countBy(now.answers.length - top.answers.length);
+      countBy(now.answers.length - answersTo(top));
       const said = [fresh, ...fresh.querySelectorAll('li')].find(one => one.dataset.id === String(id));
       if (!said) return;
       said.querySelector(button)?.focus({ preventScroll: true });
@@ -4314,38 +4451,40 @@ function fillComments(box, url, { count, total = count, comments }, why, onPictu
     body.append(...withNames(comment, openProfile));
     body.dir = 'auto';
     const who = make('div', 'who');
-    who.append(writer, make('span', 'soft', shortDate(comment.created) + (comment.edited ? t(' · edited') : '')));
+    who.append(writer);
+    if (comment.to) who.append(make('span', 'soft', t`to ${comment.to}`));
+    who.append(make('span', 'soft', shortDate(comment.created) + (comment.edited ? t(' · edited') : '')));
     const foot = make('div', 'soft');
-    const heart = heartOf(comment, comment.username === me?.username, `/api/comments/${comment.id}`, t`the comment by ${comment.display_name}`, why);
+    const heart = heartOf(comment, comment.username === me?.username, `/api/comments/${comment.id}`, t`the comment by ${comment.display_name}`, t`To like “${short(comment.body)}”`);
     const words = make('div');
     const answer = make('button', 'quiet answer', t('Answer'));
     answer.setAttribute('aria-label', t`Answer ${comment.display_name}`);
     const answerKey = `${url}#answer${comment.id}`;
     const openAnswer = () => {
-      const form = smallForm(answerKey, t`Your answer to ${comment.display_name}`, '', t('Answer'), async body => {
-        const { id } = await post(url, { body, answers: comment.id });
+      const form = smallForm(answerKey, t`Your answer to ${comment.display_name}`, '', t('Answer'), async (body, sent, at) => {
+        const { id } = await post(url, { body, answers: comment.id, ...at && { spot: at } });
         toast(t('Posted'));
-        halfSaid.delete(answerKey);
+        sent();
         await refresh(id, '.answer');
       }, () => {
         answer.hidden = false;
         answer.focus({ preventScroll: true });
-      });
+      }, onPicture);
       answer.hidden = true;
       foot.after(form);
       return form;
     };
     answer.onclick = () => openAnswer().querySelector('textarea').focus();
-    foot.append(...[heart, answer].filter(Boolean));
+    foot.append(...[heart, !comment.alone && answer].filter(Boolean));
     if (comment.username === me?.username) {
       const edit = make('button', 'quiet edit', t('Edit'));
       edit.setAttribute('aria-label', t('Edit your comment'));
       const editKey = `${url}#edit${comment.id}`;
       const openEdit = () => {
-        const form = smallForm(editKey, t('Your comment'), comment.body, t('Save'), async text => {
+        const form = smallForm(editKey, t('Your comment'), comment.body, t('Save'), async (text, sent) => {
           await post(`/api/comments/${comment.id}/edit`, { body: text });
           toast(t('Saved'));
-          halfSaid.delete(editKey);
+          sent();
           await refresh(comment.id, '.edit');
         }, () => {
           body.hidden = foot.hidden = false;
@@ -4366,35 +4505,78 @@ function fillComments(box, url, { count, total = count, comments }, why, onPictu
       remove.onclick = async () => {
         if (!confirm(comment.answers.length ? t('Delete this comment and its answers? This cannot be undone.') : t('Delete this comment? This cannot be undone.'))) return;
         if (!await postOrToast(`/api/comments/${comment.id}/delete`)) return;
-        if (spot && spot === comment.spot) showSpot(null);
+        if (isSpot(comment.spot)) hideSpot();
+        for (const { id } of [comment, ...comment.answers]) for (const key of ['answer', 'edit']) halfSaid.delete(`${url}#${key}${id}`);
         row.remove();
         if (first) top.answers.splice(top.answers.indexOf(comment), 1);
-        countBy(-1 - comment.answers.length);
+        countBy(-1 - answersTo(comment));
         title.tabIndex = -1;
         title.focus({ preventScroll: true });
       };
       foot.append(remove);
     }
     if (onPicture && comment.spot) {
-      const see = make('button', 'quiet see-spot', t('See the spot'));
+      const see = make('button', 'quiet see-spot', isSpot(comment.spot) && !spotMoved ? t('Hide the spot') : t('See the spot'));
       see.spot = comment.spot;
       see.onclick = async () => {
-        if (spot === comment.spot && !spotMoved) return showSpot(null);  // again: enough seen
+        if (isSpot(comment.spot) && !spotMoved) return hideSpot();  // again: enough seen
         await firstPicture();
-        lookAt(comment.spot);
+        lookAt(comment.spot, first && lightAbove(comment, top));
         $('stage').scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
       };
       foot.append(see);
     }
     if (me && comment.username !== me.username) foot.append(reportButton('comment', comment.id, t`the comment by ${comment.display_name}`));
+    if (comment.alone) words.append(make('p', 'soft', t('Your answer to a comment you don’t see any more')));
     words.append(who, body, foot);
+    const more = open ? 0 : Math.max(0, answersTo(comment) - 3);
+    if (more) {
+      const all = make('button', 'quiet more', t`Show ${more} earlier`);
+      all.onclick = () => openTalk(comment.id, comment.answers[0].id, row);
+      words.append(all);
+    }
     if (comment.answers.length) {
       const answers = make('ul', 'comments answers');
-      answers.append(...comment.answers.map(said => rowOf(said, { comment, row })));
+      answers.append(...(open ? comment.answers : comment.answers.slice(-3)).map(said => rowOf(said, { comment, row })));
       words.append(answers);
     }
     row.append(face, words);
     return row;
+  };
+  // a whole conversation, with one of its comments in sight. row = where it is now, if it's on the page
+  const openTalk = async (first, id, row = list.querySelector(`:scope > [data-id="${first}"]`)) => {
+    const now = (await getJSON(`${url}?only=${first}`).catch(() => null))?.comments[0];
+    if (!list.isConnected) return;
+    if (!now) return toast(t('This comment is gone'));
+    const fresh = rowOf(now, undefined, true);
+    if (row) row.replaceWith(fresh);
+    else list.prepend(fresh);
+    const said = [fresh, ...fresh.querySelectorAll('li')].find(one => one.dataset.id === String(id)) || fresh;
+    said.querySelector('.who button').focus({ preventScroll: true });
+    said.scrollIntoView({ block: 'center' });
+    setTimeout(() => said.contains(document.activeElement) && said.scrollIntoView({ block: 'center' }), 800);  // what came above it meanwhile
+  };
+  // two looks at one picture: the spot of the comment above, for its answer
+  const lightAbove = (one, above) => above?.spot && !isSame(above.spot, one.spot) ? { at: above.spot, label: t`The spot of ${above.display_name}`, press: () => seeOne(above) } : null;
+  const seeOne = (one, above) => {
+    lookAt(one.spot, lightAbove(one, above));
+    openTalk(one.first || one.id, one.id);
+  };
+  // from three on: all of them at once, a light each, left to right
+  const all = make('button', 'quiet see-spots', t`See the ${spots} spots`);
+  all.label = all.textContent;
+  all.hidden = spots < 3;
+  all.onclick = async () => {
+    if ($('stage').classList.contains('dark')) return showLights([]);
+    const found = await getJSON(url.replace(/comments$/, 'spots')).catch(() => null);
+    if (!found) return toast(SERVER_DOWN);
+    if (!all.isConnected || !found.length) return;
+    await firstPicture();
+    hideSpot();
+    resetZoom();
+    showLights(found.sort((a, b) => b.spot[0] - a.spot[0]).map(one => ({ at: one.spot, label: `${one.display_name}: ${short(one.text)}`, press: () => seeOne(one, found.find(({ id }) => id === one.first && id !== one.id)) })), true);
+    $('stage').scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+    $('spot').nextElementSibling.focus({ preventScroll: true });
   };
   const addEarlier = left => {
     if (left <= 0) return;
@@ -4409,6 +4591,7 @@ function fillComments(box, url, { count, total = count, comments }, why, onPictu
       comments = [...found.comments, ...comments];
       const rows = found.comments.map(said => rowOf(said));
       more.remove();
+      for (const { id } of found.comments) list.querySelector(`:scope > [data-id="${id}"]`)?.remove();  // one that news showed you already
       list.prepend(...rows);
       addEarlier(found.count - rows.length);
       rows[0]?.querySelector('button').focus({ preventScroll: true });
@@ -4420,8 +4603,8 @@ function fillComments(box, url, { count, total = count, comments }, why, onPictu
   answer.input.maxLength = 1000;
   answer.input.required = true;
   answer.input.rows = 2;
-  let pointed = (!began?.by || began.by === me?.username) && began?.spot || null;
-  const keep = () => answer.input.value.trim() || pointed ? halfSaid.set(url, { by: me?.username, text: answer.input.value, spot: pointed }) : halfSaid.delete(url);
+  const keep = () => answer.input.value.trim() || points?.spot() ? halfSaid.set(url, { by: me?.username, text: answer.input.value, spot: points?.spot() }) : halfSaid.delete(url);
+  const points = onPicture ? spotButtons(answer.input, (!began?.by || began.by === me?.username) && began?.spot, keep) : null;
   answer.input.oninput = keep;
   const form = makeForm('', [answer], t('Post'), async () => {
     const body = answer.input.value;
@@ -4430,11 +4613,13 @@ function fillComments(box, url, { count, total = count, comments }, why, onPictu
       onceLoggedIn.why = why;
       return logInAgain();
     }
-    const { id } = await post(url, { body, ...pointed && { spot: pointed } });
-    if (pointed) unpoint();
+    const at = points?.spot();
+    const { id } = await post(url, { body, ...at && { spot: at } });
+    if (at) points.clear();
     const said = await getJSON(url).catch(() => null);
     halfSaid.delete(url);
     answer.input.value = '';
+    answer.input.dispatchEvent(new Event('input'));  // no names under an empty box
     const mine = said?.comments.find(comment => comment.id === id);
     toast(t('Posted'));  // a screen reader says it
     if (!mine) return;
@@ -4445,54 +4630,16 @@ function fillComments(box, url, { count, total = count, comments }, why, onPictu
   });
   form.classList.add('comment-form');
   answer.label.after(suggestNames(answer.input));
-  const point = make('button', 'quiet point');
-  point.type = 'button';
-  const move = make('button', 'quiet point move', t('Move the spot'));
-  move.type = 'button';
-  const sayPoint = () => {
-    point.textContent = pointed ? t('Remove the spot') : t('Point at a spot');
-    move.hidden = !pointed;
-  };
-  const unpoint = () => {
-    pointed = null;
-    showSpot(null);
-    sayPoint();
-    keep();
-  };
-  const isElsewhere = () => Boolean($('other-views').querySelector('[aria-current=true]:not(:first-child)'));  // another view of the work
-  const place = () => showSpot(pointed, at => {
-    if (at) pointed = at;
-    else {  // done: on to the words
-      showSpot(pointed);
-      answer.input.focus({ preventScroll: true });
-      answer.input.scrollIntoView({ block: 'center', behavior: calm.matches ? 'auto' : 'smooth' });
-    }
-    keep();
-  });
-  point.onclick = () => pointed ? unpoint() : move.onclick();
-  move.onclick = async () => {
-    await firstPicture();
-    pointed ??= [500, 500];
-    sayPoint();
-    keep();
-    place();
-    $('spot').focus({ preventScroll: true });
-    $('stage').scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
-    toast(t('Press the picture where you mean, then the ring to go on writing'));
-  };
-  if (onPicture) {
-    sayPoint();
-    const both = make('div', 'two');
-    both.append(move, point);
-    form.querySelector('.names').after(both);
-    mySpot = () => pointed && showSpot(pointed);
-    if (!isElsewhere()) mySpot();
-    answer.input.addEventListener('focus', () => isElsewhere() || mySpot());  // back from someone else's
+  if (points) {
+    form.querySelector('.names').after(points.buttons);
+    points.show();
   }
   countBy(0);
   list.append(...comments.map(said => rowOf(said)));
-  box.replaceChildren(title, list, form);
+  box.replaceChildren(title, all, list, form);
   addEarlier(count - comments.length);
+  if (newsOf?.url === url) setTimeout(openTalk, 0, newsOf.first, newsOf.comment);
+  newsOf = null;
 }
 
 // "Add a song" under a work: its own page, like "Write a poem"
@@ -5020,6 +5167,236 @@ function turnsOf(poem) {
 
 // The museum wakes up: a square for each highlight, in color once someone here said something about it
 $('see-awake').onclick = () => showAwake();
+
+// ---------- POSTCARDS ----------
+
+// A work, and a few words for one person. #send/436535, or #send/436535/lina to write back
+async function showSending(id, to = '') {
+  const hash = `#send/${id}` + (to && '/' + to);
+  await refreshMe().catch(() => {});
+  const work = await fetchPage('/api/work/' + id, hash, () => showSending(id, to), [t('That work isn’t here'), t('So there is nothing to send.')]);
+  if (!work) return;
+  if (!me) return showLogin(() => showSending(id, to), t`To send “${short(work.title)}”`);
+  const leave = () => {
+    $('account-body').replaceChildren();
+    pageHash = '';
+    if (history.state?.inside) history.back();
+    else $('account').close();
+  };
+  const who = field(t('To'), 'text', to);
+  who.input.saved = to;
+  asTyped(who.input);
+  Object.assign(who.input, { required: true, maxLength: 60, placeholder: t('A name') });
+  const words = field(t('A few words'), 'textarea');
+  Object.assign(words.input, { required: true, maxLength: 200, rows: 3, dir: 'auto' });
+  addRule(words, t('200 letters at most. Only the two of you can read it.'));
+  const form = makeForm('', [who, words], t('Send'), async () => {
+    await post('/api/postcards', { to: who.input.value, art_id: work.id, text: words.input.value });
+    leave();
+    toast(t('Your postcard is on its way'));
+  });
+  who.label.after(suggestNames(who.input, true));
+  canClose(form, leave);
+  showPage(hash, t('A postcard'), make('h2', '', t('A postcard')), postcardOf(work), form);
+  (to ? words : who).input.focus();
+}
+
+// The picture side
+function postcardOf(work) {
+  const side = make('figure', 'postcard');
+  const image = make('img');
+  image.alt = '';
+  getImages(work).then(({ small, large }) => { image.src = large || small; }).catch(() => {});
+  const open = make('button', 'quiet', work.title);
+  open.dir = 'auto';
+  open.onclick = () => openLinkedWork(work.id);
+  const caption = make('figcaption', '');
+  caption.append(open, make('span', 'soft', makerOf(work)));
+  side.append(image, caption);
+  return side;
+}
+
+async function showPostcard(id) {
+  if (!me) await refreshMe().catch(() => {});
+  if (!me) return showLogin(() => showPostcard(id));
+  const card = await fetchPage('/api/postcards/' + id, '#postcard/' + id, () => showPostcard(id), [t('This postcard isn’t here'), t('It was thrown away, or it isn’t for you.')]);
+  if (!card) return;
+  const back = make('button', 'quiet back', t('Your profile'));
+  back.onclick = () => showProfile(me.username);
+  const words = make('p', 'written', card.body);
+  words.dir = 'auto';
+  const from = make('p', 'soft', shortDate(card.created) + ' · ');
+  const writer = make('button', 'quiet', card.display_name);
+  writer.onclick = () => showProfile(card.username);
+  from.append(writer);
+  const tools = make('div', 'poem-tools');
+  if (!card.mine) {
+    const answer = make('button', '', t('Write back'));
+    answer.onclick = () => showSending(card.art_id, card.username);
+    const out = make('button', 'quiet danger', t('Throw away'));
+    out.onclick = async () => {
+      if (!confirm(t('Throw this postcard away? This cannot be undone.'))) return;
+      if (await postOrToast(`/api/postcards/${id}/delete`)) showProfile(me.username);
+    };
+    tools.append(answer, out, reportButton('postcard', id, t`the postcard by ${card.display_name}`));
+  }
+  const page = make('article', 'postcard-page');
+  page.append(...(card.art ? [postcardOf(card.art)] : []), words, from, tools);
+  showPage('#postcard/' + id, t`A postcard from ${card.display_name}`, back, page);
+}
+
+// On your profile, only for you
+function postcardSection(cards) {
+  const row = make('div', 'recent-row');
+  row.append(...cards.map(({ id, art_id, display_name, body }) => {
+    const open = make('button', 'recent-work');
+    open.title = body;
+    open.setAttribute('aria-label', t`A postcard from ${display_name}` + ': ' + body);
+    const image = make('img');
+    image.alt = '';
+    getImages({ id: art_id }).then(({ small, large }) => { image.src = small || large; }).catch(() => {});
+    open.append(image);
+    open.onclick = () => showPostcard(id);
+    return open;
+  }));
+  const card = make('div', 'taste');
+  card.append(row);
+  return sectionOf(t('Postcards'), card);
+}
+
+// On someone's profile: what you both love
+function commonSection({ common: { artists, works } }) {
+  const section = sectionOf(t('You both love'), ...(works.length ? [recentCard(works)] : []));
+  if (artists.length) {
+    const names = make('div', 'both-artists');
+    names.append(...artists.map(name => searchLink(name)));
+    section.append(names);
+  }
+  return section;
+}
+
+// The theme of the week: a search like any other, the same for everyone. Its wall says so, and how long it lasts
+function showTheme(theme) {
+  if (!theme) return;
+  const name = theme[language === 'fr' ? 'fr' : 'en'];
+  $('see-theme').textContent = t`This week: ${name}`;
+  $('see-theme').onclick = () => searchFor(name);
+  if (!$('search').value.trim()) return;
+  $('count').textContent = t`${name}, the theme of the week` + ' · ' + (theme.days > 1 ? t`${plural(theme.days, 'day')} left` : t('last day')) + ' · ' + $('count').textContent;
+}
+
+// ---------- GUESS THE YEAR ----------
+
+const GUESS = { from: 1400, to: 1950 };
+$('see-guess').onclick = () => showGuess();
+
+// Five works a day, the same for everyone. What you said so far waits in this browser; the whole game, on your account
+async function showGuess() {
+  const game = await fetchPage('/api/guess', '#guess', showGuess, []);
+  if (!game) return;
+  const who = me?.username || '';
+  const saved = kept('guess');
+  const mine = saved?.day === game.day && ['', who].includes(saved.by) ? saved.guesses : [];  // played before you logged in: it counts
+  const guesses = game.played ? game.played.guesses : mine;
+  const offBy = (guess, [from, to]) => Math.max(from - guess, guess - to, 0);
+  const points = n => Math.max(0, 100 - Math.floor(offBy(guesses[n], game.works[n].years) / 2));  // server.py counts the same way
+  const total = () => guesses.reduce((sum, _, n) => sum + points(n), 0);
+  const page = make('article', 'guess');
+
+  const picture = n => {
+    const image = make('img');
+    image.alt = t`Work ${n + 1} of ${game.works.length}`;
+    getImages(game.works[n]).then(({ small, large }) => { image.src = large || small; }).catch(() => { image.alt = game.works[n].title; });  // no picture: its title
+    return image;
+  };
+  const ask = () => {
+    const n = guesses.length;
+    if (n >= game.works.length) return finish();
+    const year = make('output', '', '1675');
+    const slider = make('input');
+    Object.assign(slider, { type: 'range', min: GUESS.from, max: GUESS.to, step: 1, value: 1675 });
+    slider.setAttribute('aria-label', t('When was it made?'));
+    const show = () => {
+      year.textContent = slider.value;
+      slider.style.setProperty('--played', (slider.value - GUESS.from) / (GUESS.to - GUESS.from));
+    };
+    slider.oninput = show;
+    show();
+    const nudge = (by, name) => {
+      const button = make('button', '', by < 0 ? '−' : '+');
+      button.setAttribute('aria-label', name);
+      button.onclick = () => {
+        slider.value = Number(slider.value) + by;
+        show();
+      };
+      return button;
+    };
+    const line = make('div', 'sound years-line');
+    line.append(nudge(-5, t('5 years earlier')), slider, nudge(5, t('5 years later')));
+    const say = make('button', 'main', t('That’s my guess'));
+    say.onclick = () => {
+      guesses.push(Number(slider.value));
+      keep('guess', { day: game.day, by: who, guesses });
+      tell(n);
+    };
+    page.replaceChildren(make('h2', '', t('Guess the year')),
+      make('p', 'soft', t`Work ${n + 1} of ${game.works.length}` + (n ? ' · ' + plural(total(), 'point') : ' · ' + t('100 points, and one less for every 2 years off'))), picture(n), year, line, say);
+    if (n) slider.focus({ preventScroll: true });
+  };
+  const tell = n => {
+    const work = game.works[n];
+    const off = offBy(guesses[n], work.years);
+    const said = make('div', 'told');
+    said.setAttribute('role', 'status');
+    said.append(make('b', '', dateText(work.date)), make('p', '', off ? t`You said ${guesses[n]}: ${plural(off, 'year')} off, ${plural(points(n), 'point')}` : t`You said ${guesses[n]}: exactly right, 100 points`),
+      make('p', 'soft', work.title + ', ' + makerOf(work)));
+    const next = make('button', 'main', guesses.length < game.works.length ? t('Next work') : t('See your score'));
+    next.onclick = ask;
+    for (const old of page.querySelectorAll('output, .years-line, .main')) old.remove();
+    page.append(said, next);
+    next.focus({ preventScroll: true });
+  };
+  const finish = async () => {
+    const score = total();
+    const result = make('p', 'soft');
+    result.setAttribute('role', 'status');
+    const say = ({ others, beaten }) => {
+      result.textContent = (others ? t`Today, ${plural(others, 'other')} played too.` + (beaten ? ' ' + t`You did better than ${beaten}.` : '') : t('You are the first to play today.')) + ' ' + t('Five other works tomorrow.');
+    };
+    const rows = guesses.map((guess, n) => {
+      const work = game.works[n];
+      const row = make('button', 'quiet row fact');
+      const image = picture(n);
+      image.alt = '';
+      const words = make('span');
+      words.append(make('b', '', work.title), make('span', 'soft', `${dateText(work.date)} · ` + t`you said ${guess}`));
+      row.append(image, words, make('span', 'points', String(points(n))));
+      row.onclick = () => openLinkedWork(work.id);
+      return row;
+    });
+    const buttons = make('div', 'poem-tools');
+    buttons.append(shareButton(() => t`I got ${score} out of 500 at “Guess the year”` + ' ' + location.origin + '/#guess', location.origin + '/#guess'));
+    page.replaceChildren(make('h2', '', t('Your score today')), make('b', 'score', `${score} / 500`), result, buttons, cardWith(...rows));
+    page.querySelector('h2').tabIndex = -1;
+    page.querySelector('h2').focus({ preventScroll: true });
+    if (game.played) return say(game.played);
+    if (!me) {
+      const count = make('button', '', t('Log in to be counted'));
+      count.onclick = () => showLogin(showGuess);
+      buttons.prepend(count);
+      result.textContent = t('Five other works tomorrow.');
+      return;
+    }
+    try {
+      game.played = (await post('/api/guess', { day: game.day, guesses })).played;
+      say(game.played);
+    } catch (problem) {
+      result.textContent = problem.message;
+    }
+  };
+  showPage('#guess', t('Guess the year'), page);
+  ask();
+}
 // You are the first to say something about a masterpiece
 let justWoke = null;
 function wokeUp({ id, title }) {
@@ -5085,6 +5462,7 @@ async function showAwake() {
 }
 
 // "Hang it": each line of a poem with a work that answers its words, then a walk from one to the next
+let unkept = null;  // keeps the works you chose for your poem and left without keeping
 async function showHung(id) {
   const hash = '#hang/' + id;
   const poem = await fetchPage(`/api/poems/${id}/hang`, hash, () => showHung(id), [t('This poem isn’t here'), t('It was deleted, or it’s private.')]);
@@ -5100,14 +5478,18 @@ async function showHung(id) {
   tools.append(walk);
   if (poem.public) tools.append(shareButton(location.origin + '/' + hash));
   const keep = make('button', 'keep', t('Keep these works'));  // the writer chose others: everyone sees those
-  keep.hidden = true;
+  const showKeep = on => {
+    keep.classList.toggle('waiting', !on);  // its place is there from the start: "Another one" doesn't move under your finger
+    unkept = on ? () => keep.onclick() : null;
+  };
   keep.onclick = async () => {
-    if (!await postOrToast(`/api/poems/${id}/hang`, { works: chosen.map(({ works, at }) => works[at].id) })) return;
-    keep.hidden = true;
-    walk.focus({ preventScroll: true });
+    if (!await postOrToast(`/api/poems/${id}/hang`, { works: chosen.map(({ works, at }) => works[at].id), lines: poem.lines.map(({ text }) => text) })) return;
+    showKeep(false);
+    if (keep.isConnected) walk.focus({ preventScroll: true });
     toast(poem.public ? t('Kept: everyone sees these works') : t('Kept'));
   };
-  page.append(make('h2', '', poem.title), by, tools, keep);
+  showKeep(false);
+  page.append(make('h2', '', poem.title), by, tools, ...(poem.mine ? [keep] : []));
   if (poem.more) page.append(make('p', 'soft', t`The first ${poem.lines.length} lines are here. The poem has ${poem.more} more.`));
   const chosen = poem.lines.filter(({ works }) => works.length).map(({ text, works }) => ({ text, works, at: 0 }));
   const visit = first => {
@@ -5149,7 +5531,7 @@ async function showHung(id) {
     another.onclick = () => {
       line.at = (line.at + 1) % line.works.length;
       paint();
-      keep.hidden = !poem.mine;
+      if (poem.mine) showKeep(true);
     };
     const verse = versesOf({ kind: 'free', body: line.text });
     caption.append(verse, name);
@@ -6091,6 +6473,7 @@ function togetherSection(collection, reload) {
     asTyped(name.input);
     Object.assign(name.input, { required: true, maxLength: 21 });
     addRule(name, t('They can save works here, and take out their own. The rest stays yours.'));
+    name.label.append(suggestNames(name.input, true));
     card.append(makeForm('', [name], t('Invite'), async () => {
       await post(`/api/collections/${collection.id}/invite`, { username: name.input.value });
       await reload();
@@ -6348,6 +6731,11 @@ addEventListener('beforeunload', event => {
 
 // you left a page with text you typed and didn't save: a way back to it
 function offerUnsaved() {
+  if (unkept && me) {
+    const [run, owner] = [unkept, me.username];
+    unkept = null;
+    return toast(t('You left without keeping these works'), { label: t('Keep'), run: () => me?.username === owner && run() });
+  }
   const typed = unsavedBox();
   if (!typed || !me) return;
   const [hash, title, owner] = [pageShown, document.title.replace(' · Bleu Museum', ''), me.username];

@@ -691,7 +691,8 @@ header option {
 /* ========== 2. GRID ========== */
 /* hidden on screen, still read out by screen readers (app.js fills it) */
 #count,
-#now-showing {
+#now-showing,
+.sr-only {
   position: absolute;
   width: 1px;
   height: 1px;
@@ -919,6 +920,7 @@ dialog {
 /* the picture you clicked flies to its place (app.js); everything else fades in around it, and out again */
 #viewer {
   overflow: hidden;
+  overflow: clip;  /* hidden can still be scrolled by a script: going to a comment pushed everything up */
 }
 
 #viewer::backdrop {
@@ -3264,6 +3266,13 @@ main:has(~ #now-playing) {
   z-index: 1;
   display: block;
   margin: 12px auto 0;
+  color: var(--title);
+  background: var(--card);
+  box-shadow: 0 0 0 .5px var(--hair), 0 4px 16px -4px #0000004d;
+}
+
+.hung .keep.waiting {
+  visibility: hidden;
 }
 
 .awake .squares button:hover {
@@ -3317,6 +3326,66 @@ main:has(~ #now-playing) {
 
 #spot:disabled {
   pointer-events: none;  /* the picture under it still moves with your hand */
+}
+
+/* where others point: a ring like yours, or a light each when you see them all */
+.light {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 1;
+  width: 44px;
+  min-width: 0;
+  height: 44px;
+  min-height: 0;
+  margin: -22px;
+  padding: 0;
+  background: none;
+}
+
+.light::before {
+  content: "";
+  position: absolute;
+  inset: 14px;
+  background: #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 2px #1d1d1f, 0 0 20px 8px #ffffffb3;
+}
+
+.light.ring::before {
+  inset: 2px;
+  background: none;
+  border: 3px dashed #fff;
+  box-shadow: 0 0 0 1px #1d1d1f, inset 0 0 0 1px #1d1d1f;
+}
+
+.light:hover::before,
+.light:focus-visible::before {
+  scale: 1.2;
+}
+
+#stage.dark #big-image {
+  filter: brightness(.55);
+}
+
+.slideshow .light,
+#stage.swiped .light {
+  display: none;
+}
+
+.see-spots:not([hidden]) {
+  display: block;
+  padding-inline: 0;
+}
+
+#woken:not([hidden]) {
+  display: block;
+}
+
+#woken {
+  justify-self: start;
+  padding-inline: 0;
+  text-align: start;
 }
 
 #stage.pointing {
@@ -3472,13 +3541,14 @@ main:has(~ #now-playing) {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 0 6px;
   font-size: .8125rem;
 }
 
 .comments .soft .quiet {
   min-height: 44px;
   min-width: 44px;
+  margin-block: -4px;  /* two lines of buttons are still one comment */
   padding: 0 4px;
   font-size: inherit;
 }
@@ -4512,9 +4582,153 @@ body:has(#now-playing) .toast {
   display: none;
 }
 
-#see-awake:not([hidden]) {
+/* above the wall: what there is to do today */
+#today:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0 20px;
+  margin: 4px var(--gap, 16px) 0;
+}
+
+/* a postcard: the picture, then the words by hand */
+.postcard {
+  display: grid;
+  gap: 10px;
+  justify-items: center;
+  margin: 16px 0;
+  text-align: center;
+}
+
+.postcard img {
+  max-width: 100%;
+  max-height: min(40vh, 400px);
+  min-height: 120px;
+  padding: 10px;
+  background: #fff;
+  border-radius: 4px;
+  object-fit: contain;
+  box-shadow: 0 0 0 .5px var(--hair), 0 12px 32px -12px #1d1d1f59;
+}
+
+.postcard figcaption {
+  display: grid;
+  justify-items: center;
+}
+
+.thing-links > .like {
+  flex: none;
+  color: var(--text-soft);
+}
+
+.postcard-page {
+  text-align: center;
+}
+
+.postcard-page .written {
+  max-width: 30rem;
+  margin: 24px auto 8px;
+  color: var(--title);
+  font: 1.75rem/1.35 var(--serif);
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.postcard-page .poem-tools {
+  justify-content: center;
+}
+
+.both-artists {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  padding: 0 16px;
+}
+
+/* guess the year */
+.guess {
+  display: grid;
+  gap: 16px;
+  justify-items: center;
+  padding-top: 20px;
+  text-align: center;
+}
+
+.guess > :is(h2, p), .guess .told p {
+  margin: 0;
+}
+
+.guess > img {
+  width: 100%;
+  height: min(46vh, 480px);
+  object-fit: contain;
+}
+
+.guess output, .guess .told b, .guess .score {
+  color: var(--title);
+  font: 600 2.75rem/1.1 var(--serif);
+  font-variant-numeric: lining-nums;
+}
+
+.guess .main, .guess .poem-tools button {
+  flex: none;
+  padding-inline: 22px;
+}
+
+.guess .told {
+  display: grid;
+  gap: 6px;
+}
+
+.guess .years-line {
+  width: min(100%, 30rem);
+  margin: 0;
+}
+
+.guess .years-line button {
+  font-size: 1.5rem;
+}
+
+.guess .card {
+  width: 100%;
+  text-align: start;
+}
+
+.guess .fact {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+  padding: 10px 16px;
+  text-align: start;
+}
+
+.guess .fact img {
+  flex: none;
+  width: 52px;
+  height: 52px;
+  border-radius: 8px;
+  object-fit: cover;
+}
+
+.guess .fact span:not(.points) {
+  flex: 1;
+  min-width: 0;
+}
+
+.guess .fact .soft {
   display: block;
-  margin: 4px auto 0;
+}
+
+.guess .points {
+  color: var(--title);
+  font: 600 1.5rem/1 var(--serif);
+  font-variant-numeric: lining-nums;
+}
+
+.first-line {
+  justify-self: start;
+  padding-inline: 0;
 }
 
 .toast:not(:has(button)) {
@@ -4674,7 +4888,7 @@ body:has(#now-playing) .toast {
   #account-home, #account::after,
   header, #skip, #message, #zoom-buttons, #work-actions, #work-details summary, #work-poems > button, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, #add-menu, .star, .player,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
-  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, .profile-foot, .comment-form, .comments .soft .quiet, .comments .soft button.like, .comments + .more, .turns button, .hung button.quiet, .people-card button, .people-card form, #now-playing, #see-awake, #account .back, .hint, #account-close {
+  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, .profile-foot, .comment-form, .comments .soft .quiet, .comments .soft button.like, .comments + .more, .turns button, .hung button.quiet, .people-card button, .people-card form, #now-playing, #today, .guess .poem-tools, .first-line, #account .back, .hint, #account-close {
     display: none !important;
   }
 

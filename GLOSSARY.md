@@ -92,6 +92,13 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | Your turn | À vous | 2 or 3 lines by someone else after a public haiku, 5 turns with the first. | `turns`, `add_turn()` in `users_db.py` |
 | Hang it | Exposer | A poem on the walls: a work for each of its lines, and a walk through them. | `hang()` in `server.py`, `showHung()` in `actions/app.js` |
 | The museum wakes up | Le musée se réveille | The highlights as squares; awake = someone here said something about it, for everyone to see. | `awake()` in `server.py`, `showAwake()` in `actions/app.js` |
+| See the spots | Voir les endroits | All the places people point at on a work, a light each. | `spots()`, `showLights()` |
+| … woke it up | Réveillée par … | Who answered a masterpiece first. | `woken()`, `sayWoken()` |
+| Postcard | Carte postale | A work and a few words, for one person. | table `postcards`, `send_postcard()`, `showPostcard()` |
+| You both love | Vos goûts en commun | Artists and works two people share, from what is public. | `in_common()`, `commonSection()` |
+| Guess the year | Devinez l’année | Five works a day, played once. | table `games`, `guess_game()`, `showGuess()` |
+| The theme of the week | Le thème de la semaine | A subject, the same for everyone, until Sunday evening (UTC). | `THEMES`, `theme_of_the_week()` |
+| A first line | Un premier vers | A line to begin a poem with. | `FIRST_LINES` |
 | You woke up “…” | Vous avez réveillé « … » | You were the first to answer a highlight. | `waking()` in `server.py`, `wokeUp()` |
 | @name | @nom | Someone named in a comment: a link, and a line in their news. | table `mentions` |
 | Answer | Répondre | A comment under another one, one level deep. | `comments.answers` |

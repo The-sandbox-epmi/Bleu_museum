@@ -31,6 +31,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest import mock
+from zoneinfo import ZoneInfo
 from urllib.parse import quote, urlencode
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -41,6 +42,7 @@ from users_db import Bad  # noqa: E402
 # met.db is built from the Met's CSV (a big Git LFS download): CI doesn't have it
 needs_met = unittest.skipUnless(server.build_db.up_to_date(), "needs a new met.db (python3 server.py builds it from the Met's CSV)")
 
+PARIS = ZoneInfo("Europe/Paris")
 PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\1\0\0\0\1\x08\x02\0\0\0crc!"  # a 1 x 1 header: all the upload check reads
 
 
@@ -2109,7 +2111,7 @@ class SpeakingToEachOther(TinyMuseum, Base):
         with contextlib.closing(users_db.connect()) as con:
             self.assertEqual([n["answered"] for n in users_db.news(con, self.bob) if n.get("text") == "Under one"], [1])
         users_db.block(self.alice, "bob", True)
-        self.assertEqual(([c["body"] for c in said(self.alice)["comments"]], said(self.alice)["total"]), (["Two"], 1))
+        self.assertEqual(([c["body"] for c in said(self.alice)["comments"]], said(self.alice)["total"]), (["Under that", "Two"], 2))  # her own answer stays hers
         self.assertRefused(403, users_db.add_comment, self.alice, "x", poem, None, None, first)
         users_db.delete_comment(self.bob, first)
         self.assertEqual((said()["total"], said()["comments"][0]["body"]), (1, "Two"))
@@ -2143,13 +2145,17 @@ class SpeakingToEachOther(TinyMuseum, Base):
         self.assertNotIn("woke", say(self.bob, 7))  # no highlight
         self.assertNotIn("woke", server.waking(2, lambda: users_db.add_poem(self.alice, "a", "b", False, 2)))
         self.assertIn("woke", server.waking(2, lambda: users_db.add_poem(self.alice, "a", "b", True, 2)))
+        secret = users_db.add_poem(self.alice, "a", "b", False, 3)
+        r = FakeRequest(f"/api/poems/{secret}/edit", "POST", json.dumps({"title": "a", "body": "b", "public": True, "art_id": 3, "kind": "free"}).encode())
+        r.headers["Content-Type"] = "application/json"
+        self.assertEqual(r.post(server.urlparse(r.path), self.alice)["woke"]["id"], 3)  # private no more
         self.assertNotIn("woke", server.waking(None, lambda: users_db.add_poem(self.alice, "a", "b", True, None)))
 
     def test_keep_the_works(self):
         poem = users_db.add_poem(self.alice, "Two", "the pond\na pond", True, None)
         first = lambda who=None: [line["works"][0]["id"] for line in server.hang(users_db.poem(poem, who))["lines"]]
-        def keep(uid, works):
-            r = FakeRequest(f"/api/poems/{poem}/hang", "POST", json.dumps({"works": works}).encode())
+        def keep(uid, works, lines=("the pond", "a pond")):
+            r = FakeRequest(f"/api/poems/{poem}/hang", "POST", json.dumps({"works": works, "lines": lines}).encode())
             r.headers["Content-Type"] = "application/json"
             return r.post(server.urlparse(r.path), uid)
         keep(self.alice, [7, 5])
@@ -2158,9 +2164,214 @@ class SpeakingToEachOther(TinyMuseum, Base):
             with self.assertRaises(Bad):
                 keep(uid, works)
         self.assertEqual(first(), [7, 5])
+        users_db.edit_poem(self.alice, poem, "Two", "a new line\nthe pond\na pond", True, None)
+        self.assertEqual(first()[1:], [7, 5])  # they follow their lines
+        self.assertRefused(409, keep, self.alice, [7, 5])  # the page is from before
         users_db.edit_poem(self.alice, poem, "Two", "the pond\nanother pond", True, None)
         self.assertEqual(first()[0], 7)
         self.assertEqual(len({w for w in first()}), 2)
+
+
+class LongTalks(TinyMuseum, Base):
+    def setUp(self):
+        super().setUp()
+        self.build(*({"Object ID": n, "Title": f"Work {n}"} for n in range(1, 4)))
+        self.carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        self.say = lambda uid, body, answers=None, art_id=1: users_db.add_comment(uid, body, art_id=art_id, answers=answers)
+        self.mock(users_db, "not_too_fast", lambda *_: None)
+
+    def mock(self, where, name, value):
+        patch = mock.patch.object(where, name, value)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def told(self, uid):
+        with contextlib.closing(users_db.connect()) as con:
+            return [(n["text"], bool(n["answered"]), bool(n["named"]), n["first"]) for n in users_db.news(con, uid) if n["what"] == "comment"]
+
+    def test_who_was_answered(self):
+        first = self.say(self.alice, "One")
+        second = self.say(self.bob, "Two", first)
+        self.say(self.carol, "Three", second)
+        self.assertEqual(self.told(self.bob), [("Three", True, False, first)])
+        self.assertEqual(self.told(self.alice), [("Two", True, False, first), ("Three", False, False, first)])
+        self.assertEqual([c["to"] for c in users_db.comments(None, art_id=1)["comments"][0]["answers"]], [None, "bob"])
+
+    def test_an_answer_to_someone_who_blocked_you(self):
+        for blocker, blocked in ((self.bob, "alice"), (self.alice, "bob")):
+            first = self.say(self.bob, "First")
+            mine = self.say(self.alice, "Mine", first)
+            self.say(self.carol, "Hi @alice", first)
+            users_db.block(blocker, blocked, True)
+            seen = users_db.comments(self.alice, art_id=1)
+            self.assertEqual([(c["body"], c["alone"]) for c in seen["comments"]], [("Mine", True)])
+            self.assertEqual((seen["count"], seen["total"]), (1, 1))
+            self.assertEqual(self.told(self.alice), [])  # she can't read what it's under
+            self.assertRefused(403, self.say, self.alice, "Again", mine)
+            self.assertEqual(len(users_db.comments(self.carol, art_id=1)["comments"][0]["answers"]), 2)
+            users_db.edit_comment(self.alice, mine, "Changed")
+            users_db.delete_comment(self.alice, mine)
+            users_db.block(blocker, blocked, False)
+            users_db.delete_comment(self.bob, first)
+
+    def test_your_name_in_the_chatter(self):
+        self.say(self.alice, "I was here", art_id=2)
+        self.say(self.carol, "Look @alice")
+        for n in range(22):
+            self.say(self.bob, f"Talk {n}", art_id=2)
+        told = self.told(self.alice)
+        self.assertEqual((len(told), sum(named for _, _, named, _ in told)), (22, 1))
+
+    def test_a_number_only_once(self):
+        first = self.say(self.alice, "Gone soon")
+        users_db.delete_comment(self.alice, first)
+        self.assertGreater(self.say(self.bob, "Another"), first)
+        self.assertRefused(404, self.say, self.carol, "To alice", first)
+
+    def test_whole_names(self):
+        for body in ("@bob\u00e9", "\u00e9@bob", "Jos\u00e9@bob", "x@bob.fr"):
+            self.say(self.alice, body)
+        self.assertEqual(self.told(self.bob), [])
+        self.say(self.alice, "@nobody1 @nobody2 @nobody3 @nobody4 @nobody5 @bob")  # only real people count
+        self.assertEqual(len(self.told(self.bob)), 1)
+
+    def test_a_hundred_answers(self):
+        first = self.say(self.alice, "First")
+        for n in range(100):
+            self.say(self.bob, f"Answer {n}", first)
+        seen = users_db.comments(None, art_id=1)
+        self.assertEqual(([a["body"] for a in seen["comments"][0]["answers"]], seen["comments"][0]["more"], seen["total"]), (["Answer 97", "Answer 98", "Answer 99"], 97, 101))
+        self.assertEqual(len(users_db.comments(None, art_id=1, only=first)["comments"][0]["answers"]), 100)
+
+
+class InFrontOfThePicture(TinyMuseum, Base):
+    def setUp(self):
+        super().setUp()
+        self.build(*({"Object ID": n, "Title": f"Work {n}", "Is Highlight": str(n == 1)} for n in (1, 2)))
+        self.carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+
+    def test_where_people_point(self):
+        first = users_db.add_comment(self.bob, "Here", art_id=1, spot=[100, 200])
+        users_db.add_comment(self.bob, "No spot", art_id=1)
+        answer = users_db.add_comment(self.alice, "No, there", art_id=1, spot=[900, 800], answers=first)
+        users_db.add_comment(self.bob, "Elsewhere", art_id=2, spot=[1, 1])
+        seen = lambda who: [(s["id"], s["first"], s["spot"]) for s in users_db.spots(who, 1)]
+        self.assertEqual(seen(None), [(answer, first, [900, 800]), (first, first, [100, 200])])
+        self.assertEqual(users_db.comments(None, art_id=1, only=first)["comments"][0]["answers"][0]["spot"], [900, 800])
+        self.assertEqual(len(users_db.spots(None, 1, limit=1)), 1)
+        users_db.block(self.carol, "bob", True)
+        self.assertEqual(seen(self.carol), [])  # nor the answer to him
+
+    def test_who_woke_it(self):
+        who = lambda viewer=None: (by := users_db.woken(viewer, 1)) and (by["what"], by["id"], by["username"])
+        self.assertIsNone(who())
+        for uid, what, made, day in ((self.alice, "poems", users_db.add_poem(self.alice, "Hush", "x", False, 1), 1), (self.carol, "comments", users_db.add_comment(self.carol, "Ah", art_id=1), 3),
+                                     (self.bob, "poems", users_db.add_poem(self.bob, "Once", "x", True, 1, "story"), 2)):
+            with contextlib.closing(users_db.connect()) as con, con:
+                con.execute(f"UPDATE {what} SET created = ? WHERE id = ?", (f"2026-01-0{day} 10:00:00", made))
+        self.assertEqual((who()[0], who()[2]), ("story", "bob"))  # not the private one before
+        users_db.block(self.alice, "bob", True)
+        self.assertEqual((who(self.alice)[0], who(self.alice)[2]), ("comment", "carol"))
+        get = lambda n, more="": FakeRequest("/").get(server.urlparse(f"/api/work/{n}/comments?{more}"), None)
+        self.assertEqual((get(1, "last=3")["woken"]["username"], get(2, "last=3")["woken"]), ("bob", None))
+        self.assertNotIn("woken", get(1))
+
+
+class TwoPeople(TinyMuseum, Base):
+    def setUp(self):
+        super().setUp()
+        self.build(*({"Object ID": n, "Title": f"Work {n}"} for n in range(1, 6)))
+        self.carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+
+    def news(self, uid):
+        with contextlib.closing(users_db.connect()) as con:
+            return users_db.news(con, uid)
+
+    def cards(self, uid):
+        with contextlib.closing(users_db.connect()) as con:
+            return [c["body"] for c in users_db.postcards(con, uid)]
+
+    def test_a_postcard(self):
+        card = users_db.send_postcard(self.alice, "@BOB", 1, " For you ")
+        self.assertEqual((self.cards(self.bob), self.cards(self.alice), self.cards(self.carol)), (["For you"], [], []))
+        self.assertEqual([(n["what"], n["postcard"], n["text"]) for n in self.news(self.bob)], [("postcard", card, "For you")])
+        self.assertEqual([users_db.postcard(who, card)["mine"] for who in (self.alice, self.bob)], [1, 0])
+        for call in ((users_db.postcard, self.carol, card), (users_db.throw_postcard, self.carol, card), (users_db.throw_postcard, self.alice, card),
+                     (users_db.report, self.carol, "postcard", card, "rude"), (users_db.send_postcard, self.alice, "nobody", 1, "x")):
+            self.assertRefused(404, *call)
+        self.assertRefused(400, users_db.send_postcard, self.alice, "alice", 1, "x")
+        self.assertRefused(400, users_db.send_postcard, self.alice, "bob", 1, "x" * 201)
+        for _ in range(2):
+            users_db.send_postcard(self.alice, "bob", 2, "Again")
+        self.assertRefused(429, users_db.send_postcard, self.alice, "bob", 2, "Again")
+        self.assertEqual(len(users_db.export_data(self.bob)["postcards_you_got"]), 3)
+        self.assertEqual(users_db.export_data(self.alice)["postcards_you_sent"][0]["sent_to"], "bob")
+        users_db.report(self.bob, "postcard", card, "rude")
+        users_db.throw_postcard(self.bob, card)
+        self.assertEqual(self.cards(self.bob), ["Again", "Again"])
+        self.assertRefused(404, users_db.postcard, self.bob, card)
+        self.assertEqual([(r["kind"], r["by"], r["words"]) for r in users_db.reports()], [("postcard", "alice", "For you")])  # still there to be read
+        users_db.settle("postcard", card, False)
+        self.assertRefused(404, users_db.postcard, self.alice, card)
+        users_db.block(self.bob, "alice", True)
+        self.assertEqual((self.cards(self.bob), self.news(self.bob)), ([], []))
+        self.assertRefused(403, users_db.send_postcard, self.alice, "bob", 1, "x")
+
+    def test_in_common(self):
+        for uid, public, works in ((self.alice, False, (1, 2, 3)), (self.bob, True, (2, 3, 4)), (self.bob, False, (1,))):
+            c = users_db.create_collection(uid, f"C{works[0]}", "", public)
+            for n in works:
+                users_db.add_art(uid, c, n)
+        users_db.add_artist(self.alice, "Degas")
+        users_db.add_artist(self.bob, "Degas")
+        common = lambda who: users_db.profile("bob", who)["common"]
+        self.assertEqual((common(self.alice)["artists"], sorted(common(self.alice)["works"])), (["Degas"], [2, 3]))  # not 1: it's private
+        nothing = {"artists": [], "works": []}
+        self.assertEqual([common(who) for who in (None, self.bob, self.carol)], [nothing] * 3)
+        users_db.block(self.bob, "alice", True)
+        self.assertEqual(common(self.alice), nothing)
+
+    def test_hearts_for_a_song(self):
+        song = users_db.add_thing(self.alice, "song", "La mer", "", "", "", 1, "", True)
+        secret = users_db.add_thing(self.alice, "book", "Mine", "", "", "", 1, "", False)
+        self.assertEqual(users_db.like_thing(self.bob, song, True), 1)
+        self.assertEqual([(t["likes"], t["liked"]) for who in (self.bob, self.carol, None) for t in users_db.profile("alice", who)["shelf"]], [(1, 1), (1, 0), (1, 0)])
+        self.assertEqual([(n["what"], n["title"], n["count"]) for n in self.news(self.alice)], [("song hearts", "La mer", 1)])
+        self.assertRefused(400, users_db.like_thing, self.alice, song, True)
+        self.assertRefused(404, users_db.like_thing, self.bob, secret, True)
+        self.assertEqual(users_db.like_thing(self.bob, song, False), 0)
+        users_db.block(self.alice, "bob", True)
+        self.assertRefused(403, users_db.like_thing, self.bob, song, True)
+
+
+class ThisWeek(TinyMuseum, Base):
+    def test_guess_the_year(self):
+        self.build(*({"Object ID": n, "Title": f"Work {n}", "Is Highlight": str(n != 9), "Object Date": str(1800 + n), "Object Begin Date": str(1800 + n if n < 8 else 1700), "Object End Date": str(1800 + n)} for n in range(1, 10)))
+        game = server.guess_game(None)
+        self.assertEqual((len(game["works"]), game["played"]), (5, None))
+        self.assertEqual([w["id"] for w in game["works"]], [w["id"] for w in server.guess_game(self.bob)["works"]])
+        self.assertTrue({w["id"] for w in game["works"]} <= set(range(1, 8)))  # no highlight, or made in a hundred years: no
+        right = [w["years"][0] for w in game["works"]]
+        self.assertEqual([server.points(g, [1800, 1805]) for g in (1800, 1805, 1807, 1780, 1500)], [100, 100, 99, 90, 0])
+        play = lambda uid, guesses, day=game["day"]: server.guess_game(uid, {"day": day, "guesses": guesses})["played"]
+        self.assertEqual(play(self.bob, [g + 2 for g in right]), {"guesses": [g + 2 for g in right], "score": 495, "others": 0, "beaten": 0})
+        self.assertEqual(play(self.bob, right)["score"], 495)  # once a day
+        self.assertEqual({k: v for k, v in play(self.alice, right).items() if k != "guesses"}, {"score": 500, "others": 1, "beaten": 1})
+        self.assertEqual(server.guess_game(self.bob)["played"]["beaten"], 0)
+        for wrong in (None, right[:4], [*right[:4], "1800"], [*right[:4], 9999], [*right[:4], True]):
+            self.assertRefused(400, play, self.alice, wrong)
+        self.assertRefused(409, play, self.alice, right, "2020-01-01")
+        self.assertEqual(users_db.export_data(self.bob)["games"][0]["score"], 495)
+
+    def test_the_theme_changes_on_monday(self):
+        week = [server.theme_of_the_week(datetime.date(2027, 1, d)) for d in (4, 10, 11)]
+        self.assertEqual([w["days"] for w in week], [7, 1, 7])
+        self.assertEqual(week[0]["en"], week[1]["en"])
+        self.assertNotEqual(week[1]["en"], week[2]["en"])
+        self.build({"Object ID": 1, "Title": "Wave"})
+        get = lambda q: FakeRequest("/").get(server.urlparse("/api/search?q=" + q), None)
+        now = server.theme_of_the_week()
+        self.assertEqual([get(q).get("theme") for q in ("", now["en"].upper(), server.quote(now["fr"]), "wave")], [now, now, now, None])
 
 
 class Memories(TinyMuseum, Base):
@@ -2189,7 +2400,10 @@ class Memories(TinyMuseum, Base):
         self.assertEqual([[m["words"] for m in users_db.memories(self.alice, datetime.date(y, 2, d))] for y, d in ((2025, 28), (2026, 27), (2028, 28), (2028, 29))], [["leap"], [], ["month"], ["leap"]])
         with contextlib.closing(users_db.connect()) as con, con:  # 23:30 in London is the next day in Paris
             con.execute("UPDATE poems SET created = '2025-06-30 23:30:00' WHERE title = 'leap'")
-        self.assertEqual([[m["words"] for m in users_db.memories(self.alice, datetime.date(2026, 7, 1), away)] for away in (0, 60)], [[], ["leap"]])
+        self.assertEqual([[m["words"] for m in users_db.memories(self.alice, datetime.date(2026, 7, 1), zone)] for zone in (datetime.timezone.utc, PARIS)], [[], ["leap"]])
+        with contextlib.closing(users_db.connect()) as con, con:  # July seen in January: two hours then, one now
+            con.execute("UPDATE poems SET created = '2026-06-30 22:30:00' WHERE title = 'leap'")
+        self.assertEqual([[m["words"] for m in users_db.memories(self.alice, datetime.date(2027, 1, day), PARIS)] for day in (1, 30)], [["leap"], []])
         self.assertNotIn("memories", FakeRequest("/api/profile/alice").get(server.urlparse("/api/profile/alice"), self.bob))
 
     def test_your_year(self):
@@ -2213,8 +2427,8 @@ class Memories(TinyMuseum, Base):
         users_db.add_comment(self.alice, "Late", art_id=1)
         with contextlib.closing(users_db.connect()) as con, con:
             con.execute("UPDATE comments SET created = '2021-12-31 23:30:00' WHERE body = 'Late'")
-        self.assertEqual([server.year_of(self.alice, 2022, away)["comments"] for away in (0, 60)], [0, 1])
-        self.assertEqual([server.clock_of(x) for x in (60, -600, 841, "60", True, None)], [60, -600, 0, 0, 0, 0])
+        self.assertEqual([server.year_of(self.alice, 2022, zone)["comments"] for zone in (datetime.timezone.utc, PARIS)], [0, 1])
+        self.assertEqual([str(server.zone_of(x)) for x in ("Europe/Paris", "Mars/Base", "../../etc/passwd", "Europe", "", "x" * 99, 60, None)], ["Europe/Paris"] + ["UTC"] * 7)
         users_db.reset_feed(self.alice)
         self.assertEqual(server.year_of(self.alice, 2020)["opened"], 0)
 

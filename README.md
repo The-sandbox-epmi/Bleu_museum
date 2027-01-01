@@ -67,6 +67,14 @@ Then share the `https://` address: old `http://` links stop answering. With a ce
 - **Shared collections:** invite people by username at the bottom of a collection. They save works in it and can take out their own; its pictures, name and order stay yours. Everyone sees how many fill it, only those in it see who. Someone who says no can be asked again after a month.
 - **The visit with your voices:** press Play on a collection, and what its people recorded about each work is played with it. The next work comes when the voice ends.
 - **Your turn:** under a public haiku, go on from it: 2 lines, then someone 3, up to 5 turns. Never two in a row by the same person. Once others went on from it, the haiku's lines stay as they are.
+- **Two looks at one picture:** an answer can point at the picture too: both spots show. From three spots on, see them all at once.
+- **Who woke it:** a masterpiece that is awake says who answered it first.
+- **Postcards:** send a work and a few words to one person. Only the two of you can read it.
+- **You both love:** on someone's profile, the artists and works you share.
+- **Hearts** for songs, books and recordings too.
+- **Guess the year:** five works a day, the same for everyone. 100 points each, one less for every 2 years off. You see how many people you beat, never who.
+- **The theme of the week:** a subject (cats, snow, boats...) that changes each Monday, above the wall.
+- **Give me a first line:** in an empty poem, a line to go on from.
 - **The museum wakes up** (the way in is above the wall): a small square for each highlight, hollow until someone here answers it with a poem, a song or a few words. Yours have a dot. Be the first to answer one, and you see it light up.
 - **Dark colors:** like the computer's setting, or with the moon at the top (Settings has it too).
 - **Hang it:** each line of a poem gets a work that answers its words (8 lines at most, English and French). "Another one" changes a work, "Keep these works" makes the writer's choice stay for everyone, "Walk through it" shows them one after the other with their line.

@@ -43,6 +43,7 @@ function isZoomed() {
 
 function resetZoom() {
   zoom = 1;
+  zoomedForSpot = false;
   pinchAt = null;              // a new picture: a pinch that never said it ended doesn't count any more
   drawZoom();
 }
@@ -103,8 +104,30 @@ function artSize() {
 // [x, y] in thousandths of the picture. onMove = it's yours to place: called with the new spot, or with nothing when you're done
 let spot = null;
 let spotMoved = null;
+const isSame = (one, other) => String(one) === String(other);
+const isSpot = at => Boolean(spot && at) && isSame(spot, at);
+let zoomedForSpot = false;     // "See the spot" came closer: hiding it goes back
+
+// The spots of other comments: [{ at, label, press }], a light each. One ring at most is more than a light: see showSpot()
+let otherSpots = [];
+function showLights(spots, dark = false) {
+  for (const { light } of otherSpots) light.remove();
+  stage.classList.toggle('dark', dark);
+  for (const button of document.querySelectorAll('.see-spots')) button.textContent = dark ? t('Hide the spots') : button.label;
+  otherSpots = spots.map(({ at, label, press }) => {
+    const light = document.createElement('button');
+    light.className = dark ? 'light' : 'light ring';
+    light.title = label;
+    light.setAttribute('aria-label', label);
+    light.onclick = press;
+    $('spot').after(light);
+    return { at, light };
+  });
+  placeSpot();
+}
 
 function showSpot(at, onMove = null) {
+  showLights([]);
   spot = at;
   spotMoved = at && onMove;
   const ring = $('spot');
@@ -113,26 +136,62 @@ function showSpot(at, onMove = null) {
   ring.title = spotMoved ? t('The spot: press it when it’s in place') : '';
   ring.setAttribute('aria-label', spotMoved ? t('The spot: move it with the arrow keys, then press Enter') : t('The spot'));
   stage.classList.toggle('pointing', Boolean(spotMoved));
-  for (const button of document.querySelectorAll('.see-spot')) button.textContent = at && !onMove && button.spot === at ? t('Hide the spot') : t('See the spot');
+  for (const button of document.querySelectorAll('.see-spot')) button.textContent = !onMove && isSpot(button.spot) ? t('Hide the spot') : t('See the spot');
   if (at) placeSpot();
 }
 
 function placeSpot() {
-  if (!spot) return;
   const [width, height] = artSize();
-  $('spot').hidden = !width;  // until the picture is here
-  $('spot').style.transition = picture.style.transition;  // the same glide as the picture: they move together
-  $('spot').style.transform = `translate(${moveX + (spot[0] / 1000 - .5) * width * zoom}px, ${moveY + (spot[1] / 1000 - .5) * height * zoom}px)`;
+  const place = (mark, at) => {
+    mark.hidden = !width;  // until the picture is here
+    mark.style.transition = picture.style.transition;  // the same glide as the picture: they move together
+    mark.style.transform = `translate(${moveX + (at[0] / 1000 - .5) * width * zoom}px, ${moveY + (at[1] / 1000 - .5) * height * zoom}px)`;
+  };
+  if (spot) place($('spot'), spot);
+  for (const { light, at } of otherSpots) place(light, at);
 }
 
-function lookAt(at) {
-  showSpot(at);
+function hideSpot() {
+  showSpot(null);
+  if (!zoomedForSpot) return;
+  glide();
+  resetZoom();
+}
+
+// The middle of what you see
+function middleSpot() {
   const [width, height] = artSize();
-  if (!width) return picture.addEventListener('load', () => spot === at && lookAt(at), { once: true });
+  if (!width) return [500, 500];
+  return [-moveX / zoom / width, -moveY / zoom / height].map(n => Math.round(Math.min(Math.max((n + .5) * 1000, 0), 1000)));
+}
+
+// Zoomed in, the picture comes along: the ring stays where you see it
+function bringSpot() {
+  const [width, height] = artSize();
+  if (!spot || !width) return;
+  const out = (at, room) => at - onStage(at, room);
+  const [outX, outY] = [out(moveX + (spot[0] / 1000 - .5) * width * zoom, stage.clientWidth), out(moveY + (spot[1] / 1000 - .5) * height * zoom, stage.clientHeight)];
+  if (!outX && !outY) return;
+  moveX -= outX;
+  moveY -= outY;
+  drawZoom();
+}
+const onStage = (at, room) => Math.min(Math.max(at, 30 - room / 2), room / 2 - 30);
+
+// other = a second spot to keep in sight: { at, label, press }
+function lookAt(at, other) {
+  showSpot(at);
+  if (other) showLights([other]);
+  const [width, height] = artSize();
+  if (!width) return picture.addEventListener('load', () => spot === at && lookAt(at, other), { once: true });
+  const apart = n => other ? Math.abs(at[n] - other.at[n]) / 1000 : 0;
+  const closer = Math.min(2.5, .7 * stage.clientWidth / (apart(0) * width || 1), .7 * stage.clientHeight / (apart(1) * height || 1));
+  const middle = n => (other ? (at[n] + other.at[n]) / 2 : at[n]) / 1000 - .5;
   glide(600);
-  zoom = Math.max(zoom, 2.5);
-  moveX = -(at[0] / 1000 - .5) * width * zoom;
-  moveY = -(at[1] / 1000 - .5) * height * zoom;
+  zoomedForSpot ||= !isZoomed();
+  zoom = other ? Math.max(1, closer) : Math.max(zoom, 2.5);
+  moveX = -middle(0) * width * zoom;
+  moveY = -middle(1) * height * zoom;
   fullDetail();
   drawZoom();
 }
@@ -160,7 +219,7 @@ $('spot').addEventListener('pointermove', event => {
   if (!held || !spotMoved) return;
   event.stopPropagation();
   carried ||= Math.hypot(event.clientX - held[2], event.clientY - held[3]) > 8;
-  if (carried) moveSpotTo(pointOf(event)[0] - held[0], pointOf(event)[1] - held[1]);
+  if (carried) moveSpotTo(onStage(pointOf(event)[0] - held[0], stage.clientWidth), onStage(pointOf(event)[1] - held[1], stage.clientHeight));
 });
 $('spot').addEventListener('lostpointercapture', () => { held = null; });
 
@@ -189,14 +248,7 @@ $('spot').addEventListener('keydown', event => {
   const far = event.shiftKey ? 100 : 20;
   carried = false;
   moveSpot(spot[0] - x * far, spot[1] - y * far);
-  // zoomed in, the picture comes along: the ring stays where you see it
-  const [width, height] = artSize();
-  const out = (at, room) => at - Math.min(Math.max(at, 30 - room / 2), room / 2 - 30);
-  const [outX, outY] = [out(moveX + (spot[0] / 1000 - .5) * width * zoom, stage.clientWidth), out(moveY + (spot[1] / 1000 - .5) * height * zoom, stage.clientHeight)];
-  if (!outX && !outY) return;
-  moveX -= outX;
-  moveY -= outY;
-  drawZoom();
+  bringSpot();
 });
 
 
@@ -210,7 +262,7 @@ function pointOf(event) {
 }
 
 function isOnZoomButtons(event) {
-  return event.target.closest('#zoom-buttons') !== null;
+  return event.target.closest('#zoom-buttons, .light') !== null;
 }
 
 

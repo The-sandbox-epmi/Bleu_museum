@@ -106,7 +106,11 @@
 
   <!-- 2. GRID: app.js fills it with art -->
   <div id="count" role="status"></div>
-  <button id="see-awake" class="quiet" hidden>See the museum wake up</button>
+  <nav id="today" aria-label="Today" hidden>
+    <button id="see-guess" class="quiet">Guess the year</button>
+    <button id="see-theme" class="quiet"></button>
+    <button id="see-awake" class="quiet">See the museum wake up</button>
+  </nav>
   <section id="people" aria-label="People" hidden></section>  <!-- a search for someone's name -->
   <p id="no-pictures" role="status"></p>
   <main id="grid" tabindex="-1"></main>
@@ -170,6 +174,7 @@
         <p id="work-about" lang="en"></p>
         <p id="about-english">Text in English</p>  <!-- shown on the French page -->
         <div id="other-views"></div>
+        <button id="woken" class="quiet" hidden></button>  <!-- who answered this masterpiece first -->
         <section id="work-poems" aria-label="Poems about it" hidden></section>
         <section id="work-shelf" aria-label="Music and books" hidden></section>
         <section id="work-comments" aria-label="Comments" hidden></section>

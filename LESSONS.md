@@ -8,3 +8,4 @@ Read before each task. One line each: date, what happened, cause, **rule**. 20 l
 - 2026-12-31: agents answered "no change" for hours, because a goal had no end. **Every goal gets a finish line. Nothing left to do: stop.**
 - 2026-12-31: a new poem was in "For you" but not on the main wall, where the owner was looking. **Ask or check which page the owner means, and test from the page the site opens on.**
 - 2026-12-31: a browser test failed one time in three: closing a window goes Back a moment later, and that closed the next one. **After closing a window in `tests/page.js`, wait for `location.hash === ''` too.**
+- 2027-01-01: the news opened a comment and the whole viewer slid up: `scrollIntoView` also scrolls what has `overflow: hidden`. The tests passed, a picture showed it. **Look at the page after a jump, and use `overflow: clip` on what must stay still.**

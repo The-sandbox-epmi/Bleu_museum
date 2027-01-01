@@ -117,7 +117,7 @@ class Visited(server.Handler):
 
 # in English only: the page never sends what gets these answers, or they are for the terminal
 NOT_SHOWN = {'Nobody reported that', "Nothing removed: that number is someone else's now. keep takes the old report away",
-    "bad JSON", "bad Content-Length", "No user called {}", "No such folder: {}", "Less than 5 GB free on this disk",
+    "bad JSON", "bad Content-Length", "No user called {}", "No such folder: {}", "Less than 5 GB free on this disk", "Five years, from 1400 to 1950",
     "Choose a folder outside the project: git could publish this one", "users.db is damaged: the backups before are kept"}
 
 

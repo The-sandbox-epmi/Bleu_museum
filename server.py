@@ -30,6 +30,7 @@ from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
+from zoneinfo import ZoneInfo
 
 import build_db
 import users_db
@@ -113,9 +114,11 @@ def param(p, k):
     return p.get(k, [""])[0]
 
 
-def clock_of(minutes):
-    """The minutes between London's clock and theirs, or 0: the page says it."""
-    return minutes if type(minutes) is int and abs(minutes) <= 14 * 60 else 0
+def zone_of(name):
+    """Their time zone, like "Europe/Paris": the page says it. One nobody knows: London's winter clock."""
+    with suppress(ValueError, KeyError, OSError):  # not a name, unknown, a folder of zones
+        return ZoneInfo(name if isinstance(name, str) and len(name) < 60 else "")
+    return timezone.utc
 
 
 def num(p, k):
@@ -634,7 +637,7 @@ MAX_HUNG = 8  # lines of a poem that get a work
 def hang(poem):
     """Each line of a poem with the works that answer its words, the best first: a small exhibition."""
     lines, kept = [], users_db.hung(poem["id"])
-    used = set(kept.values())
+    used = {i for ids in kept.values() for i in ids}
     whole = [x.strip() for part in (poem["body"], *(turn["body"] for turn in poem.get("turns", ()))) for x in part.split("\n") if x.strip()]  # with those who went on from it
     for n, line in enumerate(whole[:MAX_HUNG]):
         words = [w for w in WORD.findall(plain(line)) if len(w) > 2 and w not in EMPTY_WORDS][:MAX_WORDS]
@@ -646,7 +649,7 @@ def hang(poem):
         # words the museum doesn't know: a masterpiece, always the same one
         found = [w for w in found if w["id"] not in used] or search({"hl": ["1"], "seed": [str(poem["id"] * 7 + n + 1)]}, limit=12)["items"]
         works = [w for w in found if w["id"] not in used][:6]
-        works = [*arts([kept[n, line]] if (n, line) in kept else []), *works][:6]
+        works = [*arts([kept[line].pop(0)] if kept.get(line) else []), *works][:6]
         used.update(w["id"] for w in works[:1])
         lines.append({"text": line, "works": works})
     return {**{key: poem[key] for key in ("id", "title", "public", "username", "display_name")}, "mine": bool(poem["mine"]), "lines": lines, "more": max(0, len(whole) - MAX_HUNG)}
@@ -844,6 +847,48 @@ def never_answered():
     return {**found[0], "first": users_db.first_answer(chosen, day)} if found else None
 
 
+# the theme of the week: everyone's, a word with a few hundred works at least. In English and in French
+THEMES = (("Cats", "Chats"), ("Snow", "Neige"), ("Musicians", "Musiciens"), ("Boats", "Bateaux"), ("Night", "Nuit"), ("Dragons", "Dragons"), ("Flowers", "Fleurs"),
+          ("Monkeys", "Singes"), ("Bridges", "Ponts"), ("Angels", "Anges"), ("Horses", "Chevaux"), ("Rain", "Pluie"), ("Mirrors", "Miroirs"), ("Birds", "Oiseaux"),
+          ("Kings", "Rois"), ("Gardens", "Jardins"), ("Lions", "Lions"), ("Moon", "Lune"), ("Hats", "Chapeaux"), ("Fish", "Poissons"), ("Children", "Enfants"),
+          ("Mountains", "Montagnes"), ("Rabbits", "Lapins"), ("Battles", "Batailles"), ("Dogs", "Chiens"), ("Trees", "Arbres"), ("Deer", "Cerfs"), ("Elephants", "Éléphants"))
+
+
+def theme_of_the_week(today=None):
+    """{"en", "fr", "days": how many are left, today included}. It changes on Monday (UTC)."""
+    today = today or datetime.now(timezone.utc).date()
+    en, fr = THEMES[(today.toordinal() - 1) // 7 % len(THEMES)]
+    return {"en": en, "fr": fr, "days": 7 - today.weekday()}
+
+
+def todays_works(day):
+    """The five works of "Guess the year", the same for everyone: highlights made in a few years, between 1400 and 1950."""
+    with closing(connect()) as con:
+        years = {r["id"]: [r["y0"], r["y1"]] for r in con.execute("""SELECT id, y0, y1 FROM art WHERE highlight = 1 AND y1 BETWEEN y0 AND y0 + 5 AND y0 >= 1400 AND y1 <= 1950
+                                                                     AND id NOT IN (SELECT id FROM images WHERE coalesce(small, '') = '')""")}
+    chosen = sorted(years, key=lambda i: hashlib.sha256(f"guess {day} {i}".encode()).digest())[:5]
+    return [{**w, "years": years[w["id"]]} for w in arts(chosen)]
+
+
+def points(guess, years):
+    """100, and one less for every 2 years off. app.js counts the same way."""
+    return max(0, 100 - max(years[0] - guess, guess - years[1], 0) // 2)
+
+
+def guess_game(uid, f=None):
+    """Today's game, with yours if you played. f = your guesses."""
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    works = todays_works(day)
+    if f is not None:
+        guesses = f.get("guesses")
+        if f.get("day") != day:
+            raise users_db.Bad(409, "A new day began, with five other works")
+        if not isinstance(guesses, list) or len(guesses) != len(works) or not all(type(g) is int and 1400 <= g <= 1950 for g in guesses):
+            raise users_db.Bad(400, "Five years, from 1400 to 1950")
+        users_db.play(uid, day, guesses, sum(points(g, w["years"]) for g, w in zip(guesses, works)))
+    return {"day": day, "works": works, "played": users_db.played(uid, day) if uid else None}
+
+
 def awake(uid):
     """The highlights, department by department, and which ones someone here answered: the museum wakes up."""
     with closing(connect()) as con:
@@ -852,9 +897,9 @@ def awake(uid):
     return {"works": [list(w) for w in works], "awake": sorted(users_db.answered() & ids), "yours": sorted(users_db.answered(uid) & ids) if uid else []}
 
 
-def year_of(uid, year, away=0):
+def year_of(uid, year, zone=timezone.utc):
     """users_db.year_of(), with the names of the works, and the artist and department you came back to most."""
-    out = users_db.year_of(uid, year, away)
+    out = users_db.year_of(uid, year, zone)
     ids = out.pop("works")
     with closing(connect()) as con:  # in one go: as many as you like
         rows = con.execute("SELECT department, artist FROM art WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchall()
@@ -1257,6 +1302,10 @@ class Handler(BaseHTTPRequestHandler):
             if not found["total"] and not found.get("meant"):
                 found["wider"] = wider(p)
             with_poems(found["items"])
+            if not num(p, "offset"):
+                theme = theme_of_the_week()
+                if is_feed(p) or plain(param(p, "q")).strip() in (plain(theme["en"]), plain(theme["fr"])):
+                    found["theme"] = theme
             if is_feed(p) and param(p, "sort") in ("", "best") and not num(p, "offset"):
                 if day := never_answered():  # once at the top is enough
                     found["day"] = day
@@ -1304,7 +1353,9 @@ class Handler(BaseHTTPRequestHandler):
         if m := re.fullmatch(r"/api/year/(20\d\d)", u.path):
             if not uid:
                 raise users_db.Bad(401, "Log in first")
-            return year_of(uid, int(m[1]), clock_of(num(parse_qs(u.query), "away")))
+            return year_of(uid, int(m[1]), zone_of(param(parse_qs(u.query), "zone")))
+        if u.path == "/api/guess":
+            return guess_game(uid)
         if u.path == "/api/awake":
             return awake(uid)
         if m := re.fullmatch(r"/api/profile/(\w{3,20})", u.path):
@@ -1312,9 +1363,10 @@ class Handler(BaseHTTPRequestHandler):
             out["artists"] = [artist_card(name) for name in out["artists"]]
             out["poems"] = with_art(out["poems"])
             out["shelf"] = with_art(out["shelf"])
+            out["common"]["works"] = arts(out["common"]["works"])
             if out["mine"]:  # only you see what the feed thinks you like, and what you opened
                 out["taste"] = my_taste(uid)[0]
-                out["memories"] = with_art(users_db.memories(uid, away=clock_of(num(parse_qs(u.query), "away"))))
+                out["memories"] = with_art(users_db.memories(uid, zone=zone_of(param(parse_qs(u.query), "zone"))))
                 out["meet"] = people_to_meet(uid)
                 out["recent"] = arts(users_db.recent_views(uid))
                 titles = {w["id"]: w["title"] for w in arts(list({n["art_id"] for n in out["news"] if n.get("art_id")}))}
@@ -1324,11 +1376,21 @@ class Handler(BaseHTTPRequestHandler):
             return hang(users_db.poem(int(m[1]), uid))
         if m := re.fullmatch(r"/api/work/(\d{1,9})/poems", u.path):  # everyone's public ones, the newest first, 20 at a time
             return users_db.poems_about([int(m[1])], 20, param(parse_qs(u.query), "kind"), uid, before=num(parse_qs(u.query), "before")).get(int(m[1]), {"poems": [], "count": 0})
+        if m := re.fullmatch(r"/api/work/(\d{1,9})/spots", u.path):  # where people point
+            return users_db.spots(uid, int(m[1]))
         if m := re.fullmatch(r"/api/work/(\d{1,9})/shelf", u.path):
             work = arts([int(m[1])])
             return users_db.things_about(int(m[1]), work[0]["makers"] if work else [], uid)
         if m := re.fullmatch(r"/api/(work|poems)/(\d{1,9})/comments", u.path):
-            return users_db.comments(uid, **{"art_id" if m[1] == "work" else "poem_id": int(m[2])}, before=num(p := parse_qs(u.query), "before"), limit=min(max(num(p, "last"), 0) or 20, 20), only=max(num(p, "only"), 0))
+            said = users_db.comments(uid, **{"art_id" if m[1] == "work" else "poem_id": int(m[2])}, before=num(p := parse_qs(u.query), "before"), limit=min(max(num(p, "last"), 0) or 20, 20), only=max(num(p, "only"), 0))
+            if m[1] == "work" and "last" in p:  # the work opens
+                said["spots"] = len(users_db.spots(uid, int(m[2])))
+                said["woken"] = users_db.woken(uid, int(m[2])) if any(w["highlight"] for w in arts([int(m[2])])) else None
+            return said
+        if m := re.fullmatch(r"/api/postcards/(\d{1,9})", u.path):
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            return with_art([users_db.postcard(uid, int(m[1]))])[0]
         if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
             return with_art([users_db.poem(int(m[1]), uid)])[0]
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
@@ -1510,9 +1572,14 @@ class Handler(BaseHTTPRequestHandler):
         if u.path in ("/api/view", "/api/hide", "/api/unhide"):
             f = form()
             art_id = art_id_of(f)
-            {"/api/view": lambda *who: users_db.record_view(*who, clock_of(f.get("away"))), "/api/hide": users_db.hide,
+            {"/api/view": lambda *who: users_db.record_view(*who, zone_of(f.get("zone"))), "/api/hide": users_db.hide,
              "/api/unhide": users_db.unhide}[u.path](uid, art_id)
             return {"ok": True}
+        if u.path == "/api/postcards":
+            f = form()
+            return {"id": users_db.send_postcard(uid, f.get("to"), art_id_of(f), f.get("text"))}
+        if u.path == "/api/guess":
+            return guess_game(uid, form())
         if u.path == "/api/seen":
             users_db.seen(uid, form().get("what"))
             return {"ok": True}
@@ -1557,15 +1624,18 @@ class Handler(BaseHTTPRequestHandler):
                 if m[2] == "delete":
                     users_db.delete_thing(uid, int(m[1]))
                 else:
-                    users_db.edit_thing(uid, int(m[1]), *thing_form(form(), public=False))
+                    fields = thing_form(form(), public=False)
+                    return waking(fields[-3], lambda: users_db.edit_thing(uid, int(m[1]), *fields))
                 return {"ok": True}
             if m := re.fullmatch(r"/api/(work|poems)/(\d{1,9})/comments", u.path):
                 about = {"art_id": art_id_of({"art_id": int(m[2])})} if m[1] == "work" else {"poem_id": int(m[2])}
                 f = form()
                 return waking(about.get("art_id"), lambda: users_db.add_comment(uid, f.get("body"), **about, spot=f.get("spot"), answers=f.get("answers")))
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/hang", u.path):  # "Keep these works"
-                ids, poem = form().get("works"), users_db.poem(int(m[1]), uid)
-                lines = hang(poem)["lines"]
+                f, poem = form(), users_db.poem(int(m[1]), uid)
+                ids, lines = f.get("works"), hang(poem)["lines"]
+                if f.get("lines") != [line["text"] for line in lines]:  # in another tab
+                    raise users_db.Bad(409, "The poem changed: open this page again")
                 if not (isinstance(ids, list) and len(ids) == len(lines) and all(type(i) is int and 0 < i < 2**31 for i in ids) and len(arts(ids)) == len(ids)):
                     raise users_db.Bad(400, "No such artwork")
                 users_db.keep_hung(uid, int(m[1]), [[line["text"], i] for line, i in zip(lines, ids)])
@@ -1576,6 +1646,11 @@ class Handler(BaseHTTPRequestHandler):
             if m := re.fullmatch(r"/api/turns/(\d{1,9})/delete", u.path):
                 users_db.delete_turn(uid, int(m[1]))
                 return {"ok": True}
+            if m := re.fullmatch(r"/api/postcards/(\d{1,9})/delete", u.path):
+                users_db.throw_postcard(uid, int(m[1]))
+                return {"ok": True}
+            if m := re.fullmatch(r"/api/shelf/(\d{1,9})/(like|unlike)", u.path):
+                return {"likes": users_db.like_thing(uid, int(m[1]), m[2] == "like")}
             if m := re.fullmatch(r"/api/comments/(\d{1,9})/(like|unlike)", u.path):
                 return {"likes": users_db.like_comment(uid, int(m[1]), m[2] == "like")}
             if m := re.fullmatch(r"/api/comments/(\d{1,9})/edit", u.path):
@@ -1593,8 +1668,8 @@ class Handler(BaseHTTPRequestHandler):
                 if m[2] == "delete":
                     users_db.delete_poem(uid, int(m[1]))
                     return {"ok": True}
-                users_db.edit_poem(uid, int(m[1]), *poem_form(form(), public=False))
-                return {"ok": True}
+                fields = poem_form(form(), public=False)
+                return waking(fields[3], lambda: users_db.edit_poem(uid, int(m[1]), *fields))
             if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|order|invite|join|leave)", u.path):
                 cid, action = int(m[1]), m[2]
                 if action == "delete":

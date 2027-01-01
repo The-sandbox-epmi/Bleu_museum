@@ -11,3 +11,4 @@ Read before each task. One line each: date, what happened, cause, **rule**. 20 l
 - 2027-01-01: the news opened a comment and the whole viewer slid up: `scrollIntoView` also scrolls what has `overflow: hidden`. The tests passed, a picture showed it. **Look at the page after a jump, and use `overflow: clip` on what must stay still.**
 - **A new function had the name of an old one, twice:** Python keeps the last one without a word, and the search broke. Look for the name first; a test refuses doubles now.
 - 2027-01-01: a private note typed without a line was sent later as the next person who logged in. **What waits to be sent carries the name of who typed it, and is forgotten when someone else comes.**
+- 2027-01-01: a test failed 2 times in 15, and 60 repeats couldn't show why: the viewer's close event came late and put the old title back. **Can't repeat it? Make the event you suspect late on purpose, with the old line and with the new one.**

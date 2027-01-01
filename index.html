@@ -109,6 +109,7 @@
   <button id="see-detail" class="quiet" hidden></button>  <!-- a detail a day -->
   <nav id="today" aria-label="Today" hidden>
     <button id="see-word" class="quiet">The word of the day</button>
+    <button id="see-time" class="quiet">Through time</button>
     <button id="see-guess" class="quiet">Guess the year</button>
     <button id="see-theme" class="quiet"></button>
     <button id="see-awake" class="quiet">See the museum wake up</button>
@@ -126,7 +127,7 @@
       <div id="stage">
         <img id="big-image" alt="" draggable="false">
         <button id="spot" hidden></button>
-        <p id="room-sign" aria-hidden="true" hidden></p>  <!-- the visit comes into a room -->
+        <div id="minute" role="group" aria-label="A minute with it" hidden><span>Just look</span><button id="minute-stop">Stop</button></div>
         <div id="hunt" hidden></div>  <!-- find the detail of the day -->
         <div id="detail-status" role="status"></div>
         <div id="now-showing" role="status"></div>
@@ -179,6 +180,12 @@
         <div id="add-menu" role="group" aria-labelledby="write" hidden></div>
         <p id="work-about" lang="en"></p>
         <p id="about-english">Text in English</p>  <!-- shown on the French page -->
+        <div id="look-closer">
+          <button id="side-by-side" class="quiet">Side by side with another work</button>
+          <button id="look-minute" class="quiet">A minute with it</button>
+          <button id="take-note" class="quiet" hidden>A note for yourself</button>
+        </div>
+        <div id="work-note" hidden></div>
         <div id="other-views"></div>
         <button id="woken" class="quiet" hidden></button>  <!-- who answered this masterpiece first -->
         <section id="work-poems" aria-label="Poems about it" hidden></section>
@@ -195,6 +202,7 @@
         </details>
       </aside>
 
+      <p id="room-sign" aria-hidden="true" hidden></p>  <!-- the visit comes into a room: over everything, for a moment -->
     </div>
   </dialog>
 

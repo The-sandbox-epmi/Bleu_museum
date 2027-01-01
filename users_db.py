@@ -351,6 +351,21 @@ CREATE TABLE IF NOT EXISTS games (
     PRIMARY KEY (user_id, day)
 );
 CREATE INDEX IF NOT EXISTS games_day ON games(day, score);
+CREATE TABLE IF NOT EXISTS preferred (  -- of two works side by side (the smaller number first), the one you prefer
+    one     INTEGER NOT NULL,
+    other   INTEGER NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    art_id  INTEGER NOT NULL,
+    PRIMARY KEY (one, other, user_id)
+);
+CREATE INDEX IF NOT EXISTS preferred_user ON preferred(user_id);
+CREATE TABLE IF NOT EXISTS notes (  -- about a work, for yourself: nobody else ever reads them
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    art_id  INTEGER NOT NULL,
+    body    TEXT NOT NULL,
+    changed TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, art_id)
+);
 -- "Beat me": who you asked to play the same five works
 CREATE TABLE IF NOT EXISTS challenges (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -1210,6 +1225,8 @@ def export_data(uid):
             "postcards_you_got": rows("""SELECT u.username AS sent_by, m.art_id, CASE m.hunt WHEN 1 THEN '' ELSE m.body END AS body, m.spot, m.created FROM postcards m JOIN users u ON u.id = m.user_id
                                          WHERE m.to_user = ? AND m.gone = 0 AND m.created <= CURRENT_TIMESTAMP ORDER BY m.id"""),
             "hearts_you_gave_to_songs_books_and_recordings": rows("SELECT thing_id, added FROM thing_hearts WHERE user_id = ? ORDER BY added"),
+            "notes": rows("SELECT art_id, body, changed FROM notes WHERE user_id = ? ORDER BY changed, art_id"),
+            "preferred": rows("SELECT one, other, art_id FROM preferred WHERE user_id = ? ORDER BY one, other"),
             "games": rows("SELECT day, guesses, score FROM games WHERE user_id = ? ORDER BY day"),
             "people_you_challenged": rows("SELECT u.username, c.day, c.created FROM challenges c JOIN users u ON u.id = c.to_user WHERE c.user_id = ? ORDER BY c.created"),
             "people_who_challenged_you": rows("SELECT u.username, c.day, c.created, c.shown FROM challenges c JOIN users u ON u.id = c.user_id WHERE c.to_user = ? ORDER BY c.created"),
@@ -1761,14 +1778,17 @@ def poems_saying(words, art_ids, kind=""):
                                                   (*art_ids, kind, kind, *(word for word in words for _ in range(2)))))
 
 
-def add_poem(uid, title, body, public=True, art_id=None, kind="free"):
+def add_poem(uid, title, body, public=True, art_id=None, kind="free", word=None):
+    """word: the day whose word it comes from ("2027-01-01"), one of the last 30."""
     fields = poem_fields(title, body, public, art_id, kind)
+    if word is not None and word not in days_back(30):
+        raise Bad(400, "This word is too old")
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")  # like create_collection
         if con.execute("SELECT count(*) FROM poems WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_POEMS:
             raise Bad(403, f"You have {MAX_POEMS} poems and stories, the most there can be: delete one first")
-        return con.execute("INSERT INTO poems (title, body, public, art_id, kind, plain, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                           (*fields, plain(f"{fields[0]} {fields[1]}"), uid)).lastrowid
+        return con.execute("INSERT INTO poems (title, body, public, art_id, kind, plain, user_id, word) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                           (*fields, plain(f"{fields[0]} {fields[1]}"), uid, word)).lastrowid
 
 
 def days_back(n):
@@ -1777,13 +1797,59 @@ def days_back(n):
     return [str(today - timedelta(days=i)) for i in range(n + 1)]
 
 
-def from_word(uid, poem_id, day):
-    """Your poem comes from the word of that day, one of the last 30."""
-    if day not in days_back(30):
-        raise Bad(400, "This word is too old")
+def note(uid, art_id):
+    with closing(connect()) as con:
+        row = con.execute("SELECT body FROM notes WHERE user_id = ? AND art_id = ?", (uid, art_id)).fetchone()
+    return row["body"] if row else ""
+
+
+def notes(uid):
+    """Yours, the last one you changed first."""
+    with closing(connect()) as con:
+        return [dict(r) for r in con.execute("SELECT art_id, body, changed FROM notes WHERE user_id = ? ORDER BY changed DESC, art_id DESC", (uid,))]
+
+
+def write_note(uid, art_id, body, was=None):
+    """An empty one goes away. was = what you had on the screen when you began: if it's something else by now (another tab,
+    another device), refused, with the text of now. Returns what is kept."""
+    body = without_gaps(text(body, "Note", 0, 4100))  # the page stops at 2,000: two texts of it, put together
     with closing(connect()) as con, con:
-        your_poem(con, uid, poem_id)
-        con.execute("UPDATE poems SET word = ? WHERE id = ?", (day, poem_id))
+        con.execute("BEGIN IMMEDIATE")
+        now = con.execute("SELECT body FROM notes WHERE user_id = ? AND art_id = ?", (uid, art_id)).fetchone()
+        now = now["body"] if now else ""
+        if was is not None and now not in (was, body):
+            raise Bad(409, "This note changed somewhere else too: both texts are here", now=now)
+        if not body:
+            con.execute("DELETE FROM notes WHERE user_id = ? AND art_id = ?", (uid, art_id))
+            return body
+        if con.execute("SELECT count(*) FROM notes WHERE user_id = ? AND art_id <> ?", (uid, art_id)).fetchone()[0] >= 1000:
+            raise Bad(403, "You have 1,000 notes: delete one first")
+        con.execute("""INSERT INTO notes (user_id, art_id, body) VALUES (?, ?, ?)
+                       ON CONFLICT DO UPDATE SET changed = CURRENT_TIMESTAMP, body = excluded.body WHERE body <> excluded.body""", (uid, art_id, body))
+    return body
+
+
+def preferred(uid, one, other):
+    """Of two works: the one you prefer, and how many chose each, once you did. Never who."""
+    with closing(connect()) as con:
+        counts = dict(con.execute("SELECT art_id, count(*) FROM preferred WHERE one = ? AND other = ? GROUP BY art_id", (min(one, other), max(one, other))).fetchall())
+        mine = con.execute("SELECT art_id FROM preferred WHERE one = ? AND other = ? AND user_id = ?", (min(one, other), max(one, other), uid or 0)).fetchone()
+    return {"mine": mine and mine[0], "counts": [counts.get(one, 0), counts.get(other, 0)] if mine else None}
+
+
+def prefer(uid, one, other, art_id):
+    """art_id: one of the two, or None to take it back."""
+    if art_id not in (one, other, None):
+        raise Bad(400, "No such artwork")
+    pair = (min(one, other), max(one, other), uid)
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("DELETE FROM preferred WHERE one = ? AND other = ? AND user_id = ?", pair)
+        if art_id is None:
+            return
+        if con.execute("SELECT count(*) FROM preferred WHERE user_id = ?", (uid,)).fetchone()[0] >= 5000:
+            raise Bad(400, "You chose 5,000 times already")
+        con.execute("INSERT INTO preferred VALUES (?, ?, ?, ?)", (*pair, art_id))
 
 
 def poems_of_word(day, viewer, before=0):
@@ -2672,6 +2738,15 @@ def artist_here(name, art_ids, viewer):
                 SELECT {THING.replace("?", ":me")}, u.username, p.display_name FROM shelf s JOIN users u ON u.id = s.user_id JOIN profiles p ON p.user_id = u.id
                 WHERE s.public = 1 AND (s.artist = :name COLLATE NOCASE OR s.art_id IN (SELECT value FROM json_each(:ids))) AND s.user_id NOT IN ({apart})
                 ORDER BY s.id DESC LIMIT 10""", {**about, "me": viewer or 0})], viewer)}
+
+
+def written_about(art_ids, viewer):
+    """The latest public poems about any of these works, 10 at most."""
+    with closing(connect()) as con:
+        return [dict(r) for r in con.execute(f"""
+            SELECT m.id, m.title, m.kind, m.art_id, p.display_name FROM poems m JOIN profiles p ON p.user_id = m.user_id
+            WHERE m.public = 1 AND m.art_id IN (SELECT value FROM json_each(?)) AND m.user_id NOT IN ({",".join(map(str, apart_from(con, viewer)))})
+            ORDER BY m.id DESC LIMIT 10""", (json.dumps(art_ids),))]
 
 
 def save_sound(sound):

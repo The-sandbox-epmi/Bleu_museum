@@ -3105,6 +3105,7 @@ main:has(~ #now-playing) {
 }
 
 .year .poem-tools button,
+.through-time .poem-tools button,
 .hung .poem-tools button {
   display: inline-flex;
   align-items: center;
@@ -3424,20 +3425,298 @@ main:has(~ #now-playing) {
   padding-inline: 0;
 }
 
+/* two works side by side */
+.work-card {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  color: var(--text);
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.work-card img {
+  width: 100%;
+  height: 12rem;
+  margin-bottom: 8px;
+  object-fit: contain;
+  object-position: left bottom;
+}
+
+.work-card b {
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--title);
+  font: 600 1.25rem/1.2 var(--serif);
+}
+
+.work-cards, .two-works {
+  margin-top: 24px;
+}
+
+.work-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr));
+  gap: 28px 16px;
+}
+
+.two-works {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 16px;
+}
+
+.one-work {
+  display: grid;
+  grid-template-rows: 1fr auto;
+  gap: 16px;
+  min-width: 0;
+  padding: 16px;
+  background: var(--card);
+  border-radius: 14px;
+}
+
+.one-work .work-card img {
+  height: min(40vh, 24rem);
+  object-position: center;
+}
+
+.prefer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  justify-content: center;
+  white-space: normal;
+}
+
+#account h2 + .about-work {
+  margin-top: 24px;
+}
+
+#account .about-work + label {
+  margin-top: 20px;
+}
+
+.prefer b {
+  flex-basis: 100%;
+}
+
+.prefer b:empty {
+  display: none;
+}
+
+@media (max-width: 600px) {
+  .two-works {
+    gap: 8px;
+  }
+
+  .one-work {
+    padding: 10px;
+  }
+
+  .one-work .work-card img {
+    height: 34vh;
+  }
+}
+
+#look-closer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 20px;
+}
+
+.picture #look-closer {
+  display: none;
+}
+
+/* through time: a line, and a masterpiece for each century */
+.ages {
+  display: grid;
+  gap: 40px;
+  margin: 40px 0 0;
+  padding: 0 0 0 24px;
+  list-style: none;
+  border-inline-start: 2px solid var(--hair);
+}
+
+.ages > li {
+  position: relative;
+}
+
+.ages > li::before {  /* a dot on the line */
+  content: '';
+  position: absolute;
+  top: .4rem;
+  left: -31px;
+  width: 12px;
+  height: 12px;
+  background: var(--title);
+  border-radius: 50%;
+}
+
+#account .ages h3 {
+  margin: 0 0 12px;
+  padding: 0;
+  color: var(--title);
+  font: 600 1.5rem/1.2 var(--serif);
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.ages .work-card {
+  width: 100%;
+}
+
+.ages .work-card img {
+  height: min(44vh, 20rem);
+}
+
+.year-form {
+  margin-top: 28px;
+}
+
+/* your notes */
+#work-note textarea {
+  width: 100%;
+  field-sizing: content;
+  min-height: 5.5rem;
+  max-height: 40vh;
+}
+
+#work-note p {
+  min-height: 1.25rem;
+  margin: 4px 0 0;
+  font-size: .875rem;
+}
+
+.notes {
+  display: grid;
+  gap: 12px;
+  margin-top: 24px;
+}
+
+.poem-tools.middle {
+  justify-content: center;
+  margin-bottom: 16px;
+}
+
+.a-note {
+  padding: 16px;
+  text-align: start;
+  background: var(--card);
+  border-radius: 14px;
+}
+
+.a-note[hidden] {
+  display: none;
+}
+
+.a-note p {
+  margin: 12px 0 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.a-note .soft {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+@media print {
+  .a-note {
+    padding: 0 0 16px;
+    break-inside: avoid;
+  }
+
+  .a-note button:not(.about-work),
+  label:has(+ [role=status] + .notes) {
+    display: none;
+  }
+}
+
+/* a work with the word of the day in its title */
+.one-named {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  justify-items: start;
+}
+
+.one-named .work-card {
+  width: 100%;
+}
+
+/* a minute with it: only the work, and a line that fills */
+#viewer-layout.minute :is(aside, #zoom-buttons) {
+  display: none;
+}
+
+#minute {
+  position: absolute;
+  bottom: max(24px, env(safe-area-inset-bottom));
+  left: 50%;
+  z-index: 2;
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  padding: 6px 6px 6px 20px;
+  overflow: hidden;
+  color: #fff;
+  background: #1d1d1fd9;
+  white-space: nowrap;
+  border-radius: 999px;
+  transform: translateX(-50%);
+}
+
+#minute[hidden] {
+  display: none;
+}
+
+#minute::before {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  background: #fff;
+  transform-origin: left;
+  animation: minute 60s linear both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #minute::before {
+    animation: minute 60s steps(6, jump-none) both !important;  /* ten seconds at a time */
+  }
+}
+
+@keyframes minute {
+  from { transform: scaleX(0); }
+}
+
+#minute button {
+  color: #fff;
+  background: #ffffff2e;
+}
+
 /* the visit comes into a room */
 #room-sign {
   position: absolute;
-  inset: 0;
+  top: 16px;  /* the words of the work are at the bottom, the X in the corner */
+  left: 50%;
   z-index: 2;
-  width: fit-content;
-  max-width: min(86%, 40rem);
-  height: fit-content;
-  margin: auto;
-  padding: 20px 32px;
+  width: max-content;
+  max-width: min(100% - 136px, 40rem);
+  padding: 12px 24px;
   color: #fff;
-  font: 600 clamp(1.75rem, 5vw, 3.25rem)/1.15 var(--serif);
+  font: 600 clamp(1.5rem, 4vw, 3.25rem)/1.15 var(--serif);
   text-align: center;
   overflow-wrap: anywhere;
+  transform: translateX(-50%);
   background: #000000b8;
   border-radius: 20px;
   pointer-events: none;
@@ -3456,6 +3735,34 @@ main:has(~ #now-playing) {
   overflow-wrap: anywhere;
 }
 
+#viewer-layout.slideshow {
+  position: relative;
+}
+
+.both-bar .listen {
+  display: inline-flex;
+  flex-direction: row;
+  gap: 8px;
+  align-items: center;
+}
+
+/* "Hear them both", under the poem; while it reads, Stop and Pause stay on the screen */
+.both-bar {
+  width: fit-content;
+  margin: 16px auto 0;
+  text-align: center;
+}
+
+.both-bar:has(.player) {
+  position: sticky;
+  bottom: 16px;
+  z-index: 1;
+  padding: 12px 16px;
+  background: var(--card);
+  border-radius: 20px;
+  box-shadow: inset 0 0 0 .5px var(--hair), 0 12px 32px -12px #1d1d1f40;
+}
+
 /* the poem that this one answers, while you hear them both */
 .first-voice {
   margin-bottom: 16px;
@@ -3463,7 +3770,7 @@ main:has(~ #now-playing) {
 
 /* the word of the day */
 @media (max-width: 600px) {
-  #today:not([hidden]) {  /* one row to slide: the art comes first */
+  nav#today:not([hidden]) {  /* one row to slide: the art comes first */
     flex-wrap: nowrap;
     justify-content: flex-start;
     margin-inline: 0;
@@ -3538,6 +3845,10 @@ main:has(~ #now-playing) {
   font: 600 1.5rem/1.2 var(--serif);
   text-align: start;
   white-space: normal;
+}
+
+.word-poems > .soft {
+  margin: 0 16px;
 }
 
 .word-poem p:last-child {
@@ -3826,7 +4137,7 @@ main:has(~ #now-playing) {
   line-height: 2.75rem;
 }
 
-.year .fact {
+.year .fact, .word-page .fact {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 16px;

@@ -488,6 +488,49 @@ def artist_room(name, uid):
     return {"name": name, "count": len(ids), "works": arts(best), **users_db.artist_here(name, ids, uid)}
 
 
+def century_number(year):
+    return (year - 1) // 100 + 1 if year > 0 else -((-year - 1) // 100 + 1)
+
+
+def centuries():
+    """A masterpiece for each century that has one, the oldest first. Others tomorrow."""
+    today = users_db.days_back(0)[0]
+    with closing(connect()) as con:
+        found = con.execute("""SELECT a.id, a.y0, a.y1 FROM art a LEFT JOIN images i ON i.id = a.id
+                               WHERE a.highlight = 1 AND a.y0 <> 0 AND a.y1 BETWEEN a.y0 AND a.y0 + 100 AND coalesce(i.small, 'not asked') <> ''""").fetchall()
+    best = {}
+    for r in sorted(found, key=lambda r: hashlib.sha256(f"{today} {r['id']}".encode()).digest()):
+        best.setdefault(century_number((r["y0"] + r["y1"]) // 2 or 1), r["id"])
+    works = {w["id"]: w for w in arts(list(best.values()))}
+    return [{"century": c, "work": works[best[c]]} for c in sorted(best)]
+
+
+def made_in(year, uid):
+    """What was made in a year (-300 = 300 BC), the best known first, then the surest dates. And what people here wrote about all of it."""
+    with closing(connect()) as con:
+        found = con.execute("""SELECT a.id FROM art a LEFT JOIN images i ON i.id = a.id WHERE a.y0 <> 0 AND a.y0 <= ? AND a.y1 >= ? AND a.y1 - a.y0 <= ? AND coalesce(i.small, 'not asked') <> ''
+                               ORDER BY a.highlight DESC, a.y1 - a.y0, a.id""", (year, year, 20 if year > 1400 else 100)).fetchall()
+    ids = [r["id"] for r in found]
+    return {"year": year, "count": len(ids), "works": arts(ids[:24]), "poems": users_db.written_about(ids, uid)}
+
+
+def works_named(word):
+    """Three works with this English word in their title, the masterpieces first."""
+    with closing(connect()) as con:
+        return arts([r["id"] for r in con.execute("""
+            SELECT art.id FROM fts CROSS JOIN art ON art.id = fts.rowid LEFT JOIN images i ON i.id = art.id
+            WHERE fts MATCH ? AND coalesce(i.small, 'not asked') <> ''
+            GROUP BY art.title ORDER BY max(art.highlight) DESC, length(art.title), art.id LIMIT 3""", (f'title : "{word}"',))])
+
+
+def two_works(m):
+    """The works of /api/pair/1/2, in that order."""
+    found = arts([int(m[1]), int(m[2])])
+    if len({w["id"] for w in found}) < 2:
+        raise users_db.Bad(404, "No such artwork")
+    return sorted(found, key=lambda w: w["id"] != int(m[1]))
+
+
 def elsewhere(art_id):
     """Up to 4 masterpieces made in the same years, each in another room of the museum. Always the same ones for a work. [] when its date is vague."""
     with closing(connect()) as con:
@@ -1388,7 +1431,7 @@ class Handler(BaseHTTPRequestHandler):
             if not word or day > today or day < "2026-01-01":
                 raise users_db.Bad(404, "No word for that day")
             out = users_db.poems_of_word(day, uid, num(parse_qs(u.query), "before"))
-            return {**out, "day": day, "word": word, "poems": with_art(out["poems"]), "days": [{**d, "word": word_of(d["day"])} for d in out["days"]]}
+            return {**out, "day": day, "word": word, "works": works_named(word["en"]), "poems": with_art(out["poems"]), "days": [{**d, "word": word_of(d["day"])} for d in out["days"]]}
         if u.path == "/api/day":
             return never_answered()
         if u.path == "/api/suggest":
@@ -1401,10 +1444,22 @@ class Handler(BaseHTTPRequestHandler):
             if found := arts([int(m[1])]):
                 return found[0]
             raise users_db.Bad(404, "No such artwork")
+        if u.path == "/api/time":
+            return centuries()
+        if m := re.fullmatch(r"/api/time/(-?\d{1,4})", u.path):
+            if not int(m[1]) or int(m[1]) > datetime.now().year:
+                raise users_db.Bad(404, "No such year")
+            return made_in(int(m[1]), uid)
+        if m := re.fullmatch(r"/api/pair/(\d{1,9})/(\d{1,9})", u.path):
+            return {"works": (two := two_works(m)), **users_db.preferred(uid, *(w["id"] for w in two))}
         if u.path == "/api/me":
             return uid and users_db.me(uid)  # null when logged out
-        if u.path in ("/api/hidden", "/api/activity", "/api/sessions", "/api/export", "/api/people/for-me") and not uid:
+        if u.path in ("/api/hidden", "/api/activity", "/api/sessions", "/api/export", "/api/people/for-me", "/api/notes") and not uid:
             raise users_db.Bad(401, "Log in first")
+        if u.path == "/api/notes":
+            return with_art(users_db.notes(uid))
+        if m := re.fullmatch(r"/api/work/(\d{1,9})/note", u.path):
+            return {"body": users_db.note(uid, int(m[1])) if uid else ""}
         if u.path == "/api/people/for-me":
             return people_to_meet(uid)
         if u.path == "/api/hidden":  # your "Not interested" works (only yours)
@@ -1675,6 +1730,13 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/postcards":
             f = form()
             return {"id": users_db.send_postcard(uid, f.get("to"), art_id_of(f), f.get("text"), f.get("spot"), f.get("hunt"), f.get("day"), zone_of(f.get("zone")))}
+        if m := re.fullmatch(r"/api/pair/(\d{1,9})/(\d{1,9})", u.path):
+            two = [w["id"] for w in two_works(m)]
+            users_db.prefer(uid, *two, form().get("art_id"))
+            return users_db.preferred(uid, *two)
+        if u.path == "/api/notes":
+            f = form()
+            return {"body": users_db.write_note(uid, art_id_of(f), f.get("text"), f.get("was"))}
         if u.path == "/api/guess":
             return guess_game(uid, form())
         if m := re.fullmatch(r"/api/guess/(challenge|show)", u.path):
@@ -1719,7 +1781,7 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/poems":
             f = form()
             fields = poem_form(f)
-            return waking(fields[3], lambda: users_db.add_poem(uid, *fields))
+            return waking(fields[3], lambda: users_db.add_poem(uid, *fields, word=f.get("word")))
         if sound:
             fields = thing_form(form(unquote(self.headers.get("X-Fields", ""))))
             return waking(fields[-3], lambda: audited_upload(users_db.add_recording, uid, ip, fields, body))
@@ -1782,9 +1844,8 @@ class Handler(BaseHTTPRequestHandler):
             if m := re.fullmatch(r"/api/readings/(\d{1,9})/delete", u.path):
                 users_db.stop_reading(uid, int(m[1]))
                 return {"ok": True}
-            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(answer|for|line|untie|word)", u.path):
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(answer|for|line|untie)", u.path):
                 {"untie": lambda f: users_db.untie(uid, int(m[1]), f.get("poem")), "answer": lambda f: users_db.answer_poem(uid, int(m[1]), f.get("poem")), "for": lambda f: users_db.dedicate(uid, int(m[1]), f.get("to")),
-                 "word": lambda f: users_db.from_word(uid, int(m[1]), f.get("day")),
                  "line": lambda f: users_db.love_line(uid, int(m[1]), f.get("line"))}[m[2]](form())
                 return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(pin|unpin)", u.path):

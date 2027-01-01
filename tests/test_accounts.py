@@ -2368,27 +2368,60 @@ class PoemsThatAnswer(Base):
         users_db.block(self.alice, "bob", True)
         self.assertRefused(403, users_db.love_line, self.bob, self.sea, "it sleeps")
 
+    def test_your_notebook(self):
+        ask = lambda path, uid=None: FakeRequest("/").get(server.urlparse(path), uid)
+        users_db.write_note(self.alice, 1, "  The blue\n\n\n\nof the door ")
+        users_db.write_note(self.alice, 2, "Gold")
+        self.assertEqual((ask("/api/work/1/note", self.alice), ask("/api/work/1/note", self.bob), ask("/api/work/1/note")), ({"body": "The blue\n\nof the door"}, {"body": ""}, {"body": ""}))
+        self.assertEqual([n["art_id"] for n in users_db.notes(self.alice)], [2, 1])
+        self.assertEqual(users_db.notes(self.bob), [])
+        self.assertRefused(401, ask, "/api/notes")
+        self.assertRefused(400, users_db.write_note, self.alice, 1, "x" * 4101)
+        self.assertRefused(409, lambda: users_db.write_note(self.alice, 1, "Mine", "Something older"))
+        self.assertEqual(users_db.note(self.alice, 1), "The blue\n\nof the door")
+        self.assertEqual(users_db.write_note(self.alice, 1, " Mine ", "The blue\n\nof the door"), "Mine")
+        self.assertEqual(users_db.write_note(self.alice, 1, "Mine", "The blue\n\nof the door"), "Mine")  # sent twice: the answer was lost
+        users_db.write_note(self.alice, 1, " ")  # emptied
+        self.assertEqual([n["body"] for n in users_db.notes(self.alice)], ["Gold"])
+        self.assertEqual([n["body"] for n in users_db.export_data(self.alice)["notes"]], ["Gold"])
+
+    @mock.patch.object(server, "arts", lambda ids: [{"id": n} for n in ids if n < 20])
+    def test_side_by_side(self):
+        ask = lambda path, uid=None: FakeRequest("/").get(server.urlparse(path), uid)
+        for wrong in ("1/1", "1/999999999"):
+            self.assertRefused(404, ask, "/api/pair/" + wrong)
+        seen = ask("/api/pair/2/1", self.bob)
+        self.assertEqual(([w["id"] for w in seen["works"]], seen["mine"], seen["counts"]), ([2, 1], None, None))
+        users_db.prefer(self.alice, 2, 1, 1)
+        self.assertIsNone(ask("/api/pair/1/2", self.bob)["counts"])  # not before you chose
+        users_db.prefer(self.bob, 1, 2, 2)
+        users_db.prefer(self.carol, 1, 2, 2)
+        self.assertEqual((ask("/api/pair/1/2", self.bob)["counts"], ask("/api/pair/2/1", self.bob)["counts"]), ([1, 2], [2, 1]))
+        users_db.prefer(self.bob, 2, 1, 1)  # another mind
+        self.assertEqual(ask("/api/pair/1/2", self.bob)["counts"], [2, 1])
+        users_db.prefer(self.bob, 1, 2, None)
+        self.assertEqual((ask("/api/pair/1/2", self.bob)["mine"], ask("/api/pair/1/2")["counts"]), (None, None))
+        self.assertRefused(400, users_db.prefer, self.bob, 1, 2, 3)
+
     def test_the_word_of_the_day(self):
         self.assertEqual(len({words.word_of(str(datetime.date(2027, 1, 1) + datetime.timedelta(days=n)))["en"] for n in range(len(words.WORDS))}), len(words.WORDS))  # each comes once
         ask = lambda path, uid=None: FakeRequest("/").get(server.urlparse(path), uid)
         today, *before = users_db.days_back(30)
         for wrong in ("2027-02-31", "2999-01-01", "1999-01-01"):
             self.assertRefused(404, ask, "/api/word/" + wrong)
-        for wrong in ("2020-01-01", None, 3, "x"):
-            self.assertRefused(400, users_db.from_word, self.alice, self.sea, wrong)
-        self.assertRefused(404, users_db.from_word, self.bob, self.sea, today)
-        users_db.from_word(self.alice, self.sea, today)
-        secret = users_db.add_poem(self.alice, "Secret", "x", False)
-        users_db.from_word(self.alice, secret, before[-1])
+        for wrong in ("2020-01-01", 3, "x"):
+            self.assertRefused(400, lambda: users_db.add_poem(self.alice, "Sea", "x", word=wrong))
+        sea = users_db.add_poem(self.alice, "Sea", "x", word=today)
+        secret = users_db.add_poem(self.alice, "Secret", "x", False, word=before[-1])
         seen = ask("/api/word")
         self.assertEqual((seen["day"], seen["word"], [p["title"] for p in seen["poems"]], seen["more"]), (today, words.word_of(today), ["Sea"], False))
         self.assertEqual((len(seen["days"]), seen["days"][0]["count"], seen["days"][-1]["count"]), (31, 1, 0))  # not the private one
-        self.assertEqual(ask(f"/api/poems/{self.sea}")["word"], {"day": today, **words.word_of(today)})
+        self.assertEqual(ask(f"/api/poems/{sea}")["word"], {"day": today, **words.word_of(today)})
         users_db.block(self.carol, "alice", True)
         self.assertEqual((ask("/api/word", self.carol)["poems"], ask("/api/word", self.carol)["days"][0]["count"]), ([], 0))
         users_db.delete_poem(self.alice, secret)
         for n in range(21):
-            users_db.from_word(self.bob, users_db.add_poem(self.bob, f"P{n}", "x", True), before[0])
+            users_db.add_poem(self.bob, f"P{n}", "x", word=before[0])
         first = ask(f"/api/word/{before[0]}")
         rest = ask(f"/api/word/{before[0]}?before={first['poems'][-1]['id']}")
         self.assertEqual((len(first["poems"]), first["more"], [p["title"] for p in rest["poems"]], rest["more"]), (20, True, ["P0"], False))
@@ -2590,6 +2623,32 @@ class LookFurther(TinyMuseum, Base):
         self.assertIn(2, found)
         self.assertEqual(found, [w["id"] for w in server.elsewhere(1)])
         self.assertEqual((server.elsewhere(9), server.elsewhere(6), server.elsewhere(99)), ([], [], []))  # vague, alone, not there
+
+    def test_the_word_on_the_walls(self):
+        work = lambda n, title, star="False": {"Object ID": str(n), "Title": title, "Is Highlight": star}
+        self.build(work(1, "A stone lion, sitting"), work(2, "Stone head"), work(3, "The stone bridge", "True"), work(4, "Stone head"), work(5, "Stoneware jar"), work(6, "Lion"))
+        self.assertEqual([w["id"] for w in server.works_named("stone")], [3, 2, 1])
+        self.assertEqual(server.works_named("breath"), [])
+
+    def test_through_time(self):
+        self.assertEqual([server.century_number(y) for y in (-500, -401, -100, -1, 1, 100, 101, 1900, 1901)], [-5, -5, -1, -1, 1, 1, 2, 19, 20])
+        work = lambda n, y0, y1, star="True": {"Object ID": str(n), "Title": f"Work {n}", "Is Highlight": star, "Object Begin Date": str(y0), "Object End Date": str(y1)}
+        self.build(work(1, -320, -280), work(2, 1785, 1790), work(3, 1789, 1789, "False"), work(4, 1700, 1990), work(5, 1750, 1751), work(6, 1801, 1850, "False"))
+        found = server.centuries()
+        self.assertEqual([f["century"] for f in found], [-3, 18])
+        self.assertIn(found[1]["work"]["id"], (2, 5))
+        self.assertEqual(found, server.centuries())
+        ask = lambda path, uid=None: FakeRequest("/").get(server.urlparse(path), uid)
+        poem = users_db.add_poem(self.alice, "Then", "x", True, 3)
+        users_db.add_poem(self.alice, "Secret", "x", False, 3)
+        year = ask("/api/time/1789")
+        self.assertEqual(([w["id"] for w in year["works"]], year["count"], [p["id"] for p in year["poems"]]), ([2, 3], 2, [poem]))
+        users_db.block(self.bob, "alice", True)
+        self.assertEqual(ask("/api/time/1789", self.bob)["poems"], [])
+        self.assertEqual([w["id"] for w in ask("/api/time/-300")["works"]], [1])
+        self.assertEqual(ask("/api/time/3")["works"], [])
+        for wrong in ("0", "9999"):
+            self.assertRefused(404, ask, "/api/time/" + wrong)
 
 
 class Exhibitions(Base):

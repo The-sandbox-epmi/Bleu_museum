@@ -860,6 +860,7 @@ async function openWork(position, thumbnail) {
   const work = shown()[position];
   if (!work) return;
 
+  if (minuteTimer) stopSlideshow();
   current = position;
   // every work has an address: the link opens it, and Back (a phone's too) closes the viewer
   const hash = '#work/' + work.id;
@@ -1003,6 +1004,7 @@ function showText(work) {
   showHungIn(work);
   showElsewhere(work);
   showWorkComments(work);
+  showNote(work);
   $('met-link').href = 'https://www.metmuseum.org/art/collection/search/' + work.id;
 
   const facts = {
@@ -1283,6 +1285,16 @@ function artistLink(maker) {
 }
 
 // An artist's room: what they made, and what people here made of it
+const writtenAbout = (poems, title = t('Written about their works')) => sectionOf(title, cardWith(...poems.map(poem => {
+  const row = make('button', 'quiet row news-row');
+  const words = make('span', '', poem.title);
+  words.dir = 'auto';
+  words.append(make('span', 'soft', t`${kindName(poem)} by ${poem.display_name}`));
+  row.append(words);
+  row.onclick = () => showPoem(poem.id);
+  return row;
+})));
+
 async function showArtist(name) {
   const hash = '#artist/' + encodeURIComponent(name);
   const room = await fetchPage('/api/artist?name=' + encodeURIComponent(name), hash, () => showArtist(name), [t('No such artist here'), t('The museum has no work of theirs it can show.')]);
@@ -1320,15 +1332,7 @@ async function showArtist(name) {
     say();
   })] : []));
   page.append(head, loved, tools, wall);
-  if (room.poems.length) page.append(sectionOf(t('Written about their works'), cardWith(...room.poems.map(poem => {
-    const row = make('button', 'quiet row news-row');
-    const words = make('span', '', poem.title);
-    words.dir = 'auto';
-    words.append(make('span', 'soft', t`${kindName(poem)} by ${poem.display_name}`));
-    row.append(words);
-    row.onclick = () => showPoem(poem.id);
-    return row;
-  }))));
+  if (room.poems.length) page.append(writtenAbout(room.poems));
   if (room.things.length) {
     const list = make('ul', 'shelf');
     list.append(...room.things.map(thing => thingRow(thing)));
@@ -1643,7 +1647,48 @@ function nextSlideIn(time) {
   }, time);
 }
 
+// A minute with a work: nothing else on the screen, then your words
+let minuteTimer = null;
+$('look-minute').onclick = () => {
+  stopSlideshow();
+  hush();
+  stopSounds();
+  const lit = !isOn($('lights'));
+  const work = shown()[current];
+  setLights(true);
+  if (isZoomed()) resetZoom();
+  showLights([]);
+  endHunt();
+  $('viewer-layout').classList.add('slideshow', 'minute');
+  moveClose(() => $('viewer-layout').append($('close')));
+  $('minute').hidden = false;
+  $('minute-stop').focus({ preventScroll: true });
+  minuteTimer = setTimeout(() => {
+    stopSlideshow();
+    toast(t('A minute went by. What did you see?'), work.isPicture ? null : { label: t('Say it'), run: () => {
+      if (shown()[current] !== work || !$('viewer').open) return;
+      const box = $('work-comments').querySelector('.comment-form:not(.small) textarea') || $('work-title');
+      box.scrollIntoView({ block: 'center' });
+      box.focus({ preventScroll: true });
+    } });
+  }, 60000);
+  endMinute = () => {
+    clearTimeout(minuteTimer);
+    minuteTimer = null;
+    endMinute = () => {};
+    const focused = $('minute').contains(document.activeElement);
+    $('minute').hidden = true;
+    $('viewer-layout').classList.remove('minute');
+    setLights(!lit);
+    if (focused) setTimeout(() => $('look-minute').focus({ preventScroll: true }));  // once it's back on the screen
+  };
+  keepScreenOn();
+};
+let endMinute = () => {};
+$('minute-stop').onclick = () => stopSlideshow();
+
 function stopSlideshow() {
+  endMinute();
   clearTimeout(slideTimer);
   slideTimer = null;
   stopTelling();
@@ -1688,7 +1733,7 @@ for (const event of ['pointermove', 'pointerdown', 'keydown']) $('viewer').addEv
 let wakeLock = null;
 async function keepScreenOn() {
   wakeLock = await navigator.wakeLock?.request('screen').catch(() => null) ?? null;
-  if (!slideTimer) wakeLock?.release().catch(() => {});  // stopped while we were asking
+  if (!slideTimer && !minuteTimer) wakeLock?.release().catch(() => {});  // stopped while we were asking
 }
 // the browser drops the lock when you switch tabs: take it again when you come back
 document.addEventListener('visibilitychange', () => {
@@ -1805,6 +1850,7 @@ $('next').onclick = () => goTo(1);
 $('close').onclick = closeViewer;
 $('viewer').oncancel = event => {  // Esc
   event.preventDefault();
+  if (minuteTimer) return stopSlideshow();
   if (hunting) return showSpot(null);  // gives up the hunt, without an answer
   if (spotMoved) return spotMoved();  // you were placing a spot: only that ends
   closeViewer();
@@ -1824,6 +1870,7 @@ $('viewer').onclose = () => {
     // Back, not one more entry: else every work you opened leaves a Back press that does nothing
     if (history.state?.inside && !stayHere) history.go(-(history.state.steps || 1));
     else history.replaceState(null, '', location.pathname + location.search);
+    if (!location.hash && !stayHere && $('account').open) $('account').close();  // opened from a link: no page left under it
   }
   stayHere = false;
   stopSlideshow();
@@ -2249,6 +2296,9 @@ async function refreshMe() {
   const game = kept('guess');
   if (me && game?.by === '') keep('guess', { ...game, by: me.username });  // played before you logged in: yours, not the next person's
   for (const [key, { by }] of halfSaid) if (me && by && by !== me.username) halfSaid.delete(key);  // not for the next account
+  if (me && [kept('notes'), notesHere].some(all => all && all.owner !== me.username)) forgetNotes();
+  if (other && $('viewer').open && shown()[current]) showNote(shown()[current]);
+  else sendNotes();
   if (other && /^(foryou|following)$/.test($('sort').value)) newSearch();  // these walls are someone's: not the next person's
   const button = $('account-button');
   button.replaceChildren();
@@ -2307,8 +2357,12 @@ function route(back = false) {
   else if (location.hash === '#sent') showSent();
   else if (location.hash === '#awake') showAwake();
   else if (location.hash === '#guess') showGuess();
+  else if (/^#pair\/\d{1,9}$/.test(location.hash)) showChoosing(Number(location.hash.slice(6)));
+  else if (/^#pair\/\d{1,9}\/\d{1,9}$/.test(location.hash)) showPair(...location.hash.slice(6).split('/').map(Number));
+  else if (/^#time(\/-?[1-9]\d{0,3})?$/.test(location.hash)) showTime(Number(location.hash.slice(6)) || 0);
+  else if (location.hash === '#notebook') showNotebook();
   else if (/^#word(\/\d{4}-\d\d-\d\d)?$/.test(location.hash)) showWord(location.hash.slice(6));
-  else if (/^#word-poem\/\d{4}-\d\d-\d\d$/.test(location.hash)) showWordWriting(location.hash.slice(11));
+  else if (/^#word-poem\/\d{4}-\d\d-\d\d(\/\d{1,9})?$/.test(location.hash)) showWordWriting(location.hash.slice(11));
   else if (location.hash === '#card') showCard();
   else if (/^#year\/20\d\d$/.test(location.hash)) showYear(Number(location.hash.slice(6)));
   else if (location.hash === '#settings') me ? showSettings() : showLogin(showSettings);  // log in, then on to Settings
@@ -2712,7 +2766,7 @@ async function showProfile(username) {
     if (profile.meet?.length) parts.push(sectionOf(t('People to discover'), peopleToMeet(profile.meet, again)));
   }
   if (profile.mine && profile.recent?.length) parts.push(sectionOf(t('Recently opened'), recentCard(profile.recent)));
-  if (profile.mine && !winter) parts.push(cardWith(cardRow(), yearRow(profile)));
+  if (profile.mine && !winter) parts.push(cardWith(cardRow(), notebookRow(), yearRow(profile)));
   if (profile.mine && profile.taste?.length) parts.push(sectionOf(t('Your taste'), tasteCard(profile.taste)));
   if (me && !profile.mine) {
     const foot = make('div', 'profile-foot');
@@ -2934,7 +2988,7 @@ function memorySection({ memories = [], joined }, withYear) {
     row.onclick = () => memory.poem_id ? showPoem(memory.poem_id) : memory.art ? openLinkedWork(memory.art_id) : document.getElementById('part-shelf')?.scrollIntoView();
     return row;
   }));
-  if (withYear) card.append(cardRow(), yearRow({ joined }));
+  if (withYear) card.append(cardRow(), notebookRow(), yearRow({ joined }));
   return sectionOf(memories.length ? t('On this day') : t('Looking back'), card);
 }
 function yearRow({ joined }) {
@@ -3791,7 +3845,7 @@ const FIRST_LINES = {
 };
 
 function poemForm(poem, buttonText, done, cancel) {
-  const about = poem?.id ? 'poem' + poem.id : poem?.art?.id || (poem?.kind === 'story' ? 'story' : 'profile');
+  const about = poem?.id ? 'poem' + poem.id : poem?.draft || poem?.art?.id || (poem?.kind === 'story' ? 'story' : 'profile');
   const owner = me.username;  // your session may end while you write
   const draft = draftsOf(owner)[about];
   const title = field(t('Title'), 'text', poem?.title);
@@ -3844,7 +3898,7 @@ function poemForm(poem, buttonText, done, cancel) {
   guide();
   let art = draft?.art === undefined ? poem?.art : draft.art;
   const form = makeForm('', [kind, title, body, isPublic], buttonText, async () => {
-    const fields = { title: title.input.value.trim(), body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art_id: art?.id };
+    const fields = { title: title.input.value.trim(), body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art_id: art?.id, word: poem?.word?.day ?? poem?.word };
     const { id } = await post(poem?.id ? `/api/poems/${poem.id}/edit` : '/api/poems', fields);
     keepDraft(owner, about, null);
     done({ ...poem, ...fields, id: poem?.id || id, art });  // ...poem: its likes
@@ -3940,7 +3994,8 @@ function aboutWork(art) {
   const button = make('button', 'quiet about-work');
   const image = make('img');
   image.alt = '';
-  getImages({ id: art.id }).then(images => { image.src = images.small || images.large; }).catch(() => {});
+  image.ask = () => getImages({ id: art.id }).then(images => { image.src = images.small || images.large; }).catch(() => {});
+  nearby.observe(image);
   image.onerror = () => image.remove();
   button.append(image, make('span', '', art.title));
   button.setAttribute('aria-label', t('See the work: ') + art.title);
@@ -4059,6 +4114,7 @@ function soundPlayer({ title, file, seconds }) {
   let patience = 4;      // how many before asking why. Twice as many after each new try: a slow line gets its time
   let turn = 0;          // a new try: what the server says about the one before doesn't count any more
   const play = () => {
+    turn++;  // what the server says about the last stop comes too late
     if (sound.error) reset();
     load();
     sound.play().catch(problem => ['AbortError', 'NotAllowedError'].includes(problem.name) ? show() : broken());  // Abort: you pressed pause at once
@@ -4489,6 +4545,387 @@ async function onToWork(id) {
   history.pushState(inside ? { inside, steps: steps + 1 } : {}, '', '#work/' + id);
   await openLinkedWork(id);
   $('work-title').focus();
+}
+
+// --- a note about a work, for yourself: under it, and all of them on #notebook ---
+// What you typed waits on this device until the server has it: a cut line, another work or a closed tab lose nothing.
+// { owner, notes: { work: { text, was: what the server had when you began } } }
+let notesHere = null;  // the same, when the browser blocks its storage
+let notesBlocked = false;
+let noteTimer, noteOnScreen = null, sendingNotes = null;
+function notesWaiting() {
+  const all = notesBlocked ? notesHere : kept('notes');
+  return me && all?.owner === me.username ? all.notes : {};
+}
+function noteWaits(id, note) {
+  const notes = notesWaiting();
+  if (note) notes[id] = note;
+  else delete notes[id];
+  notesHere = { owner: me.username, notes };
+  if (!notesBlocked) keep('notes', notesHere);
+  if (note && notesWaiting()[id]?.text !== note.text) notesBlocked = true;  // blocked or full
+}
+function forgetNotes() {  // the next person here can't read them
+  notesHere = noteOnScreen = null;
+  clearTimeout(noteTimer);
+  keep('notes', null);
+}
+
+// one at a time, always the last text, and only for the person who typed it
+function sendNotes() {
+  return sendingNotes ||= sendAllNotes().finally(() => { sendingNotes = null; });
+}
+async function sendAllNotes() {
+  clearTimeout(noteTimer);
+  const refused = new Set();
+  const owner = me?.username;
+  for (;;) {
+    const next = Object.entries(notesWaiting()).find(([id]) => !refused.has(id));
+    if (!next) return;
+    const [id, { text, was }] = next;
+    const here = () => noteOnScreen?.id === Number(id) ? noteOnScreen : null;
+    const { body, problem } = await post('/api/notes', { art_id: Number(id), text, was }).catch(problem => ({ problem }));
+    if (me?.username !== owner) return;
+    const last = notesWaiting()[id];  // you typed on meanwhile
+    if (!problem) {
+      noteWaits(id, last && last.text !== text ? { text: last.text, was: body } : null);
+      if (here()) {
+        here().was = body;
+        here().said.textContent = last && last.text !== text ? '' : body ? t('Saved') : '';
+      }
+      continue;
+    }
+    if (problem.message === LOGGED_OUT) return;  // it's said already; they go when you're back
+    const theirs = problem.answer?.now;
+    if (theirs === undefined) {
+      if (here()) here().said.textContent = t('Not saved yet: kept on this device.') + ' ' + problem.message;
+      else toast(t('Your note isn’t saved yet: it’s kept on this device'));
+      if (!problem.answer) {  // the line is cut
+        noteTimer = setTimeout(sendNotes, 10000);
+        return;
+      }
+      refused.add(id);
+      continue;
+    }
+    // it changed in another tab or on another device: both texts stay
+    const mine = last?.text ?? text;
+    const both = theirs.includes(mine) ? theirs : mine.includes(theirs) ? mine : theirs + '\n\n' + mine;
+    noteWaits(id, { text: both, was: theirs });
+    if (here()) here().input.value = both;
+    toast(t('This note changed somewhere else too: both texts are here'));
+  }
+}
+
+function showNote(work) {
+  sendNotes();
+  noteOnScreen = null;
+  const box = $('work-note');
+  box.hidden = true;
+  box.replaceChildren();
+  $('take-note').hidden = !me;
+  if (!me || work.isPicture) return;
+  const { label, input } = field(t('Your note. Only you can read it'), 'textarea');
+  const said = make('p', 'soft');
+  said.role = 'status';
+  input.maxLength = 2000;
+  input.rows = 3;
+  input.dir = 'auto';
+  const here = noteOnScreen = { id: work.id, input, said, was: '' };
+  input.oninput = () => {
+    noteWaits(work.id, { text: input.value, was: notesWaiting()[work.id]?.was ?? here.was });
+    said.textContent = '';
+    clearTimeout(noteTimer);
+    noteTimer = setTimeout(sendNotes, 700);
+  };
+  input.onblur = sendNotes;
+  box.append(label, said);
+  const show = () => {
+    box.hidden = false;
+    $('take-note').hidden = true;
+  };
+  const load = async () => {
+    const waiting = notesWaiting()[work.id];
+    const body = waiting ? waiting.text : (await getJSON(`/api/work/${work.id}/note`)).body;
+    here.was = waiting ? waiting.was : body;
+    input.value = body;
+    if (body && noteOnScreen === here) show();
+  };
+  let coming = load();
+  coming.catch(() => {});
+  $('take-note').onclick = async () => {
+    try {
+      await coming.catch(() => coming = load());
+    } catch {
+      coming.catch(() => {});
+      return toast(SERVER_DOWN);  // you may have one: never write over it
+    }
+    if (noteOnScreen !== here) return;
+    show();
+    input.focus();
+  };
+}
+$('viewer').addEventListener('close', () => {
+  noteOnScreen = null;
+  sendNotes();
+});
+addEventListener('pagehide', () => sendNotes());
+addEventListener('online', () => sendNotes());
+
+// on paper, once the pictures on their way have come (8 seconds at most)
+function printButton(page, prepare = () => {}) {
+  const print = make('button', '', t('Print'));
+  print.onclick = async () => {
+    prepare();
+    print.disabled = true;
+    const until = Date.now() + 8000;
+    while (Date.now() < until && [...page.querySelectorAll('img')].some(image => !image.src || !image.complete)) await new Promise(done => setTimeout(done, 100));
+    print.disabled = false;
+    if (page.isConnected) window.print();
+  };
+  return print;
+}
+
+function notebookRow() {
+  const row = make('button', 'quiet row', t('Your notebook'));
+  row.onclick = showNotebook;
+  return row;
+}
+
+async function showNotebook() {
+  if (!me) return showLogin(showNotebook);
+  leavePage();
+  const mine = pageNumber;
+  if (Object.keys(notesWaiting()).length) await sendNotes();
+  if (mine !== pageNumber) return;  // you went elsewhere
+  const notes = await fetchPage('/api/notes', '#notebook', showNotebook, []);
+  if (!notes) return;
+  const list = make('div', 'notes');
+  const cards = notes.map(({ art_id, body, changed, art }) => {
+    const card = make('article', 'a-note');
+    const words = make('p', '', body);
+    words.dir = 'auto';
+    const write = make('button', 'quiet', t('Make a poem of it'));
+    write.onclick = async () => {
+      await showWriting(art_id, '', { body, public: false });
+      const form = $('account-body').querySelector('.poem-form');
+      const box = form?.querySelector('textarea');
+      if (!box || box.value.includes(body)) return;
+      const add = make('button', 'quiet', t('Add your note to it'));
+      add.type = 'button';
+      add.onclick = () => {
+        box.value = (box.value + '\n\n' + body).trim();
+        form.querySelector('.check input').checked = false;  // it was for you only
+        box.oninput();
+        was.remove();
+        box.focus();
+      };
+      const was = make('p', 'soft', t('You had begun this poem about the same work.') + ' ');
+      was.append(add);
+      form.before(was);
+    };
+    const foot = make('p', 'soft');
+    foot.append(fromSqlite(changed).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric' }), ' ', ...(art ? [write] : []));
+    card.append(...(art ? [aboutWork(art)] : []), words, foot);
+    card.words = plainText(`${art?.title || ''} ${body}`);
+    return card;
+  });
+  const none = make('p', 'soft');
+  none.role = 'status';
+  const search = field(t('Search in your notes'), 'search');
+  search.input.oninput = () => {
+    const words = plainText(search.input.value).split(/\s+/);
+    for (const card of cards) card.hidden = !words.every(word => card.words.includes(word));
+    none.textContent = cards.every(card => card.hidden) ? t('No note with these words') : '';
+  };
+  list.append(...cards);
+  const empty = make('p', 'soft', t('Nothing yet. Open a work and press “A note for yourself”.'));
+  const tools = make('div', 'poem-tools');
+  tools.classList.add('middle');
+  if (notes.length && window.print) tools.append(printButton(list, () => list.querySelectorAll('img').forEach(image => image.ask())));
+  showPage('#notebook', t('Your notebook'), make('h2', '', t('Your notebook')), make('p', 'soft', t('Only you see this page.')), tools, ...(notes.length > 3 ? [search.label] : []), none, notes.length ? list : empty);
+}
+const plainText = text => text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+
+// --- two works side by side: #pair/1 to choose the second one, then #pair/1/2 ---
+$('side-by-side').onclick = () => leaveViewer('#pair/' + shown()[current].id);
+
+// a picture is asked for when it comes near the screen: a page of 40 doesn't ask the Met for 40
+const nearby = new IntersectionObserver(entries => entries.forEach(({ isIntersecting, target }) => {
+  if (!isIntersecting) return;
+  nearby.unobserve(target);
+  target.ask();
+}), { root: $('account'), rootMargin: '400px 0px' });
+
+// --- through time: #time, and a year: #time/1789 or #time/-300 ---
+$('see-time').onclick = () => showTime();
+const ROMAN = ['', 'I', 'II', 'III', 'IV', 'V', 'VI', 'VII', 'VIII', 'IX'];
+function centuryName(century) {
+  const n = Math.abs(century);
+  if (language === 'fr') return 'X'.repeat(n / 10) + ROMAN[n % 10] + (n === 1 ? 'er' : 'e') + ' siècle' + (century < 0 ? ' av. J.-C.' : '');
+  const end = n % 100 > 10 && n % 100 < 14 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th';
+  return n + end + ' century' + (century < 0 ? ' BCE' : '');
+}
+const yearName = year => year > 0 ? String(year) : t`${-year} BCE`;
+
+function yearForm(year) {
+  const box = field(t('A year'), 'text', year ? yearName(year) : '');
+  box.input.placeholder = t('1789, or 300 BCE');
+  box.input.maxLength = 20;
+  const form = makeForm('', [box], t('See what was made then'), async () => {
+    const words = box.input.value;
+    const number = Number(words.match(/\d+/)?.[0]);
+    const asked = /-\s*\d|\bb\.?c|\bav/i.test(words) ? -number : number;
+    if (!number || asked > new Date().getFullYear() || number > 9999) throw new Error(t('Type a year, like 1789 or 300 BCE'));
+    form.remove();
+    showTime(asked);
+  });
+  form.classList.add('year-form');
+  return form;
+}
+
+async function showTime(year = 0) {
+  const hash = '#time' + (year ? '/' + year : '');
+  const found = await fetchPage('/api/time' + (year ? '/' + year : ''), hash, () => showTime(year), [t('No such year'), t('Type a year, like 1789 or 300 BCE')]);
+  if (!found) return;
+  const page = make('article', 'through-time');
+  if (!year) {
+    const walk = make('button', '', t('Walk through it'));
+    walk.prepend(iconOf('play'));
+    const all = found.map(({ century, work }) => ({ ...work, line: centuryName(century) }));
+    walk.onclick = () => {
+      viewing = all;
+      openWork(0);
+      startSlideshow();
+    };
+    const tools = make('div', 'poem-tools');
+    tools.append(walk);
+    const list = make('ol', 'ages');
+    list.append(...found.map(({ century, work }, i) => {
+      const age = make('li');
+      age.append(make('h3', '', centuryName(century)), workCard(work, [...new Set([makerOf(work), dateText(work.date)])].filter(Boolean).join(', '), () => {
+        viewing = all;
+        openWork(i);
+      }));
+      return age;
+    }));
+    page.append(make('h2', '', t('Through time')), make('p', 'soft', t('A masterpiece for each century. Others tomorrow.')), tools, yearForm(), list);
+    return showPage(hash, t('Through time'), page);
+  }
+  const cards = make('div', 'work-cards');
+  cards.append(...found.works.map((work, i) => workCard(work, [...new Set([makerOf(work), dateText(work.date)])].filter(Boolean).join(', '), () => {
+    viewing = found.works;
+    openWork(i);
+  })));
+  const around = make('div', 'poem-tools');
+  for (const other of [year - 1 || -1, year + 1 || 1]) {
+    if (other > new Date().getFullYear() || other < -9999) continue;
+    const go = make('button', 'quiet', yearName(other));
+    go.onclick = () => showTime(other);
+    around.append(go);
+  }
+  const back = make('button', 'quiet back', t('Through time'));
+  back.prepend(iconOf('previous'));
+  back.onclick = () => showTime();
+  page.append(make('h2', '', yearName(year)), make('p', 'soft', found.count ? t`Made that year, or around it: ${plural(found.count, 'work')}` : t('Nothing here was surely made that year.')), around, cards, ...(found.poems.length ? [writtenAbout(found.poems, t('Written about these works'))] : []), yearForm(year));
+  showPage(hash, yearName(year), back, page);
+}
+
+// a work to press: its picture, its title, and a line under it
+function workCard(work, under, onclick) {
+  const card = make('button', 'quiet work-card');
+  const image = make('img');
+  image.alt = '';
+  image.onerror = () => image.remove();
+  image.ask = () => getImages(work).then(({ small, large }) => { small || large ? image.src = small || large : image.remove(); }).catch(() => image.remove());
+  nearby.observe(image);
+  const title = make('b', '', work.title);
+  title.dir = 'auto';
+  card.append(image, title, make('span', 'soft', under));
+  card.onclick = onclick;
+  return card;
+}
+
+async function showChoosing(id) {
+  const hash = '#pair/' + id;
+  const first = await fetchPage('/api/work/' + id, hash, () => showChoosing(id), [t('That work isn’t here'), '']);
+  if (!first) return;
+  const cards = make('div', 'work-cards');
+  const why = make('p', 'soft');
+  why.role = 'status';
+  const fill = (works, text) => {
+    why.textContent = text;
+    cards.replaceChildren(...works.filter(work => work.id !== id && !work.isPicture).slice(0, 12).map(work =>
+      workCard(work, [makerOf(work), dateText(work.date)].filter(Boolean).join(', '), () => {
+        history.replaceState(history.state, '', `#pair/${id}/${work.id}`);  // Back goes to the work, not to the choice
+        showPair(id, work.id);
+      })));
+  };
+  const search = field(t('Search for the other work'), 'search');
+  search.input.placeholder = $('search').placeholder;
+  let asked = 0, typing;
+  const first4 = getJSON(`/api/work/${id}/elsewhere`).catch(() => []);
+  const look = async () => {
+    const mine = ++asked;
+    const q = search.input.value.trim();
+    if (q.length < 2) {
+      const near = await first4;
+      if (mine === asked) fill(near, near.length ? t('At the same time, elsewhere') : '');
+      return;
+    }
+    const found = await getJSON('/api/search?' + new URLSearchParams({ q, sort: 'best' })).catch(() => null);
+    if (mine !== asked) return;
+    fill(found?.items || [], !found ? SERVER_DOWN : found.items.length ? '' : t('No work with these words'));
+  };
+  search.input.oninput = () => {
+    clearTimeout(typing);
+    typing = setTimeout(look, TYPING_PAUSE);
+  };
+  look();
+  showPage(hash, t('Side by side'), make('h2', '', t('Side by side')), aboutWork(first), search.label, why, cards);
+  search.input.focus({ preventScroll: true });
+}
+
+async function showPair(one, other) {
+  const hash = `#pair/${one}/${other}`;
+  const pair = await fetchPage('/api/pair/' + one + '/' + other, hash, () => showPair(one, other), [t('That work isn’t here'), '']);
+  if (!pair) return;
+  const two = make('div', 'two-works');
+  const result = make('p', 'soft');
+  result.role = 'status';
+  const say = () => {
+    const all = pair.counts && pair.counts[0] + pair.counts[1];
+    const shares = pair.works.map((work, i) => all ? `${Math.round(pair.counts[i] / all * 100)}%` : '');
+    buttons.forEach((button, i) => {
+      button.ariaPressed = String(pair.mine === pair.works[i].id);
+      button.lastChild.textContent = shares[i];
+    });
+    result.textContent = !pair.mine ? t('Choose one, and see what the others prefer.') : all === 1 ? t('You are the first to choose.') : t`${all} people chose`;
+    if (all > 1) result.append(make('span', 'sr-only', '. ' + pair.works.map((work, i) => `${short(work.title)}: ${shares[i]}`).join('. ')));
+  };
+  const buttons = pair.works.map(work => {
+    const prefer = make('button', 'prefer');
+    prefer.append(make('span', '', t('I prefer this one')), make('b'));
+    prefer.setAttribute('aria-label', t`I prefer “${short(work.title)}”`);
+    prefer.onclick = async () => {
+      if (!me) return showLogin(() => showPair(one, other), t('To say which one you prefer'));
+      buttons.forEach(button => { button.disabled = true; });
+      const now = await post('/api' + hash.slice(1).replace('pair', '/pair'), { art_id: pair.mine === work.id ? null : work.id }).catch(problem => toast(problem.message));
+      if (now) Object.assign(pair, now);
+      buttons.forEach(button => { button.disabled = false; });
+      say();
+      prefer.focus({ preventScroll: true });
+    };
+    const side = make('article', 'one-work');
+    side.append(workCard(work, [...new Set([makerOf(work), dateText(work.date), t(work.department)])].filter(Boolean).join(' · '), () => openLinkedWork(work.id)), prefer);
+    two.append(side);
+    return prefer;
+  });
+  say();
+  const tools = make('div', 'poem-tools');
+  const change = make('button', 'quiet', t('Another work'));
+  change.onclick = () => showChoosing(one);
+  tools.append(shareButton(location.origin + '/' + hash), change);
+  showPage(hash, t('Side by side'), make('h2', '', t('Side by side')), two, result, tools);
 }
 
 // What others made in the same years, in other rooms of the museum
@@ -5296,16 +5733,7 @@ async function showBooklet(id) {
   const tools = make('div', 'poem-tools');
   if (reads.length && (window.speechSynthesis || reads.some(({ sound }) => sound))) tools.append(hear);
   if (booklet.poems.some(poem => poem.public)) tools.append(shareButton(location.origin + '/#booklet/' + id));
-  const print = make('button', '', t('Print'));
-  print.onclick = async () => {
-    drawAll();
-    print.disabled = true;
-    const until = Date.now() + 8000;  // the pictures on their way; not for ever
-    while (Date.now() < until && [...book.querySelectorAll('img')].some(image => !image.src || !image.complete)) await new Promise(done => setTimeout(done, 100));
-    print.disabled = false;
-    if (book.isConnected) window.print();
-  };
-  if (window.print) tools.append(print);
+  if (window.print) tools.append(printButton(book, drawAll));
   if (booklet.mine) {
     const edit = make('button', 'quiet', t('Edit'));
     edit.onclick = async () => {
@@ -5376,6 +5804,8 @@ function poemSection(profile) {
     const row = make('button', 'quiet row draft', t`Finish “${short(name)}”`);
     row.append(make('span', 'soft', edited ? t('Changes not saved') : t('Draft, only on this device')));
     row.onclick = async () => {
+      if (about.startsWith('word')) return showWordWriting(about.slice(4));
+      if (about.startsWith('reply')) return showReplying(Number(about.slice(5)));
       if (about === 'profile') section.querySelector('.add:not(.new-story)')?.click();  // none: that form is open already
       else if (about === 'story') section.querySelector('.new-story')?.click();
       else if (!edited) {
@@ -6156,7 +6586,7 @@ async function showWord(day = '') {
   const today = found.days[0].day;
   const word = found.word[language] || found.word.en;
   const page = make('article', 'word-page');
-  const top = make('header', 'word-top');
+  const top = make('div', 'word-top');  // not a <header>: the site's stays on top
   top.append(make('p', 'soft', found.day === today ? t`The word of the day, ${dayName(found.day)}` : dayName(found.day, { weekday: 'long', year: 'numeric' })), make('h2', '', word));
   const open = found.days.some(other => other.day === found.day);  // older: to read only
   if (open) {
@@ -6171,9 +6601,9 @@ async function showWord(day = '') {
     list.append(...poems.map(poem => {
       const card = make('article', 'word-poem');
       const title = make('button', 'quiet', poem.title);
-      title.dir = 'auto';
       title.onclick = () => showPoem(poem.id);
       const name = make('h3');
+      name.dir = 'auto';
       name.append(title);
       const by = make('p', 'soft', kindName(poem) + t(' by '));
       by.append(nameLink(poem.username, poem.display_name));
@@ -6195,11 +6625,29 @@ async function showWord(day = '') {
   add(found);
   if (!found.poems.length) list.append(make('p', 'soft', open ? t('Nobody has written from it yet. Yours would be the first.') : t('Nobody wrote from it.')));
   page.append(sectionOf(t('What people made of it'), list));
+  if (found.works.length) {
+    const cards = make('div', 'work-cards');
+    cards.append(...found.works.map((work, i) => {
+      const one = make('div', 'one-named');
+      one.append(workCard(work, [makerOf(work), dateText(work.date)].filter(Boolean).join(', '), () => {
+        viewing = found.works;
+        openWork(i);
+      }));
+      if (open) {
+        const write = make('button', 'quiet', t('Write about it'));
+        write.setAttribute('aria-label', t`Write about “${work.title}”`);
+        write.onclick = () => showWordWriting(found.day + '/' + work.id);
+        one.append(write);
+      }
+      return one;
+    }));
+    page.append(sectionOf(t('On the walls'), cards));
+  }
 
   const before = found.days.filter(other => other.day !== found.day);
   const rowOf = ({ day: date, word: its, count }) => {
     const row = make('button', 'quiet row fact');
-    row.append(make('b', '', its[language] || its.en), make('span', 'soft', dayName(date) + (count ? ' · ' + plural(count, 'poem') : '')));
+    row.append(make('b', '', its[language] || its.en), ' ', make('span', 'soft', dayName(date) + (count ? ' · ' + plural(count, 'poem') : '')));
     row.onclick = () => showWord(date === today ? '' : date);
     return row;
   };
@@ -6215,16 +6663,16 @@ async function showWord(day = '') {
   showPage(hash, t`The word “${word}”`, page);
 }
 
-async function showWordWriting(day) {
-  const hash = '#word-poem/' + day;
+async function showWordWriting(about) {  // a day, or a day and a work: "2027-01-01/123"
+  const hash = '#word-poem/' + about;
+  const [day, id] = about.split('/');
   await refreshMe().catch(() => {});
-  const found = await fetchPage('/api/word/' + day, hash, () => showWordWriting(day), [t('No word for that day'), t('There is a new one every day.')]);
+  const found = await fetchPage('/api/word/' + day, hash, () => showWordWriting(about), [t('No word for that day'), t('There is a new one every day.')]);
   if (!found) return;
   const word = found.word[language] || found.word.en;
-  if (!me) return showLogin(() => showWordWriting(day), t`To write from the word “${word}”`);
-  const form = poemForm({}, t('Add poem'), async saved => {
+  if (!me) return showLogin(() => showWordWriting(about), t`To write from the word “${word}”`);
+  const form = poemForm({ draft: 'word' + about, word: day, art: found.works.find(work => work.id === Number(id)) }, t('Add poem'), saved => {
     form.remove();  // saved: nothing for offerUnsaved()
-    await postOrToast(`/api/poems/${saved.id}/word`, { day });
     history.replaceState(history.state, '', '#poem/' + saved.id);
     showPoem(saved.id);
     toast(t('Added to your profile'));
@@ -6417,6 +6865,8 @@ async function showGuess() {
 // You are the first to say something about a masterpiece
 let justWoke = null;
 function wokeUp({ id, title }) {
+  // it comes late, by itself: never over a message with a way back (to what you typed, or Undo)
+  if (document.querySelector('.toast button')) return setTimeout(wokeUp, 1500, { id, title });
   toast(t`You woke up “${short(title)}”`, {
     label: t('See it'),
     run: () => {
@@ -6571,7 +7021,7 @@ async function showReplying(id) {
   const poem = await fetchPage('/api/poems/' + id, hash, () => showReplying(id), [t('This poem isn’t here'), t('It was deleted, or it’s private.')]);
   if (!poem) return;
   if (!me) return showLogin(() => showReplying(id), t`To answer the poem “${short(poem.title)}”`);
-  const form = poemForm({ art: poem.art }, t('Add poem'), async saved => {
+  const form = poemForm({ art: poem.art, draft: 'reply' + id }, t('Add poem'), async saved => {
     form.remove();  // saved: nothing for offerUnsaved()
     const linked = await postOrToast(`/api/poems/${saved.id}/answer`, { poem: id });
     history.replaceState(history.state, '', '#poem/' + saved.id);
@@ -6786,11 +7236,14 @@ function hearBoth(poem, verses, page) {
   const both = make('button', 'listen');
   both.append(...$('listen').cloneNode(true).childNodes);
   both.lastChild.textContent = both.calm = t('Hear them both');
-  const coming = getJSON('/api/poems/' + poem.answers.id).catch(() => null);  // now: an iPhone only speaks right after your finger
+  const ask = () => getJSON('/api/poems/' + poem.answers.id).catch(() => null);
+  const coming = ask();  // now: an iPhone only speaks right after your finger
+  const left = () => !both.isConnected || !$('account').open;  // closed, the page keeps what's in it
   let first = null;
   both.onclick = async () => {
     if (speaking?.button === both) return hush();
-    const theirs = await coming;
+    const theirs = await coming || await ask();
+    if (left()) return;
     if (!theirs) return toast(SERVER_DOWN);
     if (!first) {
       first = make('article', 'poem-page first-voice');
@@ -6802,12 +7255,15 @@ function hearBoth(poem, verses, page) {
     }
     first.scrollIntoView({ block: 'center', behavior: calm.matches ? 'auto' : 'smooth' });
     listenToPoem(theirs, first.verses, both, () => {
-      if (!both.isConnected) return;
+      if (left()) return;
       verses.scrollIntoView({ block: 'center', behavior: calm.matches ? 'auto' : 'smooth' });
       listenToPoem(poem, verses, both, null, .8);
     });
   };
-  return both;
+  const [bar, inside] = [make('div', 'both-bar'), make('div')];  // the player goes after what the button is in
+  inside.append(both);
+  bar.append(inside);
+  return bar;
 }
 
 async function showPoem(id) {
@@ -6851,7 +7307,6 @@ async function showPoem(id) {
     listen.append(listenToPoem(poem, verses));
     verses.before(listen);
   } else if (window.speechSynthesis) tools.append(listenToPoem(poem, verses));
-  if (poem.answers && window.speechSynthesis) tools.append(hearBoth(poem, verses, page));
   if (poem.public) tools.append(shareButton(location.origin + '/#poem/' + id));
   if (!isStory(poem)) {
     const hang = make('button', '', t('Hang it'));
@@ -6930,18 +7385,18 @@ async function showPoem(id) {
   }
   const talk = make('section', 'poem-comments');
   if (poem.public) getJSON(`/api/poems/${id}/comments`).then(said => fillComments(talk, `/api/poems/${id}/comments`, said, t`To answer the poem “${short(poem.title)}”`)).catch(() => {});
-  showPage('#poem/' + id, poem.title, back, page, talk, ...(poem.newer || poem.older ? [otherPoems(poem)] : []));
+  showPage('#poem/' + id, poem.title, back, page, ...(poem.answers && window.speechSynthesis ? [hearBoth(poem, verses, page)] : []), talk, ...(poem.newer || poem.older ? [otherPoems(poem)] : []));
 }
 
 // "Write a poem about it", from the viewer
-async function showWriting(id, kind = '') {
+async function showWriting(id, kind = '', given = {}) {
   const hash = `#write/${id}${kind && '/' + kind}`;
   await refreshMe().catch(() => {});  // another tab may have changed the account: a draft is only for who wrote it
-  const work = await fetchPage('/api/work/' + id, hash, () => showWriting(id, kind),
+  const work = await fetchPage('/api/work/' + id, hash, () => showWriting(id, kind, given),
     [t('That work isn’t here'), t('So there is nothing to write about.')]);
   if (!work) return;
-  if (!me) return showLogin(() => showWriting(id, kind), kind === 'story' ? t`To write a story about “${short(work.title)}”` : t`To write a poem about “${short(work.title)}”`);
-  const form = poemForm({ kind: kind || undefined, art: { id: work.id, title: work.title } }, kind === 'story' ? t('Add') : t('Add poem'), saved => {
+  if (!me) return showLogin(() => showWriting(id, kind, given), kind === 'story' ? t`To write a story about “${short(work.title)}”` : t`To write a poem about “${short(work.title)}”`);
+  const form = poemForm({ kind: kind || undefined, art: { id: work.id, title: work.title }, ...given }, kind === 'story' ? t('Add') : t('Add poem'), saved => {
     form.remove();  // saved: nothing for offerUnsaved()
     history.replaceState(history.state, '', '#poem/' + saved.id);  // Back goes to the work, not to an empty form
     showPoem(saved.id);
@@ -7126,6 +7581,7 @@ function deleteAccountForm() {
     if (!confirm(t('Delete your account and everything in it: collections, pictures, poems, stories, songs, books and recordings? This cannot be undone.'))) return;
     await post('/api/account/delete', { password: password.input.value });
     halfSaid.clear();
+    forgetNotes();
     keep('drafts', null);
     await refreshMe();
     showLogin();
@@ -7378,8 +7834,10 @@ function logoutButton() {
   const button = make('button', 'quiet row', t('Log out'));
   button.onclick = async () => {
     try {
+      await sendNotes();
       await post('/api/logout');
       halfSaid.clear();
+      forgetNotes();
       keep('drafts', null);  // the next person here can't read them
       await refreshMe();
     } catch (problem) {
@@ -7392,8 +7850,10 @@ function logoutButton() {
   const everywhere = make('button', 'quiet row', t('Log out everywhere'));
   everywhere.onclick = async () => {
     if (!confirm(t('Log out on every device, this one too?'))) return;
+    await sendNotes();
     if (!await postOrToast('/api/logout/all')) return;
     halfSaid.clear();
+    forgetNotes();
     keep('drafts', null);
     await refreshMe();
     showLogin();
@@ -8304,7 +8764,7 @@ $('account-home').onclick = event => {
 
 // closing the tab or reloading with something half written, and no draft of it (only poems have one): the browser asks first
 addEventListener('beforeunload', event => {
-  if ($('account').open && unsavedBoxes().some(box => !isDraft(box)) || [...halfSaid.values()].some(({ text }) => text.trim())) event.preventDefault();
+  if ($('account').open && unsavedBoxes().some(box => !isDraft(box)) || [...halfSaid.values()].some(({ text }) => text.trim()) || notesBlocked && Object.keys(notesWaiting()).length) event.preventDefault();
 });
 
 // you left a page with text you typed and didn't save: a way back to it

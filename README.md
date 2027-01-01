@@ -68,6 +68,9 @@ Then share the `https://` address: old `http://` links stop answering. With a ce
 - **Shared collections:** invite people by username at the bottom of a collection. They save works in it and can take out their own; its pictures, name and order stay yours. Everyone sees how many fill it, only those in it see who. Someone who says no can be asked again after a month.
 - **The visit with your voices:** press Play on a collection, and what its people recorded about each work is played with it. The next work comes when the voice ends.
 - **The visit:** Play on a collection says when you come into one of its rooms. A booklet remembers your page, on your device only.
+- **Through time:** a masterpiece for each century, from the oldest to today, to walk through. Or type a year: what was made then, and the poems about it.
+- **Your notebook:** a note under any work, for you only. All of them on one page, to search, to print, or to make a poem of.
+- **Side by side:** two works on one page, and which one people prefer (how many, never who). **A minute with it:** only the work, in the dark, then your words.
 - **The word of the day:** one word for everyone, in French and English. Write a poem from it, and read what the others made of it.
 - **Booklets:** gather your poems in a little book, read it page by page, hear it, print it.
 - **Your museum card:** the rooms you visited, the ones you never did, and stamps to show on your profile.

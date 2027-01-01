@@ -121,6 +121,14 @@ NOT_SHOWN = {'Nobody reported that', "Nothing removed: that number is someone el
     "Choose a folder outside the project: git could publish this one", "users.db is damaged: the backups before are kept"}
 
 
+class Names(unittest.TestCase):
+    def test_no_two_functions_with_one_name(self):
+        """The second one silently takes the place of the first."""
+        for file, start in (("server.py", r"^def (\w+)"), ("users_db.py", r"^def (\w+)"), ("actions/app.js", r"^(?:async )?function (\w+)")):
+            names = re.findall(start, (Path(__file__).parent.parent / file).read_text(), re.M)
+            self.assertEqual({name for name in names if names.count(name) > 1}, set(), file)
+
+
 class French(unittest.TestCase):
     def test_every_sentence_has_its_french(self):
         read = lambda name: (server.build_db.ROOT / name).read_text(encoding="utf-8")

@@ -96,7 +96,11 @@ async function badLines() {
     said.length = 0;
     await go('good');
     button.click();
-    await until(`one press, and it goes on from there, line ${line}`, () => !sound.paused && sound.currentTime > 150.3);
+    const went = [];
+    for (const event of ['play', 'playing', 'pause', 'waiting', 'stalled', 'error', 'emptied', 'loadedmetadata', 'seeked', 'canplay']) sound.addEventListener(event, () => went.push(event));
+    await until(`one press, and it goes on from there, line ${line}`, () => !sound.paused && sound.currentTime > 150.3).catch(problem => {
+      throw new Error(`${problem.message} ${JSON.stringify({ went, paused: sound.paused, at: sound.currentTime, ready: sound.readyState, network: sound.networkState, error: sound.error?.code })}`);
+    });
     check(`from there: ${sound.currentTime}`, sound.currentTime < 155);
     sound.pause();
   };
@@ -1140,7 +1144,7 @@ async function play() {
     $('account-close').click();
     await until('out of the room', () => !$('account').open);
     if ($('viewer').open) closeViewer();
-    await until('the wall again', () => !$('viewer').open && !$('account').open);
+    await until('the wall again', () => !$('viewer').open && !$('account').open && location.hash === '');
     showDetail({ art_id: works[0].id, work: works[0], spot: [300, 600], text: 'There', display_name: visit, comment: 0, first: 0 });
     $('see-detail').click();
     await until('the hunt', () => !$('hunt').hidden && document.activeElement === $('spot'));
@@ -1404,6 +1408,184 @@ async function play() {
     await showPoem(pond);
     check('gone with the recordings', !$('account-body').querySelector('.reading'));
   }
+  {  // "You woke up…" comes late: it waits for a message with a button
+    toast('Gone', { label: 'Undo', run() {} });
+    wokeUp({ id: 1, title: 'X' });
+    check('Undo stays', document.querySelector('.toast').textContent === 'GoneUndo');
+    document.querySelector('.toast').remove();
+    await until('then it says it', () => document.querySelector('.toast')?.textContent.startsWith('You woke up “X”'));
+  }
+
+  // a poem from the word of the day, about a work that has it in its title
+  {
+    const body = $('account-body');
+    const real = getJSON;
+    const today = (await getJSON('/api/word')).day;
+    getJSON = async (url, ...rest) => {
+      const found = await real(url, ...rest);
+      return url.startsWith('/api/word/') ? { ...found, works: [{ id: 1, title: 'The stone' }] } : found;
+    };
+    try {
+      await showWord(today);
+      await until('the work of the word', () => body.querySelector('.one-named > .quiet:last-child'));
+      body.querySelector('.one-named > .quiet:last-child').click();
+      await until('a poem with both', () => location.hash === `#word-poem/${today}/1` && body.querySelector('.poem-form')?.textContent.includes('The stone'));
+    } finally {
+      getJSON = real;
+    }
+    body.querySelector('.poem-form').remove();
+    await showProfile(me.username);
+  }
+
+  // through time: a century, and a year before our era
+  {
+    const body = $('account-body');
+    check('centuries have names', [-5, -1, 1, 2, 3, 11, 21].map(centuryName).join() === '5th century BCE,1st century BCE,1st century,2nd century,3rd century,11th century,21st century');
+    await showTime();
+    await until('the centuries', () => body.querySelector('.through-time .year-form'));
+    const form = body.querySelector('.year-form');
+    form.querySelector('input').value = 'soon';
+    form.requestSubmit();
+    await until('not a year', () => form.textContent.includes('Type a year'));
+    form.querySelector('input').value = '300 av. J.-C.';
+    form.requestSubmit();
+    await until('the year', () => location.hash === '#time/-300' && body.querySelector('h2').textContent === '300 BCE');
+    await showProfile(me.username);
+  }
+
+  // a note for yourself: it saves itself, and it's in your notebook
+  {
+    const body = $('account-body');
+    $('account').close();
+    await until('the wall, before the note', () => !$('account').open && location.hash === '');
+    await openLinkedWork(1);
+    await until('no note yet', () => !$('take-note').hidden);
+    $('take-note').click();
+    await until('a place to write', () => document.activeElement.matches('#work-note textarea'));
+    document.activeElement.value = 'The éléphant waits';
+    document.activeElement.dispatchEvent(new Event('input'));
+    closeViewer();  // before it saved itself
+    await until('closed after the note', () => !$('viewer').open && location.hash === '');
+    await until('the note is kept', async () => (await getJSON('/api/work/1/note')).body === 'The éléphant waits');
+    await openLinkedWork(1);
+    await until('there it is', () => !$('work-note').hidden && $('work-note').querySelector('textarea').value === 'The éléphant waits' && $('take-note').hidden);
+    closeViewer();
+    await until('closed again', () => !$('viewer').open && location.hash === '');
+    await showNotebook();
+    check('in the notebook', body.querySelector('.a-note p').textContent === 'The éléphant waits');
+    [...body.querySelectorAll('.a-note button')].at(-1).click();
+    await until('a poem of it', () => body.querySelector('.poem-form textarea')?.value === 'The éléphant waits');
+    check('a note was for you only', !body.querySelector('.poem-form .check input').checked && !draftsOf(me.username)[1]);
+    body.querySelector('.poem-form').remove();
+
+    const realFetch = window.fetch;
+    const noteOf = async id => (await getJSON(`/api/work/${id}/note`)).body;
+    const box = () => $('work-note').querySelector('textarea');
+    const type = text => {
+      box().value = text;
+      box().dispatchEvent(new Event('input'));
+    };
+    const open = async () => {
+      $('account').close();
+      await until('the wall, before the note', () => !$('account').open && location.hash === '');
+      await openLinkedWork(1);
+      await until('the note to change', () => box()?.value && !$('work-note').hidden);
+    };
+    const leave = async () => {
+      closeViewer();
+      await until('the note is closed', () => !$('viewer').open && location.hash === '');
+    };
+    const toNotes = url => String(url).includes('/api/notes');
+    try {
+      // the line is cut: it waits here, and it's there when you open the work again
+      await open();
+      window.fetch = (url, ...rest) => toNotes(url) ? Promise.reject(new TypeError('cut')) : realFetch(url, ...rest);
+      type('typed in a tunnel');
+      await leave();
+      await until('it says so', () => document.querySelector('.toast')?.textContent.includes('kept on this device'));
+      await openLinkedWork(1);
+      await until('still there', () => box()?.value === 'typed in a tunnel' && !sendingNotes);
+      window.fetch = realFetch;
+      dispatchEvent(new Event('online'));
+      await until('sent when the line is back', async () => await noteOf(1) === 'typed in a tunnel');
+      // a slow line: the last text wins
+      let first = true;
+      window.fetch = async (url, ...rest) => {
+        if (toNotes(url) && first) {
+          first = false;
+          await new Promise(done => setTimeout(done, 600));
+        }
+        return realFetch(url, ...rest);
+      };
+      type('first');
+      box().onblur();
+      type('first and second');
+      box().onblur();
+      await until('the last text', async () => await noteOf(1) === 'first and second' && !Object.keys(notesWaiting()).length);
+      // another tab changed it: both stay
+      await post('/api/notes', { art_id: 1, text: 'from the other tab' });
+      type('from this one');
+      await until('both texts', async () => await noteOf(1) === 'from the other tab\n\nfrom this one' && box().value.startsWith('from the other tab'));
+      // the next person here gets nothing of it
+      const you = me.username;
+      window.fetch = (url, ...rest) => toNotes(url) ? Promise.reject(new TypeError('cut')) : realFetch(url, ...rest);
+      type('a secret');
+      await leave();
+      await until('nothing is being sent', () => !sendingNotes);
+      me = { ...me, username: 'someone_else' };
+      check('not theirs', !Object.keys(notesWaiting()).length);
+      me = { ...me, username: you };
+      forgetNotes();
+      check('forgotten', !Object.keys(notesWaiting()).length && !kept('notes'));
+    } finally {
+      window.fetch = realFetch;
+    }
+    await post('/api/notes', { art_id: 1, text: '' });
+    const you = me;
+    me = null;
+    await showNotebook();
+    check('logged out: the login', body.querySelector('[type=password]'));
+    me = you;
+    await showProfile(me.username);
+  }
+
+  // two works side by side, and a minute with one
+  {
+    const body = $('account-body');
+    await showPair(1, 2);
+    const [one, other] = body.querySelectorAll('.prefer');
+    check('two works, no numbers yet', body.querySelectorAll('.one-work').length === 2 && !one.querySelector('b').textContent);
+    other.click();
+    await until('what people prefer', () => other.ariaPressed === 'true' && other.querySelector('b').textContent.endsWith('%'));
+    other.click();
+    await until('taken back', () => other.ariaPressed === 'false' && !other.querySelector('b').textContent);
+    await showChoosing(1);
+    body.querySelector('[type=search]').value = 'cats';
+    body.querySelector('[type=search]').dispatchEvent(new Event('input'));
+    await until('the other work, found', () => [...body.querySelectorAll('.work-cards b')].some(title => title.textContent === 'Two cats'));
+    [...body.querySelectorAll('.work-card')].find(card => card.textContent.startsWith('Two cats')).click();
+    await until('side by side', () => location.hash.startsWith('#pair/1/') && body.querySelectorAll('.one-work').length === 2);
+    await openLinkedWork(1);
+    const lights = isOn($('lights'));
+    await until('the box for your words', () => $('work-comments').querySelector('.comment-form textarea'));
+    $('look-minute').click();
+    check('only the work', !$('work-title').offsetWidth && !$('minute').hidden && isOn($('lights')) && document.activeElement === $('minute-stop'));
+    $('viewer').dispatchEvent(new Event('cancel', { cancelable: true }));
+    const later = setTimeout;
+    window.setTimeout = (run, time, ...rest) => later(run, time === 60000 ? 0 : time, ...rest);
+    $('look-minute').click();
+    window.setTimeout = later;
+    await until('a minute went by', () => document.querySelector('.toast')?.textContent.includes('A minute went by'));
+    document.querySelector('.toast button').click();
+    check('the cursor is in the box for your words', document.activeElement.matches('#work-comments textarea') && document.activeElement.offsetWidth);
+    $('look-minute').click();
+    $('viewer').dispatchEvent(new Event('cancel', { cancelable: true }));
+    check('Esc ends it, not the work', $('viewer').open && $('minute').hidden && $('work-title').offsetWidth && isOn($('lights')) === lights && !slideTimer);
+    closeViewer();
+    await until('closed after the minute', () => !$('viewer').open && !location.hash.startsWith('#work'));
+    await showProfile(me.username);
+  }
+
   // the word of the day: write from it, and find the poem on its page
   {
     const body = $('account-body');
@@ -1417,6 +1599,9 @@ async function play() {
     body.querySelector('.main-button').click();
     await until('a page to write on, with the word', () => body.querySelector('.given-word')?.textContent === word);
     const form = body.querySelector('.poem-form');
+    form.querySelector('textarea').value = 'half a poem';
+    form.querySelector('textarea').dispatchEvent(new Event('input'));
+    check('a draft of its own', visit === 'tablet' || draftsOf(me.username)['word' + location.hash.slice(11)]?.body === 'half a poem' && !draftsOf(me.username).profile);
     form.querySelector('input').value = 'From a word by ' + visit;
     form.querySelector('textarea').value = 'only one line';
     form.requestSubmit();
@@ -1589,9 +1774,27 @@ async function play() {
         line.onend?.();
       }, 20) } });
       await showPoem(frog);
-      const both = tool('Hear them both');
+      const both = $('account-body').querySelector('.both-bar .listen');
       both.click();
       await until('the pond, then the frog', () => read[0]?.startsWith('An old pond') && read.at(-1).startsWith('I only wanted a bath') && both.textContent === 'Hear them both');
+      // closed while the other poem was on its way: nothing is read
+      const real = getJSON;
+      let come;
+      getJSON = async (url, ...rest) => {
+        if (url === '/api/poems/' + pond) await new Promise(done => { come = done; });
+        return real(url, ...rest);
+      };
+      await showPoem(frog);
+      getJSON = real;
+      read.length = 0;
+      $('account-body').querySelector('.both-bar .listen').click();
+      $('account').close();
+      come();
+      await new Promise(done => setTimeout(done, 300));
+      check('silence once it is closed', !read.length);
+      await showPoem(frog);
+      $('account-body').querySelector('.both-bar .listen').click();
+      await until('both again', () => read.at(-1)?.startsWith('I only wanted a bath'));
       check('the first poem is there to read', $('account-body').querySelector('.first-voice').textContent.includes('An old pond'));
       if (own) Object.defineProperty(window, 'speechSynthesis', own);
       else delete window.speechSynthesis;

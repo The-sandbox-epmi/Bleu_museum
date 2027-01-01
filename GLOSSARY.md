@@ -98,6 +98,9 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | Postcard | Carte postale | A work and a few words, for one person. | table `postcards`, `send_postcard()`, `showPostcard()` |
 | You both love | Vos goûts en commun | Artists and works two people share, from what is public. | `in_common()`, `commonSection()` |
 | Words on the wall | Mots au mur | A few words under a work in a collection, by who saved it there. | `collection_items.words`, `set_words()`, `wordsUnder()` |
+| Through time | À travers le temps | A masterpiece for each century, and the works of a year. | `centuries()`, `made_in()`, `#time` |
+| Notebook | Carnet | Your private notes about works. | `notes`, `#notebook` |
+| Side by side | Côte à côte | Two works on one page, and the one you prefer. | `preferred`, `#pair/1/2` |
 | Word of the day | Mot du jour | One word a day, the same for everyone, until midnight UTC. | `words.py`, `poems.word`, `#word` |
 | Booklet | Recueil | Your poems in an order you chose. Others read the public ones. | tables `booklets`, `booklet_poems`, `showBooklet()` |
 | Museum card | Carte du musée | Your numbers, rooms and stamps. Only you see it. | `#card`, `museum_card()` |
@@ -150,7 +153,7 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | Defended org | — | This site's role in the project: the place to attack, protect and watch. | `README.md` |
 | Device | appareil | A browser logged in to your account; 20 at most, then the oldest is logged out. | `sessions.ua`, `MAX_SESSIONS` in `users_db.py` |
 | Display name | Nom affiché | The name people see on your page; you can change it, and two people can share one. | `profiles.display_name` |
-| Download my data | Télécharger mes données | Gives you a JSON file of what the site keeps about you, without the pictures and sounds. | `export_data()` in `users_db.py` |
+| Download my data | Télécharger mes données | Gives you a zip: a JSON file of what the site keeps about you, with your pictures and recordings. | `export_data()` in `users_db.py` |
 | Fuzzing | — | Sending strange requests to find one that breaks the server. | `server_error` in `server.py` |
 | Hidden data | données cachées | What a photo or sound file says without showing it, like the GPS place: we remove it. | `strip_jpeg()`, `strip_m4a()` in `users_db.py` |
 | IDOR | — | An attack that changes the number in an address to reach someone else's things. | `denials_logged()` in `server.py` |

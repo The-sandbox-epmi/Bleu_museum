@@ -2591,28 +2591,42 @@ function makeForm(title, fields, buttonText, action) {
   form.onsubmit = async event => {
     event.preventDefault();
     error.textContent = '';
-    const pressed = document.activeElement === button;
+    const before = document.activeElement;
+    // getAttribute: Firefox says "" for .autocomplete
+    const again = fields.find(f => f.input.getAttribute('autocomplete') === 'current-password')?.input;
+    const tried = again?.value;
     button.disabled = true;
     try {
       if (owner && me && me.username !== owner) throw Error(OTHER_ACCOUNT);  // what you typed is not for that account
       await action();
     } catch (problem) {
       error.textContent = problem.message;
-      // most likely a wrong password: ready to type it again, unless you are in another box (the login may have moved you on
-      // to the code). getAttribute: Firefox says "" for .autocomplete
-      const again = fields.find(f => f.input.getAttribute('autocomplete') === 'current-password')?.input;
+      // most likely a wrong password: ready to type it again. Not if you did already, or went to another box or button
+      // meanwhile (the login may have moved you on to the code)
       const now = document.activeElement;
-      if (again && (now === again || !now?.matches('input, textarea, select'))) {
+      const stayed = [before, button, document.body].includes(now) && !now.matches('input, textarea, select');
+      if (again && again.value === tried && (now === again || stayed)) {
         again.focus({ preventScroll: true });  // you may have scrolled while it was sent
         again.select();
       }
     } finally {
       button.disabled = false;
       // Chrome and Firefox take the keyboard off a disabled button: back to it, unless you went elsewhere
-      if (pressed && document.activeElement === document.body) button.focus({ preventScroll: true });
+      if (before === button && document.activeElement === document.body) button.focus({ preventScroll: true });
     }
   };
   return form;
+}
+
+// You can go on typing while a form is sent. was = stateOf(fields) when you pressed: saved() says if something changed since.
+// Then the form stays, for what isn't saved yet; its next press changes what the first one made
+const stateOf = fields => JSON.stringify(fields.map(({ input }) => input.type === 'checkbox' ? input.checked : input.value));
+function saved(form, fields, was) {
+  JSON.parse(was).forEach((value, i) => { if ('saved' in fields[i].input) fields[i].input.saved = value; });  // see offerUnsaved()
+  if (stateOf(fields) === was) return false;
+  form.querySelector('[type=submit]').textContent = t('Save changes');
+  toast(t('Saved'));
+  return true;
 }
 
 // --- log in / sign up ---
@@ -3345,7 +3359,8 @@ function canClose(form, close) {
   stop.onclick = () => {
     const typed = [...form.querySelectorAll('input:not([type=checkbox]), textarea')].some(input => input.value !== (input.saved ?? ''));
     if (typed && !confirm(t('Discard what you typed?'))) return;
-    close();
+    if (form.finish) form.finish();  // the start of it is saved: see saved()
+    else close();
   };
   form.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || event.isComposing) return;
@@ -3534,7 +3549,8 @@ function artistSection(profile) {
       }
       await add(typed);
       guess.replaceChildren();
-      artist.input.value = '';  // ready for the next one
+      if (artist.input.value.trim() !== typed) return;  // you are typing the next one already
+      artist.input.value = '';
       artist.input.focus();
     });
     artist.label.after(guess);
@@ -3845,7 +3861,7 @@ const FIRST_LINES = {
 };
 
 function poemForm(poem, buttonText, done, cancel) {
-  const about = poem?.id ? 'poem' + poem.id : poem?.draft || poem?.art?.id || (poem?.kind === 'story' ? 'story' : 'profile');
+  let about = poem?.id ? 'poem' + poem.id : poem?.draft || poem?.art?.id || (poem?.kind === 'story' ? 'story' : 'profile');
   const owner = me.username;  // your session may end while you write
   const draft = draftsOf(owner)[about];
   const title = field(t('Title'), 'text', poem?.title);
@@ -3897,12 +3913,21 @@ function poemForm(poem, buttonText, done, cancel) {
   };
   guide();
   let art = draft?.art === undefined ? poem?.art : draft.art;
-  const form = makeForm('', [kind, title, body, isPublic], buttonText, async () => {
+  let typedOn = false;  // it's saved, but you wrote more while it was sent: the form stays
+  const all = [kind, title, body, isPublic];
+  const form = makeForm('', all, buttonText, async () => {
+    const was = stateOf(all), works = new Set([poem?.id && poem.art?.id, art?.id]);
+    const subject = art;
     const fields = { title: title.input.value.trim(), body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art_id: art?.id, word: poem?.word?.day ?? poem?.word };
     const { id } = await post(poem?.id ? `/api/poems/${poem.id}/edit` : '/api/poems', fields);
     keepDraft(owner, about, null);
-    done({ ...poem, ...fields, id: poem?.id || id, art });  // ...poem: its likes
-    for (const work of new Set([poem?.id && poem.art?.id, art?.id])) repaintPoem(work);
+    poem = { ...poem, ...fields, id: poem?.id || id, art: subject };  // ...poem: its likes
+    typedOn = saved(form, all, was);
+    if (typedOn) {  // from now on it changes that poem
+      about = 'poem' + poem.id;
+      saveDraft();
+    } else done(poem);
+    for (const work of works) repaintPoem(work);
   });
   form.classList.add('poem-form');
   body.label.after(start);
@@ -3923,7 +3948,8 @@ function poemForm(poem, buttonText, done, cancel) {
   stop.onclick = () => {
     if ([title, body].some(({ input }) => input.value !== input.saved) && !confirm(t('Discard what you typed?'))) return;
     keepDraft(owner, about, null);
-    cancel(form);
+    if (typedOn) done(poem);
+    else cancel(form);
   };
   form.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || event.isComposing) return;
@@ -4011,7 +4037,10 @@ const SHELF = {
 };
 
 function stopSounds(but) {
-  for (const sound of document.querySelectorAll('audio')) if (sound !== but) sound.pause();
+  for (const sound of document.querySelectorAll('audio')) if (sound !== but) {
+    sound.wanted = false;  // see soundPlayer(): it doesn't come back by itself
+    sound.pause();
+  }
 }
 // Its bar comes along into the window on top: under it, nobody could pause it
 function placeBar() {
@@ -4089,7 +4118,13 @@ function soundPlayer({ title, file, seconds }) {
   const button = make('button');
   const icons = ['.when-off', '.when-on'].map(name => $('play').querySelector(name).cloneNode(true));  // ▶ and ⏸
   const bar = make('input');
-  const time = make('span', 'soft');
+  const time = make('span', 'soft'), clocks = make('span'), waiting = make('span');
+  waiting.setAttribute('role', 'status');
+  time.append(clocks, waiting);
+  const sayWaiting = yes => {
+    clocks.hidden = yes;
+    if (yes !== Boolean(waiting.textContent)) waiting.textContent = yes ? t('Loading…') : '';
+  };
   Object.assign(bar, { type: 'range', min: 0, max: 0, step: 'any', value: 0, disabled: true });
   bar.setAttribute('aria-label', t`Position in ${title}`);
   let held = false;  // your finger is on the bar: it's yours, not the sound's
@@ -4097,24 +4132,29 @@ function soundPlayer({ title, file, seconds }) {
   const lengthNow = () => Number.isFinite(sound.duration) && sound.duration || seconds || 0;  // the server counted it: nothing is downloaded before you play
   const show = () => {
     const length = lengthNow();
-    const at = held ? Number(bar.value) : sound.readyState ? sound.currentTime : start;
+    const at = held ? Number(bar.value) : start || sound.currentTime;
     bar.disabled = !length;
     bar.max = length;
     bar.value = at;
     bar.style.setProperty('--played', length ? at / length : 0);
-    time.textContent = at ? clock(at) + (length ? ` / ${clock(length)}` : '') : length ? clock(length) : '';
+    clocks.textContent = at ? clock(at) + (length ? ` / ${clock(length)}` : '') : length ? clock(length) : '';
     bar.setAttribute('aria-valuetext', length ? t`${clock(at)} of ${clock(length)}` : '');
     button.replaceChildren(icons[Number(!sound.paused)]);
     button.setAttribute('aria-label', sound.paused ? t`Play ${title}` : t`Pause ${title}`);
+    if (sound.paused) sayWaiting(false);
   };
   for (const event of ['loadedmetadata', 'durationchange', 'timeupdate', 'seeked', 'pause', 'ended']) sound.addEventListener(event, show);
   const load = () => { sound.src ||= '/uploads/' + file; };
   let place = 0;  // where you are in it, also when the line is cut
   let watch, still = 0;  // while it plays: the seconds without a sound
   let patience = 4;      // how many before asking why. Twice as many after each new try: a slow line gets its time
-  let turn = 0;          // a new try: what the server says about the one before doesn't count any more
+  let turn = 0;          // a new try or press: what the server says about the one before doesn't count any more
+  let asking = 0;        // the turn the server is asked about: once each
+  let heard = false;     // in this try, some of it played
+  // sound.wanted: you pressed play, and didn't stop it since. A sound also stops by itself, when the line is cut
   const play = () => {
     turn++;  // what the server says about the last stop comes too late
+    sound.wanted = true;
     if (sound.error) reset();
     load();
     sound.play().catch(problem => ['AbortError', 'NotAllowedError'].includes(problem.name) ? show() : broken());  // Abort: you pressed pause at once
@@ -4122,6 +4162,7 @@ function soundPlayer({ title, file, seconds }) {
   // as before the first press, but at the same place
   const reset = () => {
     turn++;
+    heard = false;
     seconds ||= lengthNow();
     start = place;
     sound.pause();
@@ -4131,42 +4172,57 @@ function soundPlayer({ title, file, seconds }) {
   };
   // no sound comes any more: the sound itself doesn't say why, the server does
   const broken = async cut => {
+    if (asking === turn) return;
+    asking = turn;
     if (!cut) sound.pause();  // Safari's engine and Firefox think it still plays
-    const [asked, at] = [turn, sound.currentTime];
+    const [asked, at, onPage] = [turn, sound.currentTime, box.isConnected];
     const tooLong = new AbortController();  // a line can also stay open and give nothing
     const timer = setTimeout(() => tooLong.abort(), 9000);
     const status = await fetch('/uploads/' + file, { headers: { Range: 'bytes=0-0' }, signal: tooLong.signal }).then(answer => answer.status, () => 0);
     clearTimeout(timer);
-    // meanwhile you pressed play again, or pause, or the sound came: it was only slow
-    if (asked !== turn || cut && (sound.currentTime !== at || sound.paused && !sound.ended)) return;
+    if (asking === asked) asking = 0;
+    // meanwhile you pressed play again, or pause, or another one, or the sound came: it was only slow
+    if (asked !== turn || !sound.wanted || onPage && !box.isConnected || cut && !sound.error && (sound.currentTime !== at || sound.paused && !sound.ended)) return;
     reset();
     if (cut && status && status < 400) {  // it's back already
       patience *= 2;
       return play();
     }
+    sound.wanted = false;
     sound.dispatchEvent(new Event('gone'));
     toast(status === 404 ? t('This recording is no longer here') : status && status < 500 ? t('This browser can’t play it') : SERVER_DOWN);
   };
   sound.addEventListener('timeupdate', () => {  // cut, Firefox jumps to the end: that isn't where you were
     if (!sound.error || Math.abs(sound.currentTime - place) < 2) place = sound.currentTime;
+    if (!sound.paused && !sound.seeking && sound.readyState > 2) {
+      heard = true;
+      sayWaiting(false);
+    }
   });
+  // Chrome stops it by itself when no more can come. The others play what they have first: see 'ended' and the watch
+  sound.addEventListener('error', () => setTimeout(() => {
+    if (sound.wanted && sound.error && sound.paused && !sound.ended) broken(heard);
+  }));
   sound.addEventListener('ended', () => {
     if (sound.error && place < lengthNow() - 2) broken(true);
-    else place = 0;  // the next press starts it again
+    else {
+      place = 0;  // the next press starts it again
+      sound.wanted = false;
+    }
   });
   sound.addEventListener('progress', () => { still = 0; });  // slow, but it comes
   sound.addEventListener('play', () => {  // Chrome and Safari's engine wait without a word, for ever
     clearInterval(watch);
-    let last = still = 0, asking = false;
+    let last = sound.currentTime;
+    still = 0;
     watch = setInterval(async () => {
       if (sound.paused) return clearInterval(watch);
       still = sound.currentTime === last ? still + 1 : 0;
+      sayWaiting(sound.currentTime === last);
       if (!still && last) patience = 4;
       last = sound.currentTime;
-      if (still < patience || asking) return;
-      asking = true;
+      if (still < patience || asking === turn) return;
       await broken(true);
-      asking = false;
       still = 0;
     }, 1000);
   });
@@ -4188,7 +4244,11 @@ function soundPlayer({ title, file, seconds }) {
     stopSounds(sound);
     show();
   };
-  const toggle = () => sound.paused ? play() : sound.pause();
+  const toggle = () => {
+    if (sound.paused) return play();
+    sound.wanted = false;
+    sound.pause();
+  };
   button.onclick = toggle;
   bar.oninput = () => {
     held = true;
@@ -4204,7 +4264,7 @@ function soundPlayer({ title, file, seconds }) {
     if (event.key !== ' ' && !step) return;
     event.preventDefault();
     if (!step) return event.repeat || toggle();
-    moveTo(Math.min(Math.max(0, (sound.readyState ? sound.currentTime : start) + step), lengthNow()));
+    moveTo(Math.min(Math.max(0, (start || sound.currentTime) + step), lengthNow()));
   };
   sound.preload = 'metadata';
   if (!seconds) load();  // else only when you press play: Safari's engine takes all of it, even with preload="none"
@@ -4322,7 +4382,15 @@ function thingForm(kind, thing, buttonText, done) {
     title.input.value ||= (file?.name || '').replace(/\.\w+$/, '').replace(/_/g, ' ').slice(0, 150);
   };
   const hasSound = kind === 'recording';
+  const all = [title, maker, link, note, artist, isPublic];
   const form = makeForm('', [...(hasSound && !thing?.id ? [sound] : []), title, maker, ...(hasSound ? [] : [link]), isPublic], buttonText, async () => {
+    const was = stateOf(all);
+    const finish = id => {
+      if (!saved(form, all, was)) return done(id);
+      thing = { ...thing, id };
+      buttonText = t('Save changes');
+      form.finish = () => done(id);
+    };
     const typed = link.input.value.trim();
     const fields = { kind, title: title.input.value, maker: maker.input.value, note: note.input.value, artist: artist.input.value,
       link: typed && !/^[a-z]+:/i.test(typed) ? 'https://' + typed : typed, art_id: art?.id, public: isPublic.input.checked };
@@ -4352,7 +4420,7 @@ function thingForm(kind, thing, buttonText, done) {
             if (left && sent === 1 && problem.message === SERVER_DOWN) toast(t('Cancelled too late: this recording may be on your profile'));
             throw left ? new Error(t('Not sent')) : problem;
           });
-        if (!left && form.isConnected && $('account').open) return done(id);
+        if (!left && form.isConnected && $('account').open) return finish(id);
         // you left when all of it had gone already: it must not stay, even if the line is bad
         let gone = false;
         for (const pause of [0, 2000, 6000]) {
@@ -4368,7 +4436,7 @@ function thingForm(kind, thing, buttonText, done) {
       }
     }
     const { id } = await post(thing?.id ? `/api/shelf/${thing.id}/edit` : '/api/shelf', fields);
-    done(thing?.id || id);
+    finish(thing?.id || id);
   });
   const row = aboutRow(art, t('A work it goes with (optional)'), work => {
     art = work;
@@ -4549,26 +4617,36 @@ async function onToWork(id) {
 
 // --- a note about a work, for yourself: under it, and all of them on #notebook ---
 // What you typed waits on this device until the server has it: a cut line, another work or a closed tab lose nothing.
-// { owner, notes: { work: { text, was: what the server had when you began } } }
+// { owner, notes: { "work/tab": { text, was: what the server had when you began, sent: what left and wasn't answered } } }
+const THIS_TAB = Math.random().toString(36).slice(2);  // two tabs don't write over each other
+const NOTE_MAX = 4000;  // the server's limit
 let notesHere = null;  // the same, when the browser blocks its storage
 let notesBlocked = false;
 let noteTimer, noteOnScreen = null, sendingNotes = null;
+const noteTold = new Map();  // note -> why it waits: said once
 function notesWaiting() {
   const all = notesBlocked ? notesHere : kept('notes');
   return me && all?.owner === me.username ? all.notes : {};
 }
-function noteWaits(id, note) {
+const someNoteWaits = () => Object.keys(notesWaiting()).length > 0;
+function noteWaits(key, note) {
   const notes = notesWaiting();
-  if (note) notes[id] = note;
-  else delete notes[id];
+  if (note) notes[key] = note;
+  else delete notes[key];
   notesHere = { owner: me.username, notes };
   if (!notesBlocked) keep('notes', notesHere);
-  if (note && notesWaiting()[id]?.text !== note.text) notesBlocked = true;  // blocked or full
+  if (note && notesWaiting()[key]?.text !== note.text) notesBlocked = true;  // blocked or full
 }
 function forgetNotes() {  // the next person here can't read them
   notesHere = noteOnScreen = null;
+  noteTold.clear();
   clearTimeout(noteTimer);
   keep('notes', null);
+}
+// before you log out: they get 3 seconds to leave, then you choose
+async function notesLeft() {
+  await Promise.race([sendNotes(), new Promise(done => setTimeout(done, 3000))]);
+  return !someNoteWaits() || confirm(t('A note isn’t saved yet. Log out and lose what you typed?'));
 }
 
 // one at a time, always the last text, and only for the person who typed it
@@ -4580,41 +4658,54 @@ async function sendAllNotes() {
   const refused = new Set();
   const owner = me?.username;
   for (;;) {
-    const next = Object.entries(notesWaiting()).find(([id]) => !refused.has(id));
+    const next = Object.entries(notesWaiting()).find(([key]) => !refused.has(key));
     if (!next) return;
-    const [id, { text, was }] = next;
-    const here = () => noteOnScreen?.id === Number(id) ? noteOnScreen : null;
-    const { body, problem } = await post('/api/notes', { art_id: Number(id), text, was }).catch(problem => ({ problem }));
+    const [key, note] = next;
+    const id = parseInt(key);
+    const here = () => noteOnScreen?.key === key ? noteOnScreen : null;
+    const { text, was } = note;
+    const sent = [...note.sent || [], text].slice(-9);
+    noteWaits(key, { ...note, sent });  // now: the answer may never come
+    const tooLong = new AbortController();  // a line can also stay open and give nothing
+    const timer = setTimeout(() => tooLong.abort(), 20000);
+    const { body, problem } = text.length > NOTE_MAX ? { problem: { message: lettersOver(text), answer: {} } }
+      : await post('/api/notes', { art_id: id, text, was, sent }, {}, undefined, tooLong.signal).catch(problem => ({ problem }));
+    clearTimeout(timer);
     if (me?.username !== owner) return;
-    const last = notesWaiting()[id];  // you typed on meanwhile
+    const last = notesWaiting()[key];  // you typed on meanwhile, or another tab sent it
     if (!problem) {
-      noteWaits(id, last && last.text !== text ? { text: last.text, was: body } : null);
+      const more = last && last.text !== text;
+      noteWaits(key, more ? { text: last.text, was: body } : null);
+      noteTold.delete(key);
       if (here()) {
         here().was = body;
-        here().said.textContent = last && last.text !== text ? '' : body ? t('Saved') : '';
-      }
+        here().said.textContent = more || !body ? '' : t('Saved');
+      } else if (noteOnScreen?.id === id && noteOnScreen.ready && !notesWaiting()[noteOnScreen.key]) noteOnScreen.input.value = noteOnScreen.was = body;  // another tab's
       continue;
     }
     if (problem.message === LOGGED_OUT) return;  // it's said already; they go when you're back
     const theirs = problem.answer?.now;
     if (theirs === undefined) {
       if (here()) here().said.textContent = t('Not saved yet: kept on this device.') + ' ' + problem.message;
-      else toast(t('Your note isn’t saved yet: it’s kept on this device'));
+      else if (noteTold.get(key) !== problem.message) toast(t('Your note isn’t saved yet: it’s kept on this device'));
+      noteTold.set(key, problem.message);
       if (!problem.answer) {  // the line is cut
         noteTimer = setTimeout(sendNotes, 10000);
         return;
       }
-      refused.add(id);
+      refused.add(key);
       continue;
     }
+    if (!last) continue;
     // it changed in another tab or on another device: both texts stay
-    const mine = last?.text ?? text;
+    const mine = last.text;
     const both = theirs.includes(mine) ? theirs : mine.includes(theirs) ? mine : theirs + '\n\n' + mine;
-    noteWaits(id, { text: both, was: theirs });
+    noteWaits(key, { text: both, was: theirs });
     if (here()) here().input.value = both;
     toast(t('This note changed somewhere else too: both texts are here'));
   }
 }
+const lettersOver = text => t`Letters to take out: ${text.length - NOTE_MAX}`;
 
 function showNote(work) {
   sendNotes();
@@ -4627,13 +4718,13 @@ function showNote(work) {
   const { label, input } = field(t('Your note. Only you can read it'), 'textarea');
   const said = make('p', 'soft');
   said.role = 'status';
-  input.maxLength = 2000;
   input.rows = 3;
   input.dir = 'auto';
-  const here = noteOnScreen = { id: work.id, input, said, was: '' };
+  const key = work.id + '/' + THIS_TAB;
+  const here = noteOnScreen = { id: work.id, key, input, said, was: '', ready: false };
   input.oninput = () => {
-    noteWaits(work.id, { text: input.value, was: notesWaiting()[work.id]?.was ?? here.was });
-    said.textContent = '';
+    noteWaits(key, { was: here.was, ...notesWaiting()[key], text: input.value });
+    said.textContent = input.value.length > NOTE_MAX ? lettersOver(input.value) : '';
     clearTimeout(noteTimer);
     noteTimer = setTimeout(sendNotes, 700);
   };
@@ -4643,11 +4734,15 @@ function showNote(work) {
     box.hidden = false;
     $('take-note').hidden = true;
   };
-  const load = async () => {
-    const waiting = notesWaiting()[work.id];
+  const waits = () => notesWaiting()[key] || Object.entries(notesWaiting()).filter(([other]) => parseInt(other) === work.id).at(-1)?.[1];  // or from a tab that's closed
+  const load = here.load = async () => {
+    const before = input.value;
+    const waiting = waits();
     const body = waiting ? waiting.text : (await getJSON(`/api/work/${work.id}/note`)).body;
+    if (here.ready && (input.value !== before || waits())) return;  // you typed meanwhile
     here.was = waiting ? waiting.was : body;
-    input.value = body;
+    if (input.value !== body) input.value = body;
+    here.ready = true;
     if (body && noteOnScreen === here) show();
   };
   let coming = load();
@@ -4670,12 +4765,17 @@ $('viewer').addEventListener('close', () => {
 });
 addEventListener('pagehide', () => sendNotes());
 addEventListener('online', () => sendNotes());
+// back on this tab: the note may have changed in another one, or on your phone
+addEventListener('focus', () => { if (noteOnScreen?.ready && !someNoteWaits()) noteOnScreen.load().catch(() => {}); });
 
 // on paper, once the pictures on their way have come (8 seconds at most)
+const askPictures = page => page.querySelectorAll('img').forEach(image => image.ask?.());  // also those far from the screen
+addEventListener('beforeprint', () => askPictures($('account-body')));
 function printButton(page, prepare = () => {}) {
   const print = make('button', '', t('Print'));
   print.onclick = async () => {
     prepare();
+    askPictures(page);
     print.disabled = true;
     const until = Date.now() + 8000;
     while (Date.now() < until && [...page.querySelectorAll('img')].some(image => !image.src || !image.complete)) await new Promise(done => setTimeout(done, 100));
@@ -4693,10 +4793,14 @@ function notebookRow() {
 
 async function showNotebook() {
   if (!me) return showLogin(showNotebook);
-  leavePage();
-  const mine = pageNumber;
-  if (Object.keys(notesWaiting()).length) await sendNotes();
-  if (mine !== pageNumber) return;  // you went elsewhere
+  if (someNoteWaits()) {  // the last one is in it too, if it gets there
+    openAccount(make('p', 'loading', t('Loading…')));
+    const mine = pageNumber;
+    const gone = sendNotes();
+    await Promise.race([gone, new Promise(done => setTimeout(done, 3000))]);
+    if (mine !== pageNumber) return;  // you went elsewhere
+    if (someNoteWaits()) gone.then(() => pageShown === '#notebook' && $('account').open && !someNoteWaits() && showNotebook());
+  }
   const notes = await fetchPage('/api/notes', '#notebook', showNotebook, []);
   if (!notes) return;
   const list = make('div', 'notes');
@@ -4741,7 +4845,7 @@ async function showNotebook() {
   const empty = make('p', 'soft', t('Nothing yet. Open a work and press “A note for yourself”.'));
   const tools = make('div', 'poem-tools');
   tools.classList.add('middle');
-  if (notes.length && window.print) tools.append(printButton(list, () => list.querySelectorAll('img').forEach(image => image.ask())));
+  if (notes.length && window.print) tools.append(printButton(list));
   showPage('#notebook', t('Your notebook'), make('h2', '', t('Your notebook')), make('p', 'soft', t('Only you see this page.')), tools, ...(notes.length > 3 ? [search.label] : []), none, notes.length ? list : empty);
 }
 const plainText = text => text.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
@@ -4767,15 +4871,21 @@ function centuryName(century) {
 }
 const yearName = year => year > 0 ? String(year) : t`${-year} BCE`;
 
+// "1789", "300BC", "−300", "300 av. J.-C.", "1 500", "avril 1889", "1789-1799" (its first), "18th century" (its middle). 0 = not a year
+function yearOf(typed) {
+  const words = typed.trim().replace(/(\d)[\s.,](?=\d{3}(?!\d))/g, '$1');
+  let number = Number(words.match(/\d+/)?.[0]);
+  if (/\d\s*(st|nd|rd|th|e|er|ère|ème|eme)?[\s-]+(century|si[eè]cle)/i.test(words)) number = number * 100 - 50;
+  return /^[-−–]\s*\d/.test(words) || /(^|\d|[\s(])(b\.?\s?c|av|avant)(?![a-df-zé])/i.test(words) ? -number : number || 0;
+}
+
 function yearForm(year) {
   const box = field(t('A year'), 'text', year ? yearName(year) : '');
   box.input.placeholder = t('1789, or 300 BCE');
   box.input.maxLength = 20;
   const form = makeForm('', [box], t('See what was made then'), async () => {
-    const words = box.input.value;
-    const number = Number(words.match(/\d+/)?.[0]);
-    const asked = /-\s*\d|\bb\.?c|\bav/i.test(words) ? -number : number;
-    if (!number || asked > new Date().getFullYear() || number > 9999) throw new Error(t('Type a year, like 1789 or 300 BCE'));
+    const asked = yearOf(box.input.value);
+    if (!asked || asked > new Date().getFullYear() || asked < -9999) throw new Error(t('Type a year, like 1789 or 300 BCE'));
     form.remove();
     showTime(asked);
   });
@@ -4808,14 +4918,39 @@ async function showTime(year = 0) {
       }));
       return age;
     }));
-    page.append(make('h2', '', t('Through time')), make('p', 'soft', t('A masterpiece for each century. Others tomorrow.')), tools, yearForm(), list);
+    const jump = make('label', 'field', t('Go to a century'));
+    const choice = make('select');
+    choice.append(...found.map(({ century }, i) => new Option(centuryName(century), i)));
+    choice.selectedIndex = -1;
+    choice.onchange = () => {
+      const age = list.children[choice.value];
+      age.scrollIntoView({ block: 'start' });
+      age.querySelector('button').focus({ preventScroll: true });
+    };
+    jump.append(choice);
+    page.append(make('h2', '', t('Through time')), make('p', 'soft', t('A masterpiece for each century. Others tomorrow.')), tools, yearForm(), jump, list);
     return showPage(hash, t('Through time'), page);
   }
   const cards = make('div', 'work-cards');
-  cards.append(...found.works.map((work, i) => workCard(work, [...new Set([makerOf(work), dateText(work.date)])].filter(Boolean).join(', '), () => {
-    viewing = found.works;
-    openWork(i);
-  })));
+  const more = make('button', 'quiet', t('Show more'));
+  const add = works => {
+    cards.append(...works.map(work => workCard(work, [...new Set([makerOf(work), dateText(work.date)])].filter(Boolean).join(', '), () => {
+      viewing = found.works;
+      openWork(found.works.indexOf(work));
+    })));
+    more.hidden = found.works.length >= found.count || !works.length;
+  };
+  more.onclick = async () => {
+    const at = found.works.length;
+    more.disabled = true;
+    const next = await getJSON(`/api/time/${year}?skip=${at}`).catch(() => null);
+    more.disabled = false;
+    if (!next) return toast(SERVER_DOWN);
+    found.works.push(...next.works);
+    add(next.works);
+    cards.children[at]?.focus({ preventScroll: true });
+  };
+  add(found.works);
   const around = make('div', 'poem-tools');
   for (const other of [year - 1 || -1, year + 1 || 1]) {
     if (other > new Date().getFullYear() || other < -9999) continue;
@@ -4826,7 +4961,7 @@ async function showTime(year = 0) {
   const back = make('button', 'quiet back', t('Through time'));
   back.prepend(iconOf('previous'));
   back.onclick = () => showTime();
-  page.append(make('h2', '', yearName(year)), make('p', 'soft', found.count ? t`Made that year, or around it: ${plural(found.count, 'work')}` : t('Nothing here was surely made that year.')), around, cards, ...(found.poems.length ? [writtenAbout(found.poems, t('Written about these works'))] : []), yearForm(year));
+  page.append(make('h2', '', yearName(year)), make('p', 'soft', found.count ? t`Made that year, or around it: ${plural(found.count, 'work')}` : t('Nothing here was surely made that year.')), around, cards, more, ...(found.poems.length ? [writtenAbout(found.poems, t('Written about these works'))] : []), yearForm(year));
   showPage(hash, yearName(year), back, page);
 }
 
@@ -5399,9 +5534,9 @@ function fillComments(box, url, { count, total = count, comments, spots = 0 }, w
       countSpots();
     }
     const said = await getJSON(url).catch(() => null);
-    halfSaid.delete(url);
-    answer.input.value = '';
-    answer.input.dispatchEvent(new Event('input'));  // no names under an empty box
+    const now = answer.input.value;  // what you typed meanwhile is for the next one
+    answer.input.value = now.startsWith(body) ? now.slice(body.length).trimStart() : now;
+    answer.input.dispatchEvent(new Event('input'));  // it's kept, or forgotten; and no names under an empty box
     const mine = said?.comments.find(comment => comment.id === id);
     toast(t('Posted'));  // a screen reader says it
     if (!mine) return;
@@ -5662,7 +5797,11 @@ async function showBooklet(id) {
     const { poem, page } = reads[i] || {};
     if (poem?.art && !page.querySelector('.about-work')) page.prepend(aboutWork(poem.art));
   };
-  const drawAll = () => book.isConnected ? reads.forEach((_, i) => draw(i)) : removeEventListener('beforeprint', drawAll);
+  const drawAll = () => {
+    if (!book.isConnected) return removeEventListener('beforeprint', drawAll);
+    reads.forEach((_, i) => draw(i));
+    askPictures(book);
+  };
   addEventListener('beforeprint', drawAll);
 
   const turn = make('nav', 'turn-page');
@@ -7508,13 +7647,22 @@ function newCollectionForm() {
   name.input.required = true;
   description.input.maxLength = 300;
   const isPublic = publicField(true);
-  return makeForm(t('New collection'), [name, description, isPublic], t('Create'), async () => {
-    const { id } = await post('/api/collections', {
+  const all = [name, description, isPublic];
+  for (const { input } of [name, description]) input.saved = '';  // see offerUnsaved()
+  let id;
+  const form = makeForm(t('New collection'), all, t('Create'), async () => {
+    const was = stateOf(all);
+    const made = await post(id ? `/api/collections/${id}/edit` : '/api/collections', {
       name: name.input.value, description: description.input.value, public: isPublic.input.checked,
     });
+    id ||= made.id;
     await refreshMe();
-    showCollection(id);
+    form.finish = () => showCollection(id);
+    if (saved(form, all, was)) return;
+    if (form.isConnected && $('account').open) showCollection(id);
+    else toast(t('Saved'));  // you left meanwhile: stay where you are
   });
+  return form;
 }
 
 function editProfileForm(profile) {
@@ -7539,12 +7687,17 @@ function editProfileForm(profile) {
   avatar.label.append(make('span', '', profile.avatar ? t('Change picture') : t('Choose a picture')));  // instead of the browser's own button
 
   const form = makeForm(t('Edit profile'), [name, bio, avatar], t('Save profile'), async () => {
-    await post('/api/profile', { display_name: name.input.value, bio: bio.input.value });
-    for (const { input } of [name, bio]) input.saved = input.value;
+    const sent = [name, bio].map(({ input }) => input.value);
+    await post('/api/profile', { display_name: sent[0], bio: sent[1] });
+    [name, bio].forEach(({ input }, i) => { input.saved = sent[i]; });  // what you typed since isn't saved
     const file = avatar.input.files[0];
     if (file) await postPicture('/api/avatar', file);
+    avatar.input.value = '';  // sent: not a second time, if you stay here
     await refreshMe();
-    showProfile(profile.username);
+    // you left meanwhile, or are still typing, here or in a password below: stay where you are
+    const typing = unsavedBox() || [...$('account-body').querySelectorAll('[type=password]')].some(input => input.value);
+    if (form.isConnected && $('account').open && !typing) showProfile(profile.username);
+    else toast(t('Saved'));
   });
   if (profile.avatar) {
     // your face off the site: the file is deleted, not just hidden
@@ -7833,8 +7986,11 @@ function deviceName(ua) {
 function logoutButton() {
   const button = make('button', 'quiet row', t('Log out'));
   button.onclick = async () => {
+    if (button.disabled) return;
+    button.disabled = true;
+    button.textContent = t('Logging out…');
     try {
-      await sendNotes();
+      if (!await notesLeft()) return;
       await post('/api/logout');
       halfSaid.clear();
       forgetNotes();
@@ -7842,6 +7998,9 @@ function logoutButton() {
       await refreshMe();
     } catch (problem) {
       return toast(problem.message);
+    } finally {
+      button.disabled = false;
+      button.textContent = t('Log out');
     }
     showLogin();
     toast(t('Logged out'));
@@ -7850,8 +8009,7 @@ function logoutButton() {
   const everywhere = make('button', 'quiet row', t('Log out everywhere'));
   everywhere.onclick = async () => {
     if (!confirm(t('Log out on every device, this one too?'))) return;
-    await sendNotes();
-    if (!await postOrToast('/api/logout/all')) return;
+    if (!await notesLeft() || !await postOrToast('/api/logout/all')) return;
     halfSaid.clear();
     forgetNotes();
     keep('drafts', null);
@@ -8532,11 +8690,14 @@ function editCollection(collection, reload) {
   name.input.required = true;
   description.input.maxLength = 300;
   for (const { input } of [name, description]) input.saved = input.value;  // see offerUnsaved()
-  const form = makeForm('', [name, description, isPublic], t('Save changes'), async () => {  // the summary is its title
+  const all = [name, description, isPublic];
+  const form = makeForm('', all, t('Save changes'), async () => {  // the summary is its title
+    const was = stateOf(all);
     await post(`/api/collections/${collection.id}/edit`, {
       name: name.input.value, description: description.input.value, public: isPublic.input.checked,
     });
-    await Promise.all([refreshMe(), reload()]);  // the Save menu shows the new name
+    const typing = saved(form, all, was);
+    await Promise.all([refreshMe(), typing || reload()]);  // the Save menu shows the new name
     toast(t('Saved'));
   });
   const remove = make('button', 'quiet danger', t('Delete this collection'));
@@ -8764,7 +8925,7 @@ $('account-home').onclick = event => {
 
 // closing the tab or reloading with something half written, and no draft of it (only poems have one): the browser asks first
 addEventListener('beforeunload', event => {
-  if ($('account').open && unsavedBoxes().some(box => !isDraft(box)) || [...halfSaid.values()].some(({ text }) => text.trim()) || notesBlocked && Object.keys(notesWaiting()).length) event.preventDefault();
+  if ($('account').open && unsavedBoxes().some(box => !isDraft(box)) || [...halfSaid.values()].some(({ text }) => text.trim()) || notesBlocked && someNoteWaits()) event.preventDefault();
 });
 
 // you left a page with text you typed and didn't save: a way back to it

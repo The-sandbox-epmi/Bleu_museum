@@ -73,7 +73,7 @@ async function badLines() {
     sound.muted = true;
     const tries = [];
     sound.addEventListener('emptied', () => tries.push(sound.currentTime));
-    return { sound, button, go, tries, move: seconds => {
+    return { box, sound, button, bar, go, tries, move: seconds => {
       bar.value = seconds;
       bar.dispatchEvent(new Event('change'));
     } };
@@ -125,10 +125,66 @@ async function badLines() {
     await until('after the end, one press starts it again', () => !sound.paused && sound.currentTime > .3 && sound.currentTime < 20);
     sound.pause();
   };
+  const goneLater = async () => {
+    const { sound, button, go, move } = await on('gone-later', 'short');
+    button.click();
+    await until('it plays, before it is deleted', () => sound.currentTime > .3);
+    await go('gone');
+    said.length = 0;
+    move(150);
+    await until('deleted while it plays: it says so', () => said.includes('This recording is no longer here'));
+    check('and it stopped', button.ariaLabel.startsWith('Play'));
+  };
+  const loading = async () => {
+    const { sound, button, bar, box, move } = await on('loading', 'slow');
+    move(100);
+    button.click();
+    await wait(300);
+    check('nothing said at once: ' + box.textContent, box.textContent === '1:40 / 3:20');
+    await until('it says that it loads', () => box.querySelector('[role=status]').textContent === 'Loading…');
+    const places = new Set();
+    for (const end = Date.now() + 15000; sound.currentTime <= 100.1 && Date.now() < end; await wait(50)) places.add(Math.round(bar.value));
+    check('the bar stays where you put it: ' + [...places], places.size === 1 && places.has(100));
+    await until('no more "Loading"', () => box.textContent.startsWith('1:4') && !box.querySelector('[role=status]').textContent);
+    sound.pause();
+  };
+  const oldPress = async () => {
+    const { sound, button } = await on('old-press', 'silent');
+    button.click();
+    await wait(5500);  // the server was asked after 4, for 9 seconds at most
+    button.click();
+    button.click();
+    await wait(8500);
+    check('the answer to the first press does not stop the second', !sound.paused);
+    sound.pause();
+  };
+  // cut while it plays, then you go to another one: the first doesn't come back
+  const other = async () => {
+    const [one, two] = [await on('one', 'short'), await on('two', 'good')];
+    document.body.append(one.box, two.box);
+    one.button.click();
+    await until('the first plays', () => one.sound.currentTime > .3);
+    one.sound.currentTime = 11;  // near the end of what came
+    await one.go('cut');
+    await wait(300);
+    await one.go('silent');
+    await until('the first is out of sound', () => one.sound.paused || one.sound.ended || one.box.querySelector('[role=status]').textContent);
+    await wait(500);
+    two.button.click();
+    await until('the second plays', () => two.sound.currentTime > .3);
+    await one.go('good');
+    await wait(5000);
+    check('the first stays silent, the second goes on', one.sound.paused && !two.sound.paused && two.sound.currentTime > 4);
+    two.sound.pause();
+    one.box.remove();
+    two.box.remove();
+  };
   await gone();
-  await Promise.all([slow(), lost('silent')]);  // a browser has 6 connections: not all at once
-  await lost('cut');
+  await goneLater();
+  await Promise.all([slow(), lost('silent'), oldPress()]);  // a browser has 6 connections: not all at once
+  await Promise.all([lost('cut'), loading()]);
   await toTheEnd();
+  await other();
   toast = realToast;
 }
 
@@ -846,6 +902,105 @@ async function play() {
   $('account').scrollTop = 0;
   await until('one device', () => devices() === 1 && !send.disabled);
   check('the page stays where you scrolled it meanwhile', $('account').scrollTop === 0);
+  // the answers come late, and you don't wait for them
+  const realFetch = window.fetch;
+  window.fetch = async (url, options) => {
+    const answer = await realFetch(url, options);
+    if (options?.method === 'POST') await wait(700);
+    return answer;
+  };
+  old.value = 'not this one';
+  fresh.value = 'password123';
+  old.focus();
+  change.requestSubmit();
+  old.value = 'another pass';
+  await until('the late refusal', () => change.querySelector('.error').textContent && !send.disabled);
+  check('the password you retype is not selected', old.selectionStart === old.selectionEnd && old.value === 'another pass');
+  old.value = fresh.value = '';
+  bio.value = 'One';
+  bio.form.requestSubmit();
+  bio.value = 'One two';
+  await until('the bio is saved', () => bio.saved === 'One' && !bio.form.querySelector('[type=submit]').disabled);
+  await wait(300);
+  check('what you typed since is still there', bio.isConnected && bio.value === 'One two' && $('account').open && location.hash === '#settings');
+  bio.form.requestSubmit();
+  $('account').close();
+  await until('saved after you left', () => bio.saved === 'One two' && !bio.form.querySelector('[type=submit]').disabled);
+  await wait(300);
+  check('a late save leaves you where you are', !$('account').open && location.hash === '');
+  await showProfile(visit);
+  [...$('account-body').querySelectorAll('.add')].find(button => button.textContent === '+ New poem').click();
+  const lines = $('account-body').querySelector('.poem-form'), [heading, stanza] = lines.querySelectorAll('input:not([type=checkbox]), textarea');
+  heading.value = 'Typed on';
+  stanza.value = 'First';
+  lines.requestSubmit();
+  stanza.value = 'First, second';
+  lines.querySelector('[type=checkbox]').checked = false;
+  await until('the poem is saved, the form changes it from now on', () => lines.querySelector('[type=submit]').textContent === 'Save changes' && !lines.querySelector('[type=submit]').disabled);
+  check('the new words are still there', lines.isConnected && stanza.value === 'First, second');
+  lines.requestSubmit();
+  await until('the whole poem', () => !lines.isConnected);
+  const typedOn = (await getJSON('/api/profile/' + visit)).poems.filter(poem => poem.title === 'Typed on');
+  check('one poem, with all its words', typedOn.length === 1 && typedOn[0].body === 'First, second' && !typedOn[0].public);
+  await post(`/api/poems/${typedOn[0]?.id}/delete`);
+  {
+    // the same in the other forms: the first press saves the start, the form stays with the rest
+    const typeOn = async (form, change, what) => {
+      const send = form.querySelector('[type=submit]');
+      form.requestSubmit();
+      change();
+      await until(what + ': saved, and still open', () => form.isConnected && send.textContent === 'Save changes' && !send.disabled);
+      form.requestSubmit();
+      await until(what + ': closed', () => !form.isConnected);
+    };
+    const addNew = text => [...$('account-body').querySelectorAll('.add')].find(button => button.textContent === text).click();
+    await showProfile(visit);
+    addNew('+ Song');
+    const late = $('account-body').querySelector('form:has(.more-fields)'), [lateTitle, lateMaker] = late.querySelectorAll('input');
+    lateTitle.value = 'Late song';
+    await typeOn(late, () => { lateMaker.value = 'Late singer'; }, 'a song');
+    const lateSongs = (await getJSON('/api/profile/' + visit)).shelf.filter(thing => thing.title === 'Late song');
+    check('one song, with its singer', lateSongs.length === 1 && lateSongs[0].maker === 'Late singer');
+    await post(`/api/shelf/${lateSongs[0]?.id}/delete`);
+    const names = $('account-body').querySelector('input[list=artist-names]') || (addNew('+ Add an artist'), $('account-body').querySelector('input[list=artist-names]'));
+    names.value = 'Zzyzx';
+    names.form.requestSubmit();
+    names.value = 'The next one';
+    await until('the artist is added', () => $('account-body').textContent.includes('Zzyzx') && !names.form.querySelector('[type=submit]').disabled);
+    check('the next name is still there', names.value === 'The next one');
+    names.value = '';
+    await post('/api/artists/remove', { name: 'Zzyzx' });
+    await showProfile(visit);
+    addNew('+ New collection');
+    const fresher = [...$('account-body').querySelectorAll('form')].find(form => form.querySelector('[type=submit]').textContent === 'Create');
+    fresher.querySelector('input').value = 'Late shelf';
+    await typeOn(fresher, () => { fresher.querySelectorAll('input')[1].value = 'Its story'; }, 'a collection');
+    await until('its page', () => location.hash.startsWith('#collection/') && $('account-body').textContent.includes('Its story'));
+    const lateId = location.hash.split('/')[1];
+    const settings = [...$('account-body').querySelectorAll('form')].find(form => form.querySelector('[type=submit]').textContent === 'Save changes');
+    settings.querySelector('input').value = 'Later shelf';
+    settings.requestSubmit();
+    settings.querySelectorAll('input')[1].value = 'Its whole story';
+    await until('the new name is saved', () => settings.querySelector('input').saved === 'Later shelf' && !settings.querySelector('[type=submit]').disabled);
+    check('its words are still there', settings.isConnected && settings.querySelectorAll('input')[1].value === 'Its whole story');
+    settings.requestSubmit();
+    await until('both are saved', () => !settings.isConnected && $('account-body').textContent.includes('Its whole story'));
+    await post(`/api/collections/${lateId}/delete`);
+    await refreshMe();
+    const talk = document.body.appendChild(make('div'));
+    fillComments(talk, '/api/work/8/comments', { count: 0, comments: [] }, '');
+    const say = talk.querySelector('textarea');
+    say.value = 'One.';
+    say.form.requestSubmit();
+    say.value = 'One. Two';
+    await until('the comment is there', () => talk.querySelector('li') && !say.form.querySelector('[type=submit]').disabled);
+    check('the next words are still in the box: ' + say.value, say.value === 'Two' && talk.querySelector('li p').textContent === 'One.');
+    say.value = '';
+    say.oninput();
+    talk.remove();
+  }
+  window.fetch = realFetch;
+  await showProfile(visit);
   // Safari can run app.js before style.css is there: no gap between the columns yet, but the works
   const bare = document.body.appendChild(make('div'));
   let drawn = true;
@@ -1441,6 +1596,8 @@ async function play() {
   {
     const body = $('account-body');
     check('centuries have names', [-5, -1, 1, 2, 3, 11, 21].map(centuryName).join() === '5th century BCE,1st century BCE,1st century,2nd century,3rd century,11th century,21st century');
+    const years = { '1789': 1789, '300BC': -300, '300 BCE': -300, '300av': -300, '−300': -300, '-300': -300, '300 av. J.-C.': -300, 'avril 1889': 1889, '1789-1799': 1789, '1 500': 1500, '1,500': 1500, '18th century': 1750, '3e siècle av. J.-C.': -250, 'soon': 0 };
+    for (const [typed, year] of Object.entries(years)) check(`a year: ${typed} is ${yearOf(typed)}`, yearOf(typed) === year);
     await showTime();
     await until('the centuries', () => body.querySelector('.through-time .year-form'));
     const form = body.querySelector('.year-form');
@@ -1479,6 +1636,7 @@ async function play() {
     body.querySelector('.poem-form').remove();
 
     const realFetch = window.fetch;
+    const cutNotes = (url, ...rest) => toNotes(url) ? Promise.reject(new TypeError('cut')) : realFetch(url, ...rest);
     const noteOf = async id => (await getJSON(`/api/work/${id}/note`)).body;
     const box = () => $('work-note').querySelector('textarea');
     const type = text => {
@@ -1526,6 +1684,43 @@ async function play() {
       await post('/api/notes', { art_id: 1, text: 'from the other tab' });
       type('from this one');
       await until('both texts', async () => await noteOf(1) === 'from the other tab\n\nfrom this one' && box().value.startsWith('from the other tab'));
+      // two tabs and a cut line: nobody writes over the other
+      window.fetch = cutNotes;
+      type('tab one');
+      noteWaits('1/othertab', { text: 'tab two', was: box().value && noteOnScreen.was });
+      await until('both wait', () => !sendingNotes && Object.keys(notesWaiting()).length === 2);
+      window.fetch = realFetch;
+      dispatchEvent(new Event('online'));
+      await until('tab one and tab two', async () => !someNoteWaits() && ['tab one', 'tab two'].every(words => box().value.includes(words)) && await noteOf(1) === box().value);
+      // saved, but the answer was lost: what you take out after it stays out
+      window.fetch = async (url, ...rest) => {
+        const answer = await realFetch(url, ...rest);
+        if (toNotes(url)) throw new TypeError('cut');
+        return answer;
+      };
+      type('I hate this blue');
+      box().onblur();
+      await until('the answer is lost', async () => !sendingNotes && await noteOf(1) === 'I hate this blue');
+      window.fetch = realFetch;
+      type('I love it');
+      box().onblur();
+      await until('only the last', async () => await noteOf(1) === 'I love it' && !someNoteWaits());
+      // it changed on your phone while you looked elsewhere
+      await post('/api/notes', { art_id: 1, text: 'from the phone' });
+      dispatchEvent(new Event('focus'));
+      await until('the text of now', () => box().value === 'from the phone');
+      type('x'.repeat(4003));
+      check('too long: it says so', $('work-note').textContent.includes('Letters to take out: 3'));
+      type('short');
+      await until('short again', async () => await noteOf(1) === 'short' && !someNoteWaits());
+      // a log out asks first
+      window.fetch = cutNotes;
+      type('not yet');
+      const sure = window.confirm;
+      let asked = 0;
+      window.confirm = () => { asked++; return false; };
+      check('you stay', await notesLeft() === false && asked === 1);
+      window.confirm = sure;
       // the next person here gets nothing of it
       const you = me.username;
       window.fetch = (url, ...rest) => toNotes(url) ? Promise.reject(new TypeError('cut')) : realFetch(url, ...rest);
@@ -1635,6 +1830,20 @@ async function play() {
     check('the last page', open() === 'Leaf 1' && body.querySelector('.turn-page button:last-child').disabled);
     body.querySelector('.turn-page button').click();
     await showBooklet(Number(location.hash.slice(9)));
+    {
+      const print = window.print;
+      let printed = false;
+      window.print = () => { printed = true; };
+      const real = aboutWork({ id: 1, title: 'far' });  // on a closed page: never near the screen
+      const far = real.querySelector('img');
+      let wanted = 0;
+      far.ask = () => { wanted++; far.src = '/icon.png'; };
+      body.querySelector('.booklet').append(real);
+      [...body.querySelectorAll('.poem-tools button')].find(button => button.textContent === 'Print').click();
+      await until('printed, with every picture', () => printed && wanted && far.complete);
+      window.print = print;
+      real.remove();
+    }
     if (visit === 'tablet') {  // it blocks storage: nothing to remember
       check('no page to go on at', !body.querySelector('.bookmark'));
       body.querySelector('.turn-page button:last-child').click();

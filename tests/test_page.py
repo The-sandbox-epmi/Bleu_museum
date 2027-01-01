@@ -101,7 +101,7 @@ class Visited(server.Handler):
             self.wfile.write(sound[start:start + 200_000])
             while lines[name] in ("short", "silent") and time.time() < end:
                 time.sleep(.05)
-            if lines[name] != "cut":
+            if lines[name] not in ("cut", "gone"):
                 self.wfile.write(sound[start + 200_000:])
 
     def receive(self, size):

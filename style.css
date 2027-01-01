@@ -3544,6 +3544,7 @@ main:has(~ #now-playing) {
 
 .ages > li {
   position: relative;
+  scroll-margin-top: 84px;
 }
 
 .ages > li::before {  /* a dot on the line */
@@ -3572,10 +3573,22 @@ main:has(~ #now-playing) {
 
 .ages .work-card img {
   height: min(44vh, 20rem);
+  object-position: left top;  /* under its century */
 }
 
 .year-form {
   margin-top: 28px;
+}
+
+.through-time .year-form + .field {
+  margin-top: 20px;
+}
+
+@media (max-width: 640px) {  /* under the logo */
+  .through-time > h2:first-child,
+  .artist-room {
+    padding-top: 20px;
+  }
 }
 
 /* your notes */

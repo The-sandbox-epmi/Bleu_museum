@@ -2376,11 +2376,12 @@ class PoemsThatAnswer(Base):
         self.assertEqual([n["art_id"] for n in users_db.notes(self.alice)], [2, 1])
         self.assertEqual(users_db.notes(self.bob), [])
         self.assertRefused(401, ask, "/api/notes")
-        self.assertRefused(400, users_db.write_note, self.alice, 1, "x" * 4101)
+        self.assertRefused(400, users_db.write_note, self.alice, 1, "x" * 4001)
         self.assertRefused(409, lambda: users_db.write_note(self.alice, 1, "Mine", "Something older"))
         self.assertEqual(users_db.note(self.alice, 1), "The blue\n\nof the door")
         self.assertEqual(users_db.write_note(self.alice, 1, " Mine ", "The blue\n\nof the door"), "Mine")
         self.assertEqual(users_db.write_note(self.alice, 1, "Mine", "The blue\n\nof the door"), "Mine")  # sent twice: the answer was lost
+        self.assertEqual(users_db.write_note(self.alice, 1, "Less", "The blue\n\nof the door", ["Mine ", "Less"]), "Less")  # its own, not another tab's
         users_db.write_note(self.alice, 1, " ")  # emptied
         self.assertEqual([n["body"] for n in users_db.notes(self.alice)], ["Gold"])
         self.assertEqual([n["body"] for n in users_db.export_data(self.alice)["notes"]], ["Gold"])
@@ -2647,6 +2648,7 @@ class LookFurther(TinyMuseum, Base):
         self.assertEqual(ask("/api/time/1789", self.bob)["poems"], [])
         self.assertEqual([w["id"] for w in ask("/api/time/-300")["works"]], [1])
         self.assertEqual(ask("/api/time/3")["works"], [])
+        self.assertEqual([w["id"] for w in ask("/api/time/1789?skip=1")["works"]], [3])
         for wrong in ("0", "9999"):
             self.assertRefused(404, ask, "/api/time/" + wrong)
 

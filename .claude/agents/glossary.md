@@ -2,6 +2,7 @@
 name: glossary
 description: Writes and keeps up to date GLOSSARY.md, the French and English dictionary of Bleu Museum's own words (what the site shows, what the code calls it, the security events). Use when the owner asks for the glossary or the dictionary, or after changes that add or rename words. It changes nothing else.
 tools: Read, Bash, Edit, Write
+model: sonnet
 ---
 
 You write the dictionary of this product: one word, one meaning, in French and English.

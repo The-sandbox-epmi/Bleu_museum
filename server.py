@@ -505,13 +505,13 @@ def centuries():
     return [{"century": c, "work": works[best[c]]} for c in sorted(best)]
 
 
-def made_in(year, uid):
+def made_in(year, uid, skip=0):
     """What was made in a year (-300 = 300 BC), the best known first, then the surest dates. And what people here wrote about all of it."""
     with closing(connect()) as con:
         found = con.execute("""SELECT a.id FROM art a LEFT JOIN images i ON i.id = a.id WHERE a.y0 <> 0 AND a.y0 <= ? AND a.y1 >= ? AND a.y1 - a.y0 <= ? AND coalesce(i.small, 'not asked') <> ''
                                ORDER BY a.highlight DESC, a.y1 - a.y0, a.id""", (year, year, 20 if year > 1400 else 100)).fetchall()
     ids = [r["id"] for r in found]
-    return {"year": year, "count": len(ids), "works": arts(ids[:24]), "poems": users_db.written_about(ids, uid)}
+    return {"year": year, "count": len(ids), "works": arts(ids[max(0, skip):][:24]), "poems": users_db.written_about(ids, uid)}
 
 
 def works_named(word):
@@ -1449,7 +1449,7 @@ class Handler(BaseHTTPRequestHandler):
         if m := re.fullmatch(r"/api/time/(-?\d{1,4})", u.path):
             if not int(m[1]) or int(m[1]) > datetime.now().year:
                 raise users_db.Bad(404, "No such year")
-            return made_in(int(m[1]), uid)
+            return made_in(int(m[1]), uid, num(parse_qs(u.query), "skip"))
         if m := re.fullmatch(r"/api/pair/(\d{1,9})/(\d{1,9})", u.path):
             return {"works": (two := two_works(m)), **users_db.preferred(uid, *(w["id"] for w in two))}
         if u.path == "/api/me":
@@ -1736,7 +1736,7 @@ class Handler(BaseHTTPRequestHandler):
             return users_db.preferred(uid, *two)
         if u.path == "/api/notes":
             f = form()
-            return {"body": users_db.write_note(uid, art_id_of(f), f.get("text"), f.get("was"))}
+            return {"body": users_db.write_note(uid, art_id_of(f), f.get("text"), f.get("was"), f.get("sent"))}
         if u.path == "/api/guess":
             return guess_game(uid, form())
         if m := re.fullmatch(r"/api/guess/(challenge|show)", u.path):

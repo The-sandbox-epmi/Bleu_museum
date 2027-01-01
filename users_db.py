@@ -1809,15 +1809,17 @@ def notes(uid):
         return [dict(r) for r in con.execute("SELECT art_id, body, changed FROM notes WHERE user_id = ? ORDER BY changed DESC, art_id DESC", (uid,))]
 
 
-def write_note(uid, art_id, body, was=None):
+def write_note(uid, art_id, body, was=None, sent=None):
     """An empty one goes away. was = what you had on the screen when you began: if it's something else by now (another tab,
-    another device), refused, with the text of now. Returns what is kept."""
-    body = without_gaps(text(body, "Note", 0, 4100))  # the page stops at 2,000: two texts of it, put together
+    another device), refused, with the text of now. sent = what this page sent already, maybe without an answer: that isn't
+    someone else's text. Returns what is kept."""
+    body = without_gaps(text(body, "Note", 0, 4000))
+    sent = [without_gaps(text(s, "Note", 0, 4000)) for s in sent[-9:]] if isinstance(sent, list) else []
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")
         now = con.execute("SELECT body FROM notes WHERE user_id = ? AND art_id = ?", (uid, art_id)).fetchone()
         now = now["body"] if now else ""
-        if was is not None and now not in (was, body):
+        if was is not None and now not in (was, body, *sent):
             raise Bad(409, "This note changed somewhere else too: both texts are here", now=now)
         if not body:
             con.execute("DELETE FROM notes WHERE user_id = ? AND art_id = ?", (uid, art_id))

@@ -98,6 +98,12 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | Postcard | Carte postale | A work and a few words, for one person. | table `postcards`, `send_postcard()`, `showPostcard()` |
 | You both love | Vos goûts en commun | Artists and works two people share, from what is public. | `in_common()`, `commonSection()` |
 | Words on the wall | Mots au mur | A few words under a work in a collection, by who saved it there. | `collection_items.words`, `set_words()`, `wordsUnder()` |
+| Booklet | Recueil | Your poems in an order you chose. Others read the public ones. | tables `booklets`, `booklet_poems`, `showBooklet()` |
+| Museum card | Carte du musée | Your numbers, rooms and stamps. Only you see it. | `#card`, `museum_card()` |
+| Stamp | Tampon | A first, kept for good. 3 at most on your profile. | table `stamps`, `STAMPS` |
+| Room | Salle | A part of a collection, with a title. It starts with a work and follows it. | `collection_items.room`, `pics.room`, `set_room()` |
+| Guest book | Livre d’or | A page each, under a collection. | table `guests`, `write_in()`, `tear_out()` |
+| Reading | Lecture | A recording of someone's profile that reads a poem, or their own lines after a haiku. | table `readings`, `lend_voice()`, `hearAll()` |
 | Find this | Trouvez ceci | A postcard whose detail you find before you read it. | `postcards.hunt`, `found_postcard()` |
 | Postcards you sent | Vos cartes envoyées | Also the ones on their way to a chosen day: those can be taken back. | `#sent`, `sent_postcards()`, `take_back()` |
 | The loved line | Le vers aimé | The line with the most hearts in a poem, one heart per person. | table `line_hearts`, `love_line()`, `lovedLines()` |

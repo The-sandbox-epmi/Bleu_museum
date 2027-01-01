@@ -183,13 +183,17 @@ function makeWall(grid) {
   });
 
   function setHeight(card, height) {
-    card.rows = Math.ceil((height + CARD_GAP) / 8);  // round UP: else the next card overlaps it
+    card.rows = Math.ceil((height + (card.isTitle ? 12 : CARD_GAP)) / 8);  // round UP: else the next card overlaps it
   }
 
   // Each card gets its column once, the shortest one then. Left to the browser, one picture
   // loading sent the cards after it to other columns: the wall kept reshuffling under your eyes.
   function place(cards) {
     for (const card of cards) {
+      if (card.isTitle) {  // the title of a room: all the width, and the next ones start under it
+        columns.fill(Math.max(...columns) + card.rows);
+        continue;
+      }
       card.column = columns.indexOf(Math.min(...columns));
       columns[card.column] += card.rows;
     }
@@ -200,6 +204,12 @@ function makeWall(grid) {
   function pack() {
     columns.fill(0);
     for (const card of grid.children) {
+      if (card.isTitle) {
+        const top = Math.max(...columns);
+        card.style.gridArea = card.spot = `${top + 1} / 1 / span ${card.rows} / -1`;
+        columns.fill(top + card.rows);
+        continue;
+      }
       const spot = `${columns[card.column] + 1} / ${card.column + 1} / span ${card.rows}`;
       if (card.spot !== spot) card.style.gridArea = card.spot = spot;
       columns[card.column] += card.rows;
@@ -234,6 +244,10 @@ function makeWall(grid) {
     add(cards) {
       const width = countColumns();
       for (const card of cards) {
+        if (card.isTitle) {
+          setHeight(card, 60);
+          continue;
+        }
         const lines = card.work.poem ? 5 + Math.min(14, card.work.poem.body.split('\n').length) : 0;  // its margins, title, author and lines, 26px each
         const art = card.querySelector('.frame') ? width * (shapeOf(card.work) || 1.25) + LABEL_HEIGHT : card.work.poem ? 0 : 150;  // a poem alone has none
         const height = art + lines * 26;
@@ -1134,7 +1148,12 @@ function readOn() {
     };
     return sentence;
   });
-  round.sentences.at(-1).onend = () => isOver() || hush();
+  round.sentences.at(-1).onend = () => {
+    if (isOver()) return;
+    const { next } = speaking;
+    hush();
+    next?.();
+  };
   for (const sentence of round.sentences) speechSynthesis.speak(sentence);
   watch('');
   showPlayer();
@@ -1319,16 +1338,17 @@ function searchLink(text, className = 'quiet') {
 }
 
 // leave what's open and search the whole collection, not only highlights
-function searchFor(text) {
+function searchFor(text, room = '') {  // room = the best known works of a department instead
   stayHere = $('viewer').open;  // a new search, not a step Back
   if (location.hash && !stayHere) history.pushState(null, '', location.pathname + location.search);  // Back = your profile
   $('viewer').close();
   $('account').close();
   $('search').value = text;
   $('sort').value = 'best';
-  $('department').value = $('era').value = '';
-  $('highlights').ariaPressed = 'false';
-  widening = 'did';
+  $('department').value = room;
+  $('era').value = '';
+  $('highlights').ariaPressed = String(Boolean(room));
+  widening = room ? 'no' : 'did';
   setTitle();
   scrollTo({ top: 0 });
   newSearch();
@@ -1764,6 +1784,7 @@ $('next').onclick = () => goTo(1);
 $('close').onclick = closeViewer;
 $('viewer').oncancel = event => {  // Esc
   event.preventDefault();
+  if (hunting) return showSpot(null);  // gives up the hunt, without an answer
   if (spotMoved) return spotMoved();  // you were placing a spot: only that ends
   closeViewer();
 };
@@ -2255,15 +2276,17 @@ function route(back = false) {
   if (send) return showSending(Number(send[1]), send[2]);
   const artist = location.hash.match(/^#artist\/(.+)$/);
   if (artist) return showArtist(new URLSearchParams('name=' + artist[1].replaceAll('+', '%2B').replaceAll('&', '%26')).get('name'));  // decodes, and never throws
-  const match = location.hash.match(/^#(user|collection|poem|hang|postcard)\/(\w+)$/);
+  const match = location.hash.match(/^#(user|collection|poem|hang|postcard|booklet)\/(\w+)$/);
   if (match?.[1] === 'user') showProfile(match[2]);
   else if (match?.[1] === 'collection') showCollection(Number(match[2]));
   else if (match?.[1] === 'poem') showPoem(Number(match[2]));
+  else if (match?.[1] === 'booklet') showBooklet(Number(match[2]));
   else if (match?.[1] === 'postcard') showPostcard(Number(match[2]));
   else if (match?.[1] === 'hang') showHung(Number(match[2]));
   else if (location.hash === '#sent') showSent();
   else if (location.hash === '#awake') showAwake();
   else if (location.hash === '#guess') showGuess();
+  else if (location.hash === '#card') showCard();
   else if (/^#year\/20\d\d$/.test(location.hash)) showYear(Number(location.hash.slice(6)));
   else if (location.hash === '#settings') me ? showSettings() : showLogin(showSettings);  // log in, then on to Settings
   else {
@@ -2619,6 +2642,11 @@ async function showProfile(username) {
     names.append(bio);
     if (profile.bio.length > 330 || profile.bio.split('\n').length > 6) names.append(fold(bio, t('Read the whole bio')));  // the page is about what they made
   }
+  if (profile.stamps.length) {
+    const shown = make('ul', 'stamps');
+    shown.append(...profile.stamps.filter(name => name in STAMPS).map(name => stampOf(name)));
+    names.append(shown);
+  }
   head.append(makeAvatar('avatar', profile.avatar), names, statsLine(profile));
   head.append(profileActions(profile));
 
@@ -2646,6 +2674,7 @@ async function showProfile(username) {
   if (profile.mine || profile.artists.length) parts.push(named('part-artists', artistSection(profile)));
   if (profile.mine || profile.shelf.length) parts.push(named('part-shelf', shelfSection(profile)));
   if (profile.mine || profile.poems.length) parts.push(named('part-poems', poemSection(profile)));
+  if (profile.booklets.length || profile.mine && profile.poems.length > 1) parts.push(bookletSection(profile));
   if (profile.liked?.length) parts.push(likedPoems(profile.liked));
   if (profile.mine) {
     let list = followingSection(profile.following);
@@ -2660,7 +2689,7 @@ async function showProfile(username) {
     if (profile.meet?.length) parts.push(sectionOf(t('People to discover'), peopleToMeet(profile.meet, again)));
   }
   if (profile.mine && profile.recent?.length) parts.push(sectionOf(t('Recently opened'), recentCard(profile.recent)));
-  if (profile.mine && !winter) parts.push(cardWith(yearRow(profile)));
+  if (profile.mine && !winter) parts.push(cardWith(cardRow(), yearRow(profile)));
   if (profile.mine && profile.taste?.length) parts.push(sectionOf(t('Your taste'), tasteCard(profile.taste)));
   if (me && !profile.mine) {
     const foot = make('div', 'profile-foot');
@@ -2772,7 +2801,7 @@ function short(text, max = 40) {
 
 function plural(n, word) {
   const many = language === 'fr' ? n >= 2 : n !== 1;  // French: 0 œuvre
-  return `${n.toLocaleString(LOCALE)} ${language === 'fr' ? PLURALS[word][Number(many)] : !many ? word : word === 'person' ? 'people' : word === 'story' ? 'stories' : word + 's'}`;
+  return `${n.toLocaleString(LOCALE)} ${language === 'fr' ? PLURALS[word][Number(many)] : !many ? word : word === 'person' ? 'people' : /(story|century)$/.test(word) ? word.slice(0, -1) + 'ies' : word + 's'}`;
 }
 
 // Only what there is: a new profile doesn't start with zeros
@@ -2882,7 +2911,7 @@ function memorySection({ memories = [], joined }, withYear) {
     row.onclick = () => memory.poem_id ? showPoem(memory.poem_id) : memory.art ? openLinkedWork(memory.art_id) : document.getElementById('part-shelf')?.scrollIntoView();
     return row;
   }));
-  if (withYear) card.append(yearRow({ joined }));
+  if (withYear) card.append(cardRow(), yearRow({ joined }));
   return sectionOf(memories.length ? t('On this day') : t('Looking back'), card);
 }
 function yearRow({ joined }) {
@@ -2891,6 +2920,100 @@ function yearRow({ joined }) {
   const row = make('button', 'quiet row', t`Your year ${year} in the museum`);
   row.onclick = () => showYear(year);
   return row;
+}
+
+function cardRow() {
+  const row = make('button', 'quiet row', t('Your museum card'));
+  row.onclick = showCard;
+  return row;
+}
+
+// The stamps of the museum card: what is drawn on it (an icon of .tile, or a few letters), its name, how to get it
+const STAMPS = {
+  work: ['1', t('First look'), t('Open a work')],
+  hundred: ['100', t('A hundred works'), t('Open 100 works')],
+  rooms: ['10', t('Ten rooms'), t('Open a work from 10 rooms')],
+  'all rooms': ['19', t('The whole museum'), t('Open a work from every room')],
+  old: ['−1', t('Before year 1'), t('Open a work made before year 1')],
+  centuries: ['XX', t('Twenty centuries'), t('Open works from 20 centuries')],
+  poem: ['poem', t('First poem'), t('Write your first poem')],
+  turn: ['5·7·5', t('Two hands'), t('Go on from someone’s haiku')],
+  voice: ['recording', t('Your voice'), t('Record something for your profile')],
+  collection: ['collection', t('First collection'), t('Save a work in a collection')],
+  postcard: ['mail', t('First postcard'), t('Send a postcard')],
+  guest: ['book', t('Signed'), t('Sign a guest book')],
+  guess: ['?', t('First guess'), t('Play “Guess the year”')],
+};
+function stampOf(name, tag = 'li') {
+  const [drawn, title] = STAMPS[name];
+  const stamp = make(tag, 'stamp');
+  const ink = make('span', /^[a-z]{4,}$/.test(drawn) ? 'ink tile ' + drawn : 'ink', /^[a-z]{4,}$/.test(drawn) ? '' : drawn);
+  ink.ariaHidden = 'true';
+  stamp.append(ink, make('span', '', title));
+  return stamp;
+}
+
+// #card: your numbers, the rooms you never went to, and your stamps. Only you see it
+async function showCard() {
+  if (!me) return showLogin(showCard);
+  const card = await fetchPage('/api/card', '#card', showCard, []);
+  if (!card) return;
+  const page = make('article', 'year museum-card');
+  page.append(make('h2', '', t('Your museum card')), make('p', 'soft', t('Only you see this page.')));
+  const been = card.rooms.filter(room => room.opened);
+  const list = make('ul', 'numbers');
+  for (const [count, word, rest] of [[card.works, 'work', t('opened')], [card.centuries, 'century', t('crossed')]]) {
+    const [, number, name] = plural(count, word).match(/^([\d\s.,]+)\s(.+)$/u);
+    const tile = make('li');
+    tile.append(make('b', number.length > 6 ? 'long' : '', number), make('span', '', name + ' ' + (language === 'fr' && count < 2 ? rest.replace(/s$/, '') : rest)));
+    list.append(tile);
+  }
+  const rooms = make('li');
+  rooms.append(make('b', '', String(been.length)), make('span', '', t`of ${card.rooms.length} rooms`));
+  list.firstChild.after(rooms);
+  page.append(list);
+
+  const mine = new Map(card.stamps.map(stamp => [stamp.name, stamp]));
+  const grid = make('ul', 'stamps all');
+  const count = make('p', 'soft');
+  const say = () => { count.textContent = mine.size ? t`${plural([...mine.values()].filter(stamp => stamp.shown).length, 'stamp')} on your profile, 3 at most. Press one of yours to show it.` : t('Your first one comes when you open a work.'); };
+  for (const name of Object.keys(STAMPS).sort((a, b) => mine.has(b) - mine.has(a))) {
+    const got = mine.get(name);
+    const item = make('li');
+    const stamp = stampOf(name, got ? 'button' : 'div');
+    stamp.classList.toggle('to-get', !got);
+    stamp.append(make('span', 'soft', got ? fromSqlite(got.created).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric' }) : STAMPS[name][2]));
+    if (got) {
+      stamp.ariaPressed = String(Boolean(got.shown));
+      stamp.onclick = async () => {
+        const shown = [...mine.values()].filter(other => other.shown).map(other => other.name);
+        if (!got.shown && shown.length > 2) return toast(t('3 stamps at most: press one to take it off first'));
+        stamp.disabled = true;
+        if (await postOrToast('/api/card', { show: got.shown ? shown.filter(other => other !== name) : [...shown, name] })) {
+          got.shown = !got.shown;
+          stamp.ariaPressed = String(got.shown);
+          say();
+        }
+        stamp.disabled = false;
+        stamp.focus({ preventScroll: true });
+      };
+    }
+    item.append(stamp);
+    grid.append(item);
+  }
+  say();
+  page.append(sectionOf(t('Stamps'), count, grid));
+
+  const never = card.rooms.filter(room => !room.opened);
+  const row = ({ name, opened }) => {
+    const go = make('button', 'quiet row fact');
+    go.append(make('b', '', t(name)), make('span', 'soft', opened ? plural(opened, 'work') : t('See its best known works')));
+    go.onclick = () => searchFor('', name);
+    return go;
+  };
+  if (never.length) page.append(sectionOf(t('Rooms you never visited'), cardWith(...never.map(row))));
+  if (been.length) page.append(sectionOf(t('Your rooms'), cardWith(...been.sort((a, b) => b.opened - a.opened).map(row))));
+  showPage('#card', t('Your museum card'), page);
 }
 
 // #year/2026: what you did here, for you alone
@@ -2968,6 +3091,8 @@ function newsSection(news) {
       : what === 'postcard' ? t`${display_name} sent you a postcard`
       : what === 'poem for you' ? t`${display_name} wrote “${about}” for you`
       : what === 'poem answer' ? t`${display_name} answered your poem with “${about}”`
+      : what === 'guest' ? t`${display_name} signed the guest book of “${about}”`
+      : what === 'reading' ? t`${display_name} read “${about}” aloud`
       : what === 'line hearts' ? t`${plural(count, 'heart')} on a line of “${about}”`
       : what === 'challenge' ? t`${display_name} challenged you: guess the year`
       : what === 'challenge answered' ? t`${display_name} got ${item.points}, and you ${item.yours}`
@@ -2986,7 +3111,7 @@ function newsSection(news) {
     }
     row.prepend(avatar !== undefined ? makeAvatar('avatar', avatar) : make('span', 'tile ' + (what.endsWith('hearts') ? 'heart' : 'friend')), words);
     if (what === 'followers') row.disabled = true;  // nobody sees who: nothing to open
-    else row.onclick = () => what === 'postcard' ? showPostcard(item.postcard) : what.startsWith('challenge') ? item.day === new Date().toISOString().slice(0, 10) ? showGuess() : showProfile(item.username) : what === 'collection hearts' ? showCollection(item.collection) : /^(song|book|recording) /.test(what) ? document.getElementById('part-shelf')?.scrollIntoView() : what === 'invite' ? showCollection(item.collection) : openTold(item);
+    else row.onclick = () => what === 'postcard' ? showPostcard(item.postcard) : what.startsWith('challenge') ? item.day === new Date().toISOString().slice(0, 10) ? showGuess() : showProfile(item.username) : what === 'collection hearts' || what === 'guest' ? showCollection(item.collection) : /^(song|book|recording) /.test(what) ? document.getElementById('part-shelf')?.scrollIntoView() : what === 'invite' ? showCollection(item.collection) : openTold(item);
     return row;
   };
   const fresh = news.filter(item => item.new).length;
@@ -4059,6 +4184,7 @@ function thingRow(thing, tools = []) {
       linkTo(thing.art ? thing.artist : words, () => searchFor(thing.artist), goes).setAttribute('aria-label', words);
     }
   }
+  if (thing.reads) linkTo(t`Reads “${short(thing.reads.title)}”`, () => leaveViewer('#poem/' + thing.reads.id));
   const mine = thing.username ? thing.username === me?.username : !thing.theirs;
   const heart = heartOf(thing, mine, '/api/shelf/' + thing.id, thing.title, t`To like “${short(thing.title)}”`);
   if (heart) links.prepend(heart);
@@ -4944,6 +5070,200 @@ function deletePoemButton(poem, then) {
 // The poems on a profile, the newest first. A long one is folded until you open it.
 const openPoems = new Map();   // id -> open or folded, the poems where you chose: still so when you come back
 const unfolded = new Set();  // the profiles where you pressed "Show more": still so when you come Back from a poem
+// Booklets: your poems one after the other, in the order you chose
+function bookletSection({ mine, booklets, poems }) {
+  const card = cardWith(...booklets.map(({ id, title, poems: count }) => {
+    const row = make('button', 'quiet row', title);
+    row.append(make('span', 'soft whose', plural(count, 'poem')));
+    row.onclick = () => showBooklet(id);
+    return row;
+  }));
+  if (mine) {
+    const add = make('button', 'quiet add', t('+ New booklet'));
+    add.onclick = () => {
+      const form = bookletForm({ poems: [] }, poems, showBooklet, () => {
+        form.replaceWith(add);
+        add.focus({ preventScroll: true });
+      });
+      add.replaceWith(form);
+      form.querySelector('input').focus();
+    };
+    card.append(add);
+  }
+  return sectionOf(t('Booklets'), card);
+}
+
+// booklet = { id, title, poems }, or without an id for a new one. poems: all yours. Press them in the order you want
+function bookletForm(booklet, poems, then, close) {
+  const title = field(t('Title'), 'text', booklet.title);
+  Object.assign(title.input, { required: true, maxLength: 100, saved: booklet.title });
+  const chosen = booklet.poems.map(({ id }) => id);
+  const box = make('div', 'pick-poems');
+  box.role = 'group';
+  box.ariaLabel = t('Its poems, in the order you press them');
+  const buttons = poems.map(({ id, title, public: open }) => {
+    const button = make('button', '', '');
+    button.type = 'button';
+    const number = make('span', 'number');
+    const name = make('span', '', title + (open ? '' : t(' · Private')));
+    name.dir = 'auto';
+    button.append(number, name);
+    button.say = () => {
+      const at = chosen.indexOf(id) + 1;
+      button.ariaPressed = String(at > 0);
+      number.textContent = at || '';
+    };
+    button.onclick = () => {
+      chosen.includes(id) ? chosen.splice(chosen.indexOf(id), 1) : chosen.push(id);
+      buttons.forEach(other => other.say());
+    };
+    button.say();
+    return button;
+  });
+  box.append(...buttons);
+  const form = makeForm('', [title, { label: make('p', 'soft', t('Its poems, in the order you press them')) }, { label: box }], t('Save'), async () => {
+    const { id } = await post('/api/booklets' + (booklet.id ? '/' + booklet.id : ''), { title: title.input.value, poems: chosen });
+    form.remove();  // saved: nothing for offerUnsaved()
+    then(id);
+  });
+  canClose(form, close);
+  return form;
+}
+
+// #booklet/12: a cover, then a poem a page. Printed: all its pages
+async function showBooklet(id) {
+  const booklet = await fetchPage('/api/booklets/' + id, '#booklet/' + id, () => showBooklet(id), [t('This booklet isn’t here'), t('It was deleted, or it’s private.')]);
+  if (!booklet) return;
+  const back = make('button', 'quiet back', booklet.mine ? t('Your profile') : booklet.display_name);
+  back.prepend(iconOf('previous'));
+  back.onclick = () => showProfile(booklet.username);
+  const book = make('article', 'booklet');
+  const pages = [make('section', 'poem-page front')];
+  const art = booklet.poems.find(poem => poem.art)?.art;
+  if (art) {
+    const image = make('img');
+    image.alt = '';
+    image.onerror = () => image.remove();
+    getImages(art).then(images => { image.src = images.large || images.small; }).catch(() => {});
+    pages[0].append(image);
+  }
+  pages[0].append(make('h2', '', booklet.title), make('p', 'soft', booklet.display_name));
+  const reads = booklet.poems.map(poem => {
+    const page = make('section', 'poem-page');
+    const title = make('h3', '', poem.title);
+    title.dir = 'auto';
+    const verses = versesOf(poem);
+    if (poem.art) page.append(aboutWork(poem.art));
+    page.append(title, verses);
+    const sound = poem.reading && soundPlayer(poem.reading);
+    if (sound) page.append(sound);
+    pages.push(page);
+    return { poem, verses, sound };
+  });
+
+  const turn = make('nav', 'turn-page');
+  const [before, after] = [['previous', t('Previous page'), -1], ['next', t('Next page'), 1]].map(([icon, name, step]) => {
+    const button = make('button');
+    button.append(iconOf(icon));
+    button.ariaLabel = button.title = name;
+    button.onclick = () => {
+      stop();
+      turnTo(at + step);
+    };
+    return button;
+  });
+  const where = make('span', 'soft');
+  where.role = 'status';
+  turn.append(before, where, after);
+  let at = 0;
+  const turnTo = page => {
+    at = Math.min(Math.max(page, 0), pages.length - 1);
+    pages.forEach((other, i) => other.classList.toggle('open', i === at));
+    where.textContent = at ? t`${at} of ${reads.length}` : t('Cover');
+    if (at === 0 && document.activeElement === before) after.focus({ preventScroll: true });
+    if (at === pages.length - 1 && document.activeElement === after) before.focus({ preventScroll: true });
+    before.disabled = at === 0;
+    after.disabled = at === pages.length - 1;
+  };
+
+  // read it all: with the writer's own voice where there is one
+  const hear = make('button', 'listen');
+  hear.append(...$('listen').cloneNode(true).childNodes);
+  let heard = -1;
+  const say = now => {
+    heard = now;
+    hear.lastChild.textContent = heard < 0 ? t('Hear it') : t('Stop');
+  };
+  const stop = () => {
+    if (heard < 0) return;
+    const { sound } = reads[heard];
+    say(-1);
+    if (speaking?.button === hear) hush();
+    sound?.querySelector('audio').pause();
+    say(-1);  // hush() writes its own word
+  };
+  const read = i => {
+    while (i < reads.length && !reads[i].sound && !window.speechSynthesis) i++;
+    if (i >= reads.length) return say(-1);
+    const { poem, verses, sound } = reads[i];
+    turnTo(i + 1);
+    say(i);
+    if (sound) return sound.querySelector('button').click();
+    listenToPoem(poem, verses, hear);
+    speaking.next = () => read(i + 1);
+  };
+  reads.forEach(({ sound }, i) => {
+    const audio = sound?.querySelector('audio');
+    audio?.addEventListener('ended', () => heard === i && !audio.error && read(i + 1));
+    audio?.addEventListener('pause', () => heard === i && !audio.ended && say(-1));
+  });
+  hear.onclick = () => heard >= 0 && (speaking?.button === hear || reads[heard].sound) ? stop() : read(Math.max(0, at - 1));
+  say(-1);
+
+  const tools = make('div', 'poem-tools');
+  if (reads.length && (window.speechSynthesis || reads.some(({ sound }) => sound))) tools.append(hear);
+  if (booklet.poems.some(poem => poem.public)) tools.append(shareButton(location.origin + '/#booklet/' + id));
+  const print = make('button', '', t('Print'));
+  print.onclick = () => window.print();
+  if (window.print) tools.append(print);
+  if (booklet.mine) {
+    const edit = make('button', 'quiet', t('Edit'));
+    edit.onclick = async () => {
+      const mine = await getJSON('/api/profile/' + encodeURIComponent(booklet.username)).catch(() => null);
+      if (!mine) return toast(SERVER_DOWN);
+      stop();
+      const form = bookletForm(booklet, mine.poems, showBooklet, () => {
+        form.replaceWith(book);
+        edit.focus({ preventScroll: true });
+      });
+      form.classList.add('card');
+      book.replaceWith(form);
+      form.querySelector('input').focus();
+    };
+    const remove = make('button', 'quiet danger', t('Delete'));
+    remove.onclick = async () => {
+      if (!confirm(t`Delete the booklet “${booklet.title}”? Its poems stay.`)) return;
+      if (!await postOrToast(`/api/booklets/${id}/delete`)) return;
+      history.replaceState(history.state, '', '#user/' + booklet.username);  // Back mustn't find it
+      showProfile(booklet.username);
+    };
+    tools.append(edit, remove);
+  } else if (me) tools.append(reportButton('booklet', id, booklet.title));
+  book.append(...pages, turn, tools);
+  let from = null;  // a finger that goes sideways turns the page
+  book.ontouchstart = ({ touches }) => { from = touches.length === 1 && !touches[0].target.closest('input') ? touches[0] : null; };
+  book.ontouchend = ({ changedTouches: [to] }) => {
+    const x = from ? to.clientX - from.clientX : 0;
+    if (Math.abs(x) > 60 && Math.abs(to.clientY - from.clientY) < 40) (x < 0 ? after : before).click();
+  };
+  turnTo(0);
+  showPage('#booklet/' + id, booklet.title, back, book);
+}
+window.addEventListener('keydown', event => {
+  if (!/^Arrow(Left|Right)$/.test(event.key) || event.ctrlKey || event.metaKey || event.altKey || event.target.closest?.('input, textarea, select') || $('viewer').open) return;
+  if ($('account').open) $('account-body').querySelector(event.key === 'ArrowLeft' ? '.turn-page button:first-child' : '.turn-page button:last-child')?.click();
+});
+
 function poemSection(profile) {
   const { mine, poems, username } = profile;
   const list = cardWith();
@@ -5127,13 +5447,14 @@ function voiceOf(body) {
   return count(FRENCH_WORDS) + words.filter(word => /[àâçèéêîôùûœ]/.test(word)).length > count(ENGLISH_WORDS) ? 'fr-FR' : 'en-US';
 }
 
-function listenToPoem(poem, verses) {
+function listenToPoem(poem, verses, whole) {  // whole = the button of a booklet: it starts at once, and reads only this one
   const button = make('button', 'listen');
   button.append(...$('listen').cloneNode(true).childNodes);
   button.lastChild.textContent = t('Listen');
   // a poem line by line, a story sentence by sentence: Chrome goes quiet in a long paragraph
   const partsOf = line => (isStory(poem) ? [...line.textContent.matchAll(/[^.!?…]*[.!?…]+[\s"'»”’)]*|[^.!?…]+$/g)] : [{ 0: line.textContent, index: 0 }])
     .filter(part => part[0].trim()).map(part => ({ text: line.firstChild, index: part.index, words: part[0].trimEnd() }));
+  if (whole) return readAloud(whole, [...verses.querySelectorAll('.verse')].flatMap(partsOf), voiceOf(poem.body), !poem.public);
   button.onclick = () => readAloud(button, [...(verses.closest('.poem-page') || verses).querySelectorAll('.verse')].flatMap(partsOf), voiceOf(poem.body), !poem.public);
   return button;
 }
@@ -5304,15 +5625,16 @@ function turnsOf(poem) {
         if (!confirm(t('Delete these lines? This cannot be undone.'))) return;
         if (!await postOrToast(`/api/turns/${turn.id}/delete`)) return;
         await showPoem(poem.id);
-        ($('account-body').querySelector('.turns > button') || focusable('.poem-page h2')).focus({ preventScroll: true });
+        ($('account-body').querySelector('.turns .go-on') || focusable('.poem-page h2')).focus({ preventScroll: true });
       };
       by.append(remove);
     }
     if (me && turn.username !== me.username) by.append(reportButton('turn', turn.id, t`the lines by ${turn.display_name}`));
-    box.append(versesOf({ kind: 'haiku', body: turn.body }), by);
+    const reading = poem.readings.find(({ turn_id }) => turn_id === turn.id);
+    box.append(versesOf({ kind: 'haiku', body: turn.body }), by, ...(reading ? [readingRow(poem, reading)] : turn.username === me?.username ? [lendVoice(poem, turn.id)] : []));
   }
   if (poem.next_lines) {
-    const go = make('button', '', t('Your turn: go on from here'));
+    const go = make('button', 'go-on', t('Your turn: go on from here'));
     const url = `/api/poems/${poem.id}/turns`;
     const last = poem.turns.at(-1)?.id || 0;
     const began = halfSaid.get(url);  // lines you typed before you left, or before someone was faster
@@ -5391,9 +5713,9 @@ async function showSending(id, to = '') {
   addRule(words, t('200 letters at most. Only the two of you can read it.'));
   const hunt = publicField(Boolean(began?.hunt), t('They find the detail before they can read it'));
   hunt.label.hidden = !spot;
-  const arrives = field(t('It arrives on (optional: now)'), 'date');
-  const dayFromNow = days => new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() + days, 12).toISOString().slice(0, 10);
-  Object.assign(arrives.input, { min: dayFromNow(1), max: dayFromNow(365), value: began?.day || '' });
+  const arrives = field(t('It arrives on, in the morning your time (optional: now)'), 'date');
+  const dayFromNow = days => new Date(Date.UTC(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() + days)).toISOString().slice(0, 10);  // your day, not London's
+  Object.assign(arrives.input, { min: dayFromNow(1), max: dayFromNow(366), value: began?.day || '' });
   for (const { input } of [hunt, arrives]) input.addEventListener('change', () => words.input.oninput());
   const form = makeForm('', [who, words, hunt, arrives], t('Send'), async () => {
     await post('/api/postcards', { to: who.input.value, art_id: work.id, text: words.input.value, spot, hunt: Boolean(spot) && hunt.input.checked, day: arrives.input.value, zone: ZONE });
@@ -5512,7 +5834,10 @@ async function showPostcard(id) {
     find.append(pieceOf({ id: card.art_id }, card.spot, () => find.remove()), make('b', '', t('Find this')), make('span', 'soft', t('Where is it in the picture? Then you can read the words.')));
     find.onclick = async () => {
       await openLinkedWork(card.art_id);
-      if (shown()[current]?.id === card.art_id) startHunt({ ...card, found: () => post(`/api/postcards/${id}/found`).then(() => { saveCount++; }, () => {}) }, find.querySelector('.piece').cloneNode(true));
+      if (shown()[current]?.id === card.art_id) startHunt({ ...card, found: () => post(`/api/postcards/${id}/found`).then(() => {
+        pageHash = '';  // the page under it, with its words
+        if (!$('viewer').open && location.hash === '#postcard/' + id) showPostcard(id);
+      }, () => {}) }, find.querySelector('.piece').cloneNode(true));
     };
     const skip = make('button', 'quiet', t('Just read it'));
     skip.onclick = read;
@@ -5551,18 +5876,17 @@ function postcardSection(cards, sentSome) {
     };
     row.append(more);
   };
-  const parts = [];
+  const card = make('div', 'taste');
   if (cards.length) {
     add(cards, cards.at(-1).id);
-    parts.push(make('div', 'taste'));
-    parts[0].append(row);
+    card.append(row);
   }
   if (sentSome) {
     const sent = make('button', 'quiet', t('The ones you sent'));
     sent.onclick = () => showSent();
-    parts.push(sent);
+    card.append(sent);
   }
-  return sectionOf(t('Postcards'), ...parts);
+  return sectionOf(t('Postcards'), card);
 }
 
 // On someone's profile: what you both love
@@ -5597,20 +5921,20 @@ async function showSent() {
     open.append(image);
     open.onclick = () => openLinkedWork(card.art_id);
     const side = make('div');
-    const to = make('button', 'quiet', card.display_name);
-    to.onclick = () => showProfile(card.username);
     const line = make('p', 'soft', t('To') + ' ');
+    const when = make('p', 'soft');
     const day = fromSqlite(card.created).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric' });
-    line.append(to, ' · ', card.on_its_way ? t`arrives on ${day}` : day);
+    line.append(nameLink(card.username, card.display_name));
+    when.textContent = card.on_its_way ? t`arrives on ${day}` : day;
     const words = make('p', 'said', card.body);
     words.dir = 'auto';
-    side.append(line, words);
+    side.append(line, when, words);
     if (card.on_its_way) {
       const stop = make('button', 'quiet danger', t('Take it back'));
       stop.onclick = async () => {
         if (!confirm(t('Take this postcard back? It will not arrive.'))) return;
-        if (!await postOrToast(`/api/postcards/${card.id}/back`)) return;
-        await showSent();
+        await postOrToast(`/api/postcards/${card.id}/back`);
+        await showSent();  // also after a no: another tab did it, or it has arrived
         focusable('#account-body h2')?.focus({ preventScroll: true });
       };
       side.append(stop);
@@ -6120,6 +6444,7 @@ function lovedLines(poem, verses, tools) {
     if (!me) return showLogin(() => showPoem(poem.id), t`To like “${short(poem.title)}”`);
     verses.classList.add('choosing');
     choose.textContent = t('Cancel');
+    toast(t('Press the line you love'));
     for (const [i, line] of lines().entries()) {
       const isMine = words[i] === poem.my_line;
       line.role = 'button';
@@ -6145,20 +6470,108 @@ function lovedLines(poem, verses, tools) {
         line.onclick();
       };
     }
-    (lines().find(line => line.ariaPressed === 'true') || lines()[0])?.focus({ preventScroll: true });
+    const first = lines().find(line => line.ariaPressed === 'true') || lines()[0];
+    first?.focus({ preventScroll: true });
+    first?.scrollIntoView({ block: 'center', behavior: calm.matches ? 'auto' : 'smooth' });
   };
   tools.insertBefore(choose, tools.querySelector('.quiet'));  // before Report
   return box;
 }
 
+// People read it: one of their recordings each
+function readingRow(poem, { id, turn_id, username, display_name, title, file, seconds }) {
+  const row = make('div', 'reading');
+  const line = make('p', 'soft');
+  if (!turn_id) {  // under their own lines, their name is there already
+    line.append(t('Read by') + ' ', nameLink(username, display_name), ' ');
+  }
+  if (poem.mine || username === me?.username) {
+    const off = make('button', 'quiet danger', t('Remove'));
+    off.setAttribute('aria-label', t`Remove the reading by ${display_name}`);
+    off.onclick = async () => {
+      if (username !== me?.username && !confirm(t('Take this reading off your poem? They can’t read it here any more.'))) return;
+      if (!await postOrToast(`/api/readings/${id}/delete`)) return;
+      await showPoem(poem.id);
+      keepKeyboard($('account-body').querySelector('.readings button'), focusable('.poem-page h2'));
+    };
+    line.append(off);
+  }
+  row.append(soundPlayer({ title, file, seconds }));
+  if (line.firstChild) row.prepend(line);
+  return row;
+}
+
+function lendVoice(poem, turn) {
+  const ask = make('button', '', t('Lend your voice'));
+  ask.onclick = async () => {
+    if (!me) return showLogin(() => showPoem(poem.id), t`To read “${short(poem.title)}”`);
+    const mine = await getJSON('/api/profile/' + me.username).catch(() => null);
+    if (!mine) return toast(SERVER_DOWN);
+    const recordings = mine.shelf.filter(thing => thing.kind === 'recording' && thing.public);
+    if (!recordings.length) return toast(t('Record yourself, then add it to your profile, public: you can choose it here'), { label: t('Your profile'), run: () => showProfile(me.username) });
+    const label = make('label', 'field', t('Which recording reads it?'));
+    const select = make('select');
+    select.append(...recordings.map(({ id, title }) => new Option(title, id)));
+    label.append(select);
+    const form = makeForm('', [{ label, input: select }], t('Save'), async () => {
+      await post(`/api/poems/${poem.id}/voice`, { recording: Number(select.value), turn });
+      form.remove();
+      await showPoem(poem.id);
+      keepKeyboard($('account-body').querySelector('.readings button'));
+      toast(t('People can hear you now'));
+    });
+    canClose(form, () => {
+      form.replaceWith(ask);
+      ask.focus({ preventScroll: true });
+    });
+    ask.replaceWith(form);
+    select.focus();
+  };
+  return ask;
+}
+
+// The haiku and the lines after it, each in the voice of who wrote them, one after the other
+function hearAll(parts) {
+  const button = make('button', 'listen');
+  button.append(...$('listen').cloneNode(true).childNodes);
+  const sounds = parts.map(({ player }) => player.querySelector('audio'));
+  let at = -1, yours = null;
+  const show = now => {
+    at = now;
+    if (at < 0) yours?.abort();
+    else if (!yours?.signal.aborted) parts[at].verses.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+    button.lastChild.textContent = at < 0 ? t('Hear them all') : t('Stop');
+    parts.forEach(({ verses }, i) => verses.classList.toggle('being-read', i === at));
+  };
+  const play = i => {
+    show(i);
+    if (sounds[i].paused) parts[i].player.querySelector('button').click();
+  };
+  sounds.forEach((sound, i) => {
+    sound.addEventListener('pause', () => at === i && !sound.ended && show(-1));
+    sound.addEventListener('ended', () => at === i && !sound.error && (i + 1 < sounds.length ? play(i + 1) : show(-1)));
+  });
+  button.onclick = () => {
+    if (at >= 0) return sounds[at].pause();
+    for (const sound of sounds) if (sound.readyState) sound.currentTime = 0;  // one was stopped in the middle
+    yours = new AbortController();  // once you scroll yourself, the page doesn't follow any more
+    for (const name of ['wheel', 'touchmove']) $('account').addEventListener(name, () => yours.abort(), { signal: yours.signal, passive: true });
+    play(0);
+  };
+  show(-1);
+  return button;
+}
+
 // "For Inès", under the title. Its writer chooses; who it's for can take their name off
 function forSomeone(poem, tools) {
   const line = make('p', 'soft for-someone');
-  const reload = () => showPoem(poem.id);
+  const reload = async () => {  // the keyboard stays there
+    await showPoem(poem.id);
+    const page = $('account-body');
+    (page.querySelector('.for-someone :is(a, button)') || [...page.querySelectorAll('.poem-tools button')].find(button => button.textContent === t('For someone')) || focusable('.poem-page h2'))?.focus({ preventScroll: true });
+  };
   if (poem.for) {
-    const name = make('button', 'quiet', poem.for.display_name);
-    name.onclick = () => showProfile(poem.for.username);
-    line.append(t('For') + ' ', name);
+    line.append(t('For') + ' ', nameLink(poem.for.username, poem.for.display_name));
     const isMe = poem.for.username === me?.username;
     if (poem.mine || isMe) {
       const off = make('button', 'quiet danger', isMe ? t('Take my name off') : t('Remove'));
@@ -6260,13 +6673,26 @@ async function showPoem(id) {
   if (poem.answered_by.length || poem.public && !poem.mine) {
     const replies = make('section', 'poem-replies');
     if (poem.answered_by.length) replies.append(make('h3', '', t('Poems that answer it')), cardWith(...poem.answered_by.map(reply => {
-      const row = make('button', 'quiet row news-row');
+      const box = make('div', 'row');
+      const row = make('button', 'quiet news-row');
       const words = make('span', '', reply.title);
       words.dir = 'auto';
       words.append(make('span', 'soft', t`${kindName(reply)} by ${reply.display_name}`));
       row.append(words);
       row.onclick = () => showPoem(reply.id);
-      return row;
+      box.append(row);
+      if (poem.mine) {
+        const off = make('button', 'quiet danger', t('Remove'));
+        off.setAttribute('aria-label', t`“${reply.title}” doesn’t answer yours any more`);
+        off.onclick = async () => {
+          if (!confirm(t('Take it off your poem? It stays on its writer’s profile.'))) return;
+          if (!await postOrToast(`/api/poems/${id}/untie`, { poem: reply.id })) return;
+          await showPoem(id);
+          ($('account-body').querySelector('.poem-replies .row button') || focusable('.poem-page h2'))?.focus({ preventScroll: true });
+        };
+        box.append(off);
+      }
+      return box;
     })));
     if (!poem.mine) {
       const reply = make('button', '', t('Answer with a poem'));
@@ -6277,6 +6703,21 @@ async function showPoem(id) {
   }
   const turns = turnsOf(poem);
   if (turns) verses.after(turns);
+  if (poem.public && !isStory(poem)) {
+    const whole = poem.readings.filter(({ turn_id }) => !turn_id);
+    const read = make('section', 'readings');
+    const rows = whole.map(reading => readingRow(poem, reading));
+    read.append(...rows, ...(whole.some(({ username }) => username === me?.username) ? [] : [lendVoice(poem)]));
+    const written = poem.turns.filter(({ body }) => body);
+    const own = rows[whole.findIndex(({ username }) => username === poem.username)];
+    const parts = [{ verses, player: own?.querySelector('.sound') }, ...[...turns?.querySelectorAll('.verses') || []].map(lines => ({ verses: lines, player: lines.nextElementSibling.nextElementSibling?.querySelector('.sound') }))];
+    if (written.length && parts.every(({ player }) => player)) {  // up here: you see the lines being read
+      const all = make('div', 'poem-tools');
+      all.append(hearAll(parts));
+      verses.before(all);
+    }
+    tools.after(read);
+  }
   const talk = make('section', 'poem-comments');
   if (poem.public) getJSON(`/api/poems/${id}/comments`).then(said => fillComments(talk, `/api/poems/${id}/comments`, said, t`To answer the poem “${short(poem.title)}”`)).catch(() => {});
   showPage('#poem/' + id, poem.title, back, page, talk, ...(poem.newer || poem.older ? [otherPoems(poem)] : []));
@@ -6757,6 +7198,130 @@ function logoutButton() {
 
 let editing = false;  // touch screens: are the tools on the works showing?
 
+// The titles of its rooms, above the wall: press one to walk there
+// the page was drawn again, or a box closed: the keyboard goes on from here, unless you went elsewhere
+function keepKeyboard(...choices) {
+  if (document.activeElement && document.activeElement !== document.body && document.activeElement !== $('account')) return;
+  choices.find(Boolean)?.focus({ preventScroll: true });
+}
+
+// a name in the middle of a sentence. A link, not a button: a long one goes on from the word before it
+function nameLink(username, name) {
+  const link = make('a', 'name-link', name);
+  link.href = '#user/' + username;
+  link.onclick = event => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey) return;
+    event.preventDefault();
+    showProfile(username);
+  };
+  return link;
+}
+
+function roomNames(titles) {
+  const nav = make('nav', 'rooms');
+  nav.setAttribute('aria-label', t('Rooms'));
+  nav.append(...titles.map(title => {
+    const go = make('button', '', title.first.work.room);
+    go.dir = 'auto';
+    go.onclick = () => {
+      title.focus({ preventScroll: true });
+      // at once, and again while the works near it get their real height. Until you scroll yourself
+      const page = $('account');
+      const yours = new AbortController();
+      for (const name of ['wheel', 'touchstart', 'keydown', 'pointerdown']) page.addEventListener(name, () => yours.abort(), { signal: yours.signal, passive: true });
+      setTimeout(() => yours.abort(), 2000);
+      const stay = () => {
+        if (yours.signal.aborted || !title.isConnected) return;
+        title.scrollIntoView();
+        requestAnimationFrame(stay);
+      };
+      stay();
+    };
+    return go;
+  }));
+  return nav;
+}
+
+// A page each, like at the end of an exhibition
+function guestBook(collection, reload) {
+  const { id, mine, guests, name } = collection;
+  const section = sectionOf(t('Guest book'));
+  const own = guests.find(({ username }) => username === me?.username);
+  const inBook = selector => $('account-body').querySelector('.guest-book ' + selector);
+  const list = guests.map(guest => {
+    const page = make('article', 'guest');
+    const words = make('p', 'said', guest.body);
+    words.dir = 'auto';
+    const by = make('p', 'soft');
+    by.append(nameLink(guest.username, guest.display_name), '\u00a0· ' + shortDate(guest.created));
+    if (mine) {
+      const out = make('button', 'quiet danger', t('Remove'));
+      out.setAttribute('aria-label', t`Remove the page by ${guest.display_name}`);
+      out.onclick = async () => {
+        if (!confirm(t('Take this page out of your guest book? They can’t write in it any more.'))) return;
+        if (!await postOrToast(`/api/guests/${guest.id}/delete`)) return;
+        await reload();
+        keepKeyboard(inBook('.danger'), $('account-body').querySelector('.owner'));
+      };
+      by.append(' ', out);
+    }
+    if (me && guest !== own) by.append(' ', reportButton('guest', guest.id, t`the page by ${guest.display_name}`));
+    page.append(words, by);
+    return page;
+  });
+  if (!mine) {
+    const ask = make('button', '', own ? t('Change your page') : t('Sign the guest book'));
+    ask.onclick = () => {
+      if (!me) return showLogin(() => showCollection(id), t`To sign the guest book of “${short(name)}”`);
+      const words = field(t('How was it?'), 'textarea', own?.body);
+      Object.assign(words.input, { maxLength: 300, rows: 3, dir: 'auto', saved: words.input.value, required: !own });
+      const form = makeForm('', [words], t('Sign'), async () => {
+        await post(`/api/collections/${id}/guest`, { text: words.input.value });
+        form.remove();
+        await reload();
+        keepKeyboard(inBook('button'));
+        toast(words.input.value.trim() ? t('You’re in the guest book') : t('Your page is gone'));
+      });
+      if (own) addRule(words, t('Empty: your page goes away.'));
+      canClose(form, () => {
+        form.replaceWith(ask);
+        ask.focus({ preventScroll: true });
+      });
+      ask.replaceWith(form);
+      words.input.focus();
+    };
+    section.append(ask);
+  }
+  section.append(...list.slice(0, 20));
+  if (list.length > 20) {
+    const more = make('button', 'quiet', t`Show ${list.length - 20} more`);
+    more.onclick = () => {
+      more.replaceWith(...list.slice(20));
+      list[20].tabIndex = -1;
+      list[20].focus({ preventScroll: true });
+    };
+    section.append(more);
+  }
+  section.classList.add('guest-book');
+  return section;
+}
+
+// Other people's collections with the same works in them
+function alikeSection(alike) {
+  return sectionOf(t('If you liked this one'), cardWith(...alike.map(({ id, name, display_name, common, art_id }) => {
+    const row = make('button', 'quiet row alike');
+    const image = make('img');
+    image.alt = '';
+    getImages({ id: art_id }).then(({ small, large }) => small || large ? image.src = small || large : image.remove()).catch(() => image.remove());
+    const words = make('span', '', name);
+    words.dir = 'auto';
+    words.append(make('span', 'soft', t`by ${display_name}` + ' · ' + t`${plural(common, 'work')} in common`));
+    row.append(image, words);
+    row.onclick = () => showCollection(id);
+    return row;
+  })));
+}
+
 async function showCollection(id) {
   const collection = await fetchPage('/api/collections/' + id, '#collection/' + id,
     () => showCollection(id), [t('This collection isn’t here'), t('It was deleted, or it’s private.')]);
@@ -6771,12 +7336,13 @@ async function showCollection(id) {
 
   // everything in the owner's order, as viewer-ready works (pictures have their links already)
   const everything = collection.items.map(item => item.type === 'art'
-    ? Object.assign(item.art, { position: item.position, by: item.by, line: item.words, voice: collection.voices[item.art_id] })
+    ? Object.assign(item.art, { position: item.position, by: item.by, line: item.words, room: item.room, voice: collection.voices[item.art_id] })
     : {
         id: 'picture-' + item.id,
         isPicture: true,
         picture: item,
         position: item.position,
+        room: item.room,
         title: item.title || t('Picture'),
         artist: t`Uploaded by ${collection.display_name}`,
         images: Promise.resolve(uploaded(item.filename)),
@@ -6820,6 +7386,7 @@ async function showCollection(id) {
   const touch = matchMedia('(hover: none)').matches;
   miniWatcher.disconnect();  // the last wall's cards are gone
   const cards = everything.map(miniCard);
+  const titles = cards.filter(({ work }) => work.room).map(roomTitle);
   if (everything.length === 0) {
     grid.classList.remove('masonry');
     grid.append(make('p', 'soft', collection.mine
@@ -6875,22 +7442,79 @@ async function showCollection(id) {
   if (collection.shared === 'joined') foot.append(leaveButton(collection));
   showPage('#collection/' + id, collection.name, owner, make('h2', '', collection.name), ...(collection.shared === 'invited' ? [invitation(collection, reload)] : []), make('p', 'bio', collection.description || ''),
               make('p', 'collection-meta', meta.join(' · ')), actions,
-              ...(canMove ? [hint] : []),
+              ...(titles.length > 1 ? [roomNames(titles)] : []), ...(canMove ? [hint] : []),
               grid, ...(collection.mine ? [dropZone(id, reload), editCollection(collection, reload)] : []),
-              ...(collection.mine || collection.members.length ? [togetherSection(collection, reload)] : []), ...(foot.firstChild ? [foot] : []));
+              ...(collection.mine || collection.members.length ? [togetherSection(collection, reload)] : []),
+              ...(everything.length && (collection.guests.length || !collection.mine) ? [guestBook(collection, reload)] : []), ...(collection.alike.length ? [alikeSection(collection.alike)] : []), ...(foot.firstChild ? [foot] : []));
   const wall = everything.length ? makeWall(grid) : null;  // now that the page is open: it needs its width
-  wall?.add(cards);
+  wall?.add(cards.flatMap(card => [...titles.filter(title => title.first === card), card]));
+  const reorder = wall?.reorder;
+  if (wall) wall.reorder = held => {  // a room starts with the work after its title
+    for (const title of titles) if (!title.nextElementSibling?.work) title.first.before(title);  // its last work left: with it
+    for (const title of titles) {
+      title.first = title.nextElementSibling;
+      title.say?.();
+    }
+    reorder(held);
+  };
   if (canMove) enableDragging(grid.querySelectorAll('.mini'), wall, saveOrder);
   goDown(place);
 
   // the order you see on the wall becomes the order on the server (and in the viewer)
   async function saveOrder() {
     const cards = [...grid.querySelectorAll('.mini')];
-    if (cards.every((card, i) => card.work === everything[i])) return;  // nothing moved
+    const rooms = new Map(titles.map(title => [title.first.work, title.room]));
+    if (cards.every(({ work }, i) => work === everything[i] && work.room === (rooms.get(work) || ''))) return;  // nothing moved
+    for (const { work } of cards) work.room = rooms.get(work) || '';
     everything.splice(0, everything.length, ...cards.map(card => card.work));
     everything.forEach((work, i) => { work.position = i + 1; });
-    if (await postOrToast(`/api/collections/${id}/order`, { order: everything.map(keyOf) })) toast(t('New order saved'));
+    if (await postOrToast(`/api/collections/${id}/order`, { order: everything.map(keyOf), rooms: Object.fromEntries([...rooms].map(([work, room]) => [keyOf(work), room])) })) toast(t('New order saved'));
     else reload();
+  }
+
+  function roomTitle(card) {
+    const { work } = card;
+    const title = make('h3', 'room');
+    title.isTitle = true;
+    title.first = card;
+    title.room = work.room;
+    title.dir = 'auto';
+    title.tabIndex = -1;
+    if (!collection.mine) title.textContent = work.room;
+    else {
+      const input = roomInput(() => title.first.work);
+      const off = make('button', 'quiet danger', t('Remove'));
+      off.setAttribute('aria-label', t`Remove the title “${work.room}”. Its works stay`);
+      off.onclick = () => input.save('');
+      title.say = input.say;
+      title.append(input, off);
+    }
+    return title;
+  }
+
+  // workOf() = the work the room starts with: it changes when you arrange
+  function roomInput(workOf) {
+    const input = make('input', 'caption');
+    Object.assign(input, { value: workOf().room, maxLength: 60, placeholder: t('Title of this room'), dir: 'auto' });
+    input.say = () => input.setAttribute('aria-label', t`Title of the room that starts with ${short(workOf().title)}`);
+    input.say();
+    input.save = async title => {
+      const item = keyOf(workOf());
+      if (title === workOf().room || !await postOrToast(`/api/collections/${id}/room`, { item, title })) return;
+      await reload();
+      const card = [...$('account-body').querySelectorAll('.mini')].find(({ work }) => keyOf(work) === item);
+      keepKeyboard(title ? card?.previousElementSibling?.querySelector('input') : card?.querySelector('.new-room'));
+    };
+    input.onchange = () => input.save(input.value.trim());
+    input.onkeydown = event => {
+      if (event.isComposing) return;
+      if (event.key === 'Enter') input.blur();
+      if (event.key !== 'Escape') return;
+      event.preventDefault();  // or the whole page closes
+      input.value = workOf().room;
+      input.blur();
+    };
+    return input;
   }
 
   function miniCard(work) {
@@ -6923,17 +7547,35 @@ async function showCollection(id) {
           move.setAttribute('aria-label', t`${label}: ${image.alt}`);  // every card has these: say which work
           move.title = label;
           move.onclick = event => {
-            const other = step < 0 ? card.previousElementSibling : card.nextElementSibling;
+            const { previousElementSibling: before, nextElementSibling: after } = card;
+            const other = step < 0 ? before : after;
+            // alone in its room, it goes with the title. Else going over a title is a step: into the room before, or the next one
+            const alone = before?.isTitle && !after?.work;
             if (event.detail) lastMove = { move, x: event.clientX, y: event.clientY, time: event.timeStamp };  // not the keyboard
-            if (!other?.classList.contains('mini')) return;
-            if (step < 0) other.before(card);
-            else other.after(card);
+            if (!other || alone && !(step < 0 ? before.previousElementSibling : after)) return;
+            if (!alone) step < 0 ? before.before(card) : after.after(card);
+            else if (step < 0) before.previousElementSibling.before(before, card);
+            else after.nextElementSibling.after(before, card);
             wall.reorder(card);
             move.focus();
             saveOrder();
           };
           tools.append(move);
         }
+      }
+      if (collection.mine) {  // hidden on the first work of a room (style.css)
+        const start = make('button', 'quiet new-room', t('New room here'));
+        start.onclick = () => {
+          const input = roomInput(() => work);
+          start.replaceWith(input);
+          input.focus();
+          input.onblur = () => {
+            if (input.value.trim()) return;
+            input.replaceWith(start);
+            keepKeyboard(start);
+          };
+        };
+        tools.append(start);
       }
       const remove = make('button', 'quiet danger', t('Remove'));
       remove.setAttribute('aria-label', t('Remove ') + image.alt);
@@ -6996,7 +7638,7 @@ async function showCollection(id) {
       toast(t`Removed “${short(work.title)}”`, {
         label: t('Undo'),
         run: async () => {  // back in the same place
-          await post(`/api/collections/${id}/art`, { art_id: work.id, position: work.position, by: work.by, words: work.line });
+          await post(`/api/collections/${id}/art`, { art_id: work.id, position: work.position, by: work.by, words: work.line, room: work.room });
           await Promise.all([refreshMe(), reload()]);
         },
       });

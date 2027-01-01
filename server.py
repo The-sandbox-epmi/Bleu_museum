@@ -956,6 +956,20 @@ def year_of(uid, year, zone=timezone.utc):
     return {**out, "top": arts(out["top"]), "walk": walk}
 
 
+def museum_card(uid):
+    """Your museum card: your numbers, the rooms (departments) you went to, and your stamps."""
+    opened, earned = users_db.card_facts(uid)
+    with closing(connect()) as con:
+        works = con.execute("SELECT department, y0, y1 FROM art WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(opened),)).fetchall()
+    been = Counter(w["department"] for w in works)
+    rooms = [{"name": name, "opened": been[name]} for name, _ in departments()]
+    centuries = {(w["y0"] - (w["y0"] > 0)) // 100 for w in works if w["y0"]}  # 1801 to 1900 is one. No year 0: the Met writes it on undated works
+    earned |= {name for name, yes in {
+        "work": works, "hundred": len(works) >= 100, "rooms": len(been) >= 10, "all rooms": len(been) == len(rooms),
+        "old": any(w["y0"] and w["y1"] is not None and w["y1"] < 0 for w in works), "centuries": len(centuries) >= 20}.items() if yes}
+    return {"works": len(works), "rooms": rooms, "centuries": len(centuries), "stamps": users_db.stamps_of(uid, earned)}
+
+
 exporting, exporting_lock = set(), threading.Lock()  # who is downloading their data now
 
 
@@ -1403,6 +1417,10 @@ class Handler(BaseHTTPRequestHandler):
             if not uid:
                 raise users_db.Bad(401, "Log in first")
             return year_of(uid, int(m[1]), zone_of(param(parse_qs(u.query), "zone")))
+        if u.path == "/api/card":
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            return museum_card(uid)
         if u.path == "/api/guess":
             return guess_game(uid)
         if u.path == "/api/awake":
@@ -1454,6 +1472,9 @@ class Handler(BaseHTTPRequestHandler):
             if not uid:
                 raise users_db.Bad(401, "Log in first")
             return users_db.more_postcards(uid, num(parse_qs(u.query), "before"))
+        if m := re.fullmatch(r"/api/booklets/(\d{1,9})", u.path):
+            out = users_db.booklet(int(m[1]), uid)
+            return {**out, "poems": with_art(out["poems"])}
         if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
             return with_art([users_db.poem(int(m[1]), uid)])[0]
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
@@ -1645,6 +1666,9 @@ class Handler(BaseHTTPRequestHandler):
             return guess_game(uid, form())
         if m := re.fullmatch(r"/api/guess/(challenge|show)", u.path):
             return challenge(uid, form(), m[1])
+        if u.path == "/api/card":
+            users_db.show_stamps(uid, form().get("show"))
+            return {"ok": True}
         if u.path == "/api/seen":
             users_db.seen(uid, form().get("what"))
             return {"ok": True}
@@ -1665,6 +1689,12 @@ class Handler(BaseHTTPRequestHandler):
             f = form()
             return {"id": users_db.create_collection(uid, f.get("name"), f.get("description"),
                                                      f.get("public", True))}
+        if m := re.fullmatch(r"/api/booklets(?:/(\d{1,9}))?", u.path):
+            f = form()
+            return {"id": users_db.save_booklet(uid, int(m[1]) if m[1] else None, f.get("title"), f.get("poems"))}
+        if m := re.fullmatch(r"/api/booklets/(\d{1,9})/delete", u.path):
+            users_db.delete_booklet(uid, int(m[1]))
+            return {"ok": True}
         if u.path == "/api/artists":
             return artist_card(users_db.add_artist(uid, museum_spelling(form().get("name"))))
         if u.path == "/api/artists/order":
@@ -1728,8 +1758,19 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(like|unlike)", u.path):
                 return {"likes": users_db.like_poem(uid, int(m[1]), m[2] == "like")}
-            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(answer|for|line)", u.path):
-                {"answer": lambda f: users_db.answer_poem(uid, int(m[1]), f.get("poem")), "for": lambda f: users_db.dedicate(uid, int(m[1]), f.get("to")),
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/voice", u.path):
+                f = form()
+                whole = lambda k: f.get(k) if type(f.get(k)) is int and 0 < f[k] < 2**31 else 0
+                users_db.lend_voice(uid, int(m[1]), whole("recording"), None if f.get("turn") is None else whole("turn"))
+                return {"ok": True}
+            if m := re.fullmatch(r"/api/guests/(\d{1,9})/delete", u.path):
+                users_db.tear_out(uid, int(m[1]))
+                return {"ok": True}
+            if m := re.fullmatch(r"/api/readings/(\d{1,9})/delete", u.path):
+                users_db.stop_reading(uid, int(m[1]))
+                return {"ok": True}
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(answer|for|line|untie)", u.path):
+                {"untie": lambda f: users_db.untie(uid, int(m[1]), f.get("poem")), "answer": lambda f: users_db.answer_poem(uid, int(m[1]), f.get("poem")), "for": lambda f: users_db.dedicate(uid, int(m[1]), f.get("to")),
                  "line": lambda f: users_db.love_line(uid, int(m[1]), f.get("line"))}[m[2]](form())
                 return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(pin|unpin)", u.path):
@@ -1741,7 +1782,7 @@ class Handler(BaseHTTPRequestHandler):
                     return {"ok": True}
                 fields = poem_form(form(), public=False)
                 return waking(fields[3], lambda: users_db.edit_poem(uid, int(m[1]), *fields))
-            if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|words|order|invite|join|leave)", u.path):
+            if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|words|room|guest|order|invite|join|leave)", u.path):
                 cid, action = int(m[1]), m[2]
                 if action == "delete":
                     users_db.delete_collection(uid, cid)
@@ -1759,8 +1800,14 @@ class Handler(BaseHTTPRequestHandler):
                     users_db.join(uid, cid)
                 elif action == "leave":
                     users_db.leave(uid, cid, form().get("username"))
+                elif action == "room":
+                    f = form()
+                    users_db.set_room(uid, cid, f.get("item"), f.get("title"))
+                elif action == "guest":
+                    users_db.write_in(uid, cid, form().get("text"))
                 elif action == "order":
-                    users_db.reorder(uid, cid, form().get("order"))
+                    f = form()
+                    users_db.reorder(uid, cid, f.get("order"), f.get("rooms"))
                 else:
                     f = form()
                     art_id = art_id_of(f)
@@ -1769,6 +1816,9 @@ class Handler(BaseHTTPRequestHandler):
                         if f.get("words") and same_person:  # Undo: your words come back too, not someone else's
                             with suppress(users_db.Bad):
                                 users_db.set_words(uid, cid, art_id, f["words"])
+                        if f.get("room"):  # Undo, and the room it started. Only for the owner
+                            with suppress(users_db.Bad):
+                                users_db.set_room(uid, cid, f"art:{art_id}", f["room"])
                     elif action == "words":
                         users_db.set_words(uid, cid, art_id, f.get("words"))
                     else:

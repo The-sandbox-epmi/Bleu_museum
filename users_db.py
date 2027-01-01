@@ -41,6 +41,8 @@ MAX_PIXELS = 25_000_000  # per picture; the page shrinks uploads to 2400 px a si
 MAX_PICS = 500         # per account: with 5 MB each, one account can't fill the disk
 MIN_FREE = 5 * 1024**3  # bytes: ten accounts can (25 GB). Under 5 GB free, no more pictures: the computer needs the rest
 MAX_COLLECTIONS = 200  # per account
+MAX_BOOKLETS = 50
+MAX_IN_BOOKLET = 100  # poems
 MAX_SAVES = 10_000     # saved works per account (200 collections x every work would be 52 million rows); and hidden ones
 KEEP_BACKUPS = 7       # in the backup folder; older ones go
 MAX_ARTISTS = 50       # favorite artists on a profile
@@ -265,6 +267,69 @@ CREATE TABLE IF NOT EXISTS collection_hearts (
     PRIMARY KEY (collection_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS collection_hearts_user ON collection_hearts(user_id);
+-- what its owner took off: it can't come back to the same place. kind = 'guest' (thing = the collection) or 'reading' (the poem)
+CREATE TABLE IF NOT EXISTS turned_away (
+    kind    TEXT NOT NULL,
+    thing   INTEGER NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (kind, thing, user_id)
+);
+CREATE INDEX IF NOT EXISTS turned_away_user ON turned_away(user_id);
+-- booklets: your poems, in an order you chose
+CREATE TABLE IF NOT EXISTS booklets (
+    id      INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title   TEXT NOT NULL,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS booklets_user ON booklets(user_id);
+CREATE TRIGGER IF NOT EXISTS booklet_gone AFTER DELETE ON booklets BEGIN DELETE FROM reports WHERE kind = 'booklet' AND thing = old.id; END;
+CREATE TABLE IF NOT EXISTS booklet_poems (
+    booklet_id INTEGER NOT NULL REFERENCES booklets(id) ON DELETE CASCADE,
+    poem_id    INTEGER NOT NULL REFERENCES poems(id) ON DELETE CASCADE,
+    position   INTEGER NOT NULL,
+    PRIMARY KEY (booklet_id, poem_id)
+);
+CREATE INDEX IF NOT EXISTS booklet_poems_poem ON booklet_poems(poem_id);
+-- the stamps on your museum card. Once yours, always yours. shown = on your profile
+CREATE TABLE IF NOT EXISTS stamps (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name    TEXT NOT NULL,
+    shown   INTEGER NOT NULL DEFAULT 0,
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, name)
+);
+-- who took their name, or their poem, off this one: it can't be for them, nor answer them, any more
+CREATE TABLE IF NOT EXISTS kept_off (
+    poem_id INTEGER NOT NULL REFERENCES poems(id) ON DELETE CASCADE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    PRIMARY KEY (poem_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS kept_off_user ON kept_off(user_id);
+-- someone reads a poem, or their own lines after a haiku, with one of the recordings of their profile. One each
+CREATE TABLE IF NOT EXISTS readings (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    poem_id  INTEGER NOT NULL REFERENCES poems(id) ON DELETE CASCADE,
+    turn_id  INTEGER REFERENCES turns(id) ON DELETE CASCADE,
+    user_id  INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    thing_id INTEGER NOT NULL REFERENCES shelf(id) ON DELETE CASCADE,
+    created  TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE UNIQUE INDEX IF NOT EXISTS readings_one ON readings(poem_id, user_id, coalesce(turn_id, 0));
+CREATE INDEX IF NOT EXISTS readings_thing ON readings(thing_id);
+CREATE INDEX IF NOT EXISTS readings_turn ON readings(turn_id);
+CREATE INDEX IF NOT EXISTS readings_user ON readings(user_id);
+-- the guest book of a collection: a page each
+CREATE TABLE IF NOT EXISTS guests (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    body          TEXT NOT NULL,
+    created       TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (collection_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS guests_user ON guests(user_id);
+CREATE TRIGGER IF NOT EXISTS guest_gone AFTER DELETE ON guests BEGIN DELETE FROM reports WHERE kind = 'guest' AND thing = old.id; END;
 -- the line someone loves most in a poem, one each. Kept as it was written: rewritten, it doesn't count any more
 CREATE TABLE IF NOT EXISTS line_hearts (
     poem_id INTEGER NOT NULL REFERENCES poems(id) ON DELETE CASCADE,
@@ -438,16 +503,18 @@ def init():
             con.execute("CREATE INDEX comments_replied ON comments(replied)")
         if "hung" not in columns("poems"):  # the works its writer chose for its lines: [[line, art id], …]
             con.execute("ALTER TABLE poems ADD COLUMN hung TEXT")
+        for table in ("collection_items", "pics"):  # the title of the room that starts with it
+            if "room" not in columns(table):
+                con.execute(f"ALTER TABLE {table} ADD COLUMN room TEXT NOT NULL DEFAULT ''")
         if "hunt" not in columns("postcards"):
             con.execute("ALTER TABLE postcards ADD COLUMN hunt INTEGER NOT NULL DEFAULT 0")  # 1 = its detail is to find before you read it, 2 = found
             con.execute("ALTER TABLE postcards ADD COLUMN sent TEXT")  # when it was written. created = when it arrives
             con.execute("UPDATE postcards SET sent = created")
-        if "answers" not in columns("poems"):  # the poem it answers, and who it's for, since when
+        if "answers" not in columns("poems"):  # the poem it answers, and who it's for, since when: nothing until it's public
             con.execute("ALTER TABLE poems ADD COLUMN answers INTEGER REFERENCES poems(id) ON DELETE SET NULL")
             con.execute("ALTER TABLE poems ADD COLUMN answered TEXT")
             con.execute("ALTER TABLE poems ADD COLUMN for_user INTEGER REFERENCES users(id) ON DELETE SET NULL")
             con.execute("ALTER TABLE poems ADD COLUMN for_since TEXT")
-            con.execute("ALTER TABLE poems ADD COLUMN not_for INTEGER")  # who took their name off: not asked again
             con.execute("CREATE INDEX IF NOT EXISTS poems_answers ON poems(answers)")
             con.execute("CREATE INDEX IF NOT EXISTS poems_for ON poems(for_user)")
         if "file" not in columns("shelf"):
@@ -485,6 +552,53 @@ def set_position(con, cid, kind, key, place):
         con.execute("UPDATE pics SET position = ? WHERE id = ? AND collection_id = ?", (place, key, cid))
 
 
+def rooms_of(con, cid):
+    """{("art", art id) or ("pic", picture id): the title of the room that starts there}."""
+    return {(kind, key): room for kind, key, room in con.execute("""SELECT 'art', art_id, room FROM collection_items WHERE collection_id = :cid AND room <> ''
+                                                                    UNION ALL SELECT 'pic', id, room FROM pics WHERE collection_id = :cid AND room <> ''""", {"cid": cid})}
+
+
+def put_room(con, cid, kind, key, title):
+    table, column = ("collection_items", "art_id") if kind == "art" else ("pics", "id")
+    return con.execute(f"UPDATE {table} SET room = ? WHERE collection_id = ? AND {column} = ?", (title, cid, key)).rowcount
+
+
+def after_it(con, cid, kind, key):
+    """(kind, key) of what hangs after it, or None."""
+    wall = [(k, n) for k, n, *_ in ordered(con, cid)]
+    at = wall.index((kind, key)) + 1 if (kind, key) in wall else len(wall)
+    return wall[at] if at < len(wall) else None
+
+
+def hand_over(con, cid, kind, key):
+    """It goes away: the room it started starts with the next one, if that one doesn't start another."""
+    rooms = rooms_of(con, cid)
+    if (title := rooms.get((kind, key))) and (after := after_it(con, cid, kind, key)) and after not in rooms:
+        put_room(con, cid, *after, title)
+
+
+def start_room(con, cid, kind, key, title):
+    """False: no such thing in it."""
+    if not put_room(con, cid, kind, key, title):
+        return False
+    after = after_it(con, cid, kind, key)
+    if title and after and rooms_of(con, cid).get(after) == title:  # Undo: hand_over() had given it to the next
+        put_room(con, cid, *after, "")
+    return True
+
+
+def set_room(uid, cid, item, title):
+    """A room of your collection starts with this work or picture ("art:436535", "pic:7"). Empty: not any more."""
+    title = text(title or "", "A title", 0, 60)
+    kind, _, key = str(item).partition(":")
+    if kind not in ("art", "pic") or not re.fullmatch(r"[0-9]{1,9}", key):
+        raise Bad(404, "No such work in it")
+    with closing(connect()) as con, con:
+        owned(con, uid, cid)
+        if not start_room(con, cid, kind, int(key), title):
+            raise Bad(404, "No such work in it")
+
+
 def next_position(con, cid):
     return 1 + con.execute("""SELECT coalesce(max(m), 0) FROM
                               (SELECT max(position) AS m FROM collection_items WHERE collection_id = ?
@@ -515,6 +629,11 @@ def text(value, name, low, high):
     if low and not any(unicodedata.category(c)[0] not in "ZC" and c not in BLANK_LETTERS for c in value):
         raise Bad(400, f"{name}: use characters people can see")
     return value
+
+
+def without_gaps(body):
+    """One empty line in a row at most: 300 of them are ten screens."""
+    return re.sub(r"\n(\s*\n){2,}", "\n\n", body)
 
 
 def append_log(path, line):
@@ -993,11 +1112,14 @@ def profile(username, viewer):
             c["cover_art"] = int(value) if kind == "art" else None
             c["cover_pic"] = value if kind == "pic" else None
         out["artists"] = artists_of(con, p["id"])
+        out["stamps"] = [r[0] for r in con.execute("SELECT name FROM stamps WHERE user_id = ? AND shown = 1 ORDER BY created, rowid", (p["id"],))]
         out["poems"] = [dict(r) for r in con.execute(
             f"SELECT id, title, substr(body, 1, {POEM_START}) AS body, length(body) > {POEM_START} AS cut, public, art_id, kind, pinned, {LOCKED}, {LIKES} FROM poems m WHERE user_id = ? AND (public = 1 OR ?) ORDER BY pinned DESC, id DESC",
             (viewer, p["id"], mine))]
-        out["shelf"] = [dict(r) for r in con.execute(
-            f"SELECT {THING} FROM shelf s WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC", (viewer, p["id"], mine))]
+        out["booklets"] = [dict(r) for r in con.execute("""SELECT b.id, b.title, count(*) AS poems FROM booklets b JOIN booklet_poems i ON i.booklet_id = b.id
+            JOIN poems p ON p.id = i.poem_id AND (p.public = 1 OR ?) WHERE b.user_id = ? GROUP BY b.id ORDER BY b.id DESC""", (mine, p["id"]))]
+        out["shelf"] = with_reads(con, [dict(r) for r in con.execute(
+            f"SELECT {THING} FROM shelf s WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC", (viewer, p["id"], mine))], viewer)
         out["followers"] = con.execute("SELECT count(*) FROM follows WHERE followed = ?", (p["id"],)).fetchone()[0]
         out["followed"] = con.execute("SELECT 1 FROM follows WHERE follower = ? AND followed = ?", (viewer, p["id"])).fetchone() is not None
         out["blocked"] = con.execute("SELECT 1 FROM blocks WHERE blocker = ? AND blocked = ?", (viewer, p["id"])).fetchone() is not None  # by you
@@ -1055,8 +1177,8 @@ def export_data(uid):
             return [dict(r) for r in con.execute(sql, (key,))]
         collections = rows("SELECT id, name, description, public, created FROM collections WHERE user_id = ? ORDER BY id")
         for c in collections:
-            c["works"] = rows("SELECT art_id, position, words, created FROM collection_items WHERE collection_id = ? ORDER BY position", c["id"])
-            c["pictures"] = rows("SELECT filename, title, position, created FROM pics WHERE collection_id = ? ORDER BY position", c["id"])
+            c["works"] = rows("SELECT art_id, position, words, room, created FROM collection_items WHERE collection_id = ? ORDER BY position", c["id"])
+            c["pictures"] = rows("SELECT filename, title, position, room, created FROM pics WHERE collection_id = ? ORDER BY position", c["id"])
         return {
             "account": rows("""SELECT username, created, last_login, last_ip, last_ua,
                                totp_secret IS NOT NULL AS two_step_login FROM users WHERE id = ?""")[0],  # on/off, never the key
@@ -1086,10 +1208,15 @@ def export_data(uid):
             "people_you_challenged": rows("SELECT u.username, c.day, c.created FROM challenges c JOIN users u ON u.id = c.to_user WHERE c.user_id = ? ORDER BY c.created"),
             "people_who_challenged_you": rows("SELECT u.username, c.day, c.created, c.shown FROM challenges c JOIN users u ON u.id = c.user_id WHERE c.to_user = ? ORDER BY c.created"),
             "hearts_you_gave_to_collections": rows("SELECT collection_id, added FROM collection_hearts WHERE user_id = ? ORDER BY added"),
-            "lines_you_love": rows("SELECT poem_id, line, added FROM line_hearts WHERE user_id = ? ORDER BY added"),
+            "poems_you_read_aloud": rows("SELECT r.poem_id, r.turn_id, s.title AS recording, r.created FROM readings r JOIN shelf s ON s.id = r.thing_id WHERE r.user_id = ? ORDER BY r.id"),
+            "guest_books_you_signed": rows("SELECT collection_id, body, created FROM guests WHERE user_id = ? ORDER BY id"),
+            "lines_you_love": rows("SELECT l.poem_id, l.line, l.added FROM line_hearts l JOIN poems m ON m.id = l.poem_id WHERE l.user_id = ? AND m.public = 1 ORDER BY l.added"),
             "hearts_you_gave_to_comments": rows("SELECT comment_id, added FROM comment_hearts WHERE user_id = ? ORDER BY added"),
             "people_you_follow": rows("""SELECT u.username, f.added FROM follows f JOIN users u ON u.id = f.followed
                                          WHERE f.follower = ? ORDER BY f.rowid"""),
+            "booklets": [{**b, "poems": [r["poem_id"] for r in rows("SELECT poem_id FROM booklet_poems WHERE booklet_id = ? ORDER BY position", b["id"])]}
+                         for b in rows("SELECT id, title, created FROM booklets WHERE user_id = ? ORDER BY id")],
+            "stamps": rows("SELECT name, shown, created FROM stamps WHERE user_id = ? ORDER BY created"),
             "opened_each_year": rows("SELECT year, art_id, count FROM opened WHERE user_id = ? ORDER BY year, count DESC"),
             "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
             "not_interested": rows("SELECT art_id, added FROM hidden WHERE user_id = ? ORDER BY added DESC"),
@@ -1211,6 +1338,12 @@ def block(uid, username, on):
         con.execute("DELETE FROM follows WHERE (follower = ? AND followed = ?) OR (followed = ? AND follower = ?)", (uid, row["id"]) * 2)
         for one, other in ((uid, row["id"]), (row["id"], uid)):  # out of each other's collections too
             con.execute("DELETE FROM members WHERE user_id = ? AND collection_id IN (SELECT id FROM collections WHERE user_id = ?)", (one, other))
+            # and nothing of one stays tied to the other's: neither could take it off any more
+            con.execute("UPDATE collection_items SET words = '' WHERE by_user = ? AND collection_id IN (SELECT id FROM collections WHERE user_id = ?)", (one, other))
+            con.execute("DELETE FROM guests WHERE user_id = ? AND collection_id IN (SELECT id FROM collections WHERE user_id = ?)", (one, other))
+            con.execute("DELETE FROM readings WHERE user_id = ? AND poem_id IN (SELECT id FROM poems WHERE user_id = ?)", (one, other))
+            con.execute("UPDATE poems SET for_user = NULL WHERE user_id = ? AND for_user = ?", (one, other))
+            con.execute("UPDATE poems SET answers = NULL WHERE user_id = ? AND answers IN (SELECT id FROM poems WHERE user_id = ?)", (one, other))
 
 
 taken_off = {}  # (table, who, what): (when it was given, when it was taken off). Forgotten at a restart: no harm
@@ -1357,7 +1490,10 @@ def poem(poem_id, viewer):
                           WHERE m.id = :id AND (o.public = 1 OR o.user_id = :me) AND o.user_id NOT IN ({apart})""").fetchone()
         out["answers"] = before and dict(before)
         out["answered_by"] = [dict(r) for r in seen(f"""SELECT m.id, m.title, m.kind, p.display_name FROM poems m JOIN profiles p ON p.user_id = m.user_id
-                                                        WHERE m.answers = :id AND m.public = 1 AND m.user_id NOT IN ({apart}) ORDER BY m.id DESC LIMIT 20""")]
+                                                        WHERE m.answers = :id AND m.public = 1 AND m.user_id NOT IN ({apart}) ORDER BY m.id DESC LIMIT 200""")]
+        out["readings"] = [] if not out["public"] else [dict(r) for r in seen(f"""
+            SELECT r.id, r.turn_id, u.username, p.display_name, s.title, s.file, s.seconds FROM readings r JOIN shelf s ON s.id = r.thing_id AND s.public = 1
+            JOIN users u ON u.id = r.user_id JOIN profiles p ON p.user_id = u.id WHERE r.poem_id = :id AND r.user_id NOT IN ({apart}) ORDER BY r.id LIMIT 50""")]
         whose = seen(f"""SELECT u.username, p.display_name FROM poems m JOIN users u ON u.id = m.for_user JOIN profiles p ON p.user_id = u.id
                          WHERE m.id = :id AND u.id NOT IN ({apart})""").fetchone()
         out["for"] = whose and dict(whose)
@@ -1391,6 +1527,49 @@ def love_line(uid, poem_id, line):
         con.execute("INSERT INTO line_hearts (poem_id, user_id, line) VALUES (?, ?, ?) ON CONFLICT DO UPDATE SET line = excluded.line", (poem_id, uid, line.strip()))
 
 
+lent_lately = {}  # user id -> when they lent their voice
+
+
+def lend_voice(uid, poem_id, thing_id, turn_id=None):
+    """One of your public recordings reads this poem, or the lines you added to it. Another one takes its place."""
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT user_id FROM poems WHERE id = ? AND public = 1", (poem_id,)).fetchone()
+        if not row:
+            raise Bad(404, "No such poem")
+        keep_apart(con, uid, row["user_id"])
+        if turn_id is not None and not con.execute("SELECT 1 FROM turns WHERE id = ? AND poem_id = ? AND user_id = ? AND body <> ''", (turn_id, poem_id, uid)).fetchone():
+            raise Bad(404, "These lines are gone")
+        if not con.execute("SELECT 1 FROM shelf WHERE id = ? AND user_id = ? AND kind = 'recording' AND public = 1", (thing_id, uid)).fetchone():
+            raise Bad(404, "Choose one of your public recordings")
+        if con.execute("SELECT 1 FROM turned_away WHERE kind = 'reading' AND thing = ? AND user_id = ?", (poem_id, uid)).fetchone():
+            raise Bad(403, "Your reading was taken off this poem")
+        not_too_fast(lent_lately, uid, 20, 86400, "Twenty a day: try again tomorrow")
+        con.execute("""INSERT INTO readings (poem_id, turn_id, user_id, thing_id, created) VALUES (?, ?, ?, ?, coalesce(?, CURRENT_TIMESTAMP))
+                       ON CONFLICT (poem_id, user_id, coalesce(turn_id, 0)) DO UPDATE SET thing_id = excluded.thing_id""",
+                    (poem_id, turn_id, uid, thing_id, first_date("readings", uid, (poem_id, turn_id))))
+
+
+def stop_reading(uid, reading_id):
+    """Yours, or one of your own poem."""
+    with closing(connect()) as con, con:
+        row = con.execute("DELETE FROM readings WHERE id = :id AND (user_id = :me OR poem_id IN (SELECT id FROM poems WHERE user_id = :me)) RETURNING *", {"id": reading_id, "me": uid}).fetchone()
+        if not row:
+            raise Bad(404, "No such reading")
+        if row["user_id"] == uid:
+            taken_off["readings", uid, (row["poem_id"], row["turn_id"])] = row["created"], time.time()
+        else:
+            con.execute("INSERT OR IGNORE INTO turned_away VALUES ('reading', ?, ?)", (row["poem_id"], row["user_id"]))
+
+
+def with_reads(con, things, viewer):
+    """Each song, book or recording with the public poem it reads: {id, title}, or None."""
+    found = {r["thing_id"]: {"id": r["id"], "title": r["title"]} for r in con.execute(f"""
+        SELECT r.thing_id, m.id, m.title FROM readings r JOIN poems m ON m.id = r.poem_id WHERE m.public = 1 AND r.thing_id IN (SELECT value FROM json_each(?))
+        AND m.user_id NOT IN ({",".join(map(str, apart_from(con, viewer)))}) ORDER BY r.id""", (json.dumps([t["id"] for t in things]),))}  # the newest
+    return [{**t, "reads": found.get(t["id"])} for t in things]
+
+
 def your_poem(con, uid, poem_id):
     row = con.execute("SELECT * FROM poems WHERE id = ? AND user_id = ?", (poem_id, uid)).fetchone()
     if not row:
@@ -1402,13 +1581,24 @@ def answer_poem(uid, poem_id, other):
     """Your poem answers someone's."""
     with closing(connect()) as con, con:
         your_poem(con, uid, poem_id)
-        row = con.execute("SELECT user_id FROM poems WHERE id = ? AND public = 1", (other if type(other) is int else 0,)).fetchone()
+        row = con.execute("SELECT user_id FROM poems WHERE id = ? AND public = 1", (other if type(other) is int and 0 < other < 2**31 else 0,)).fetchone()
         if not row:
             raise Bad(404, "No such poem")
         if row["user_id"] == uid:
             raise Bad(400, "Answer someone else’s poem")
         keep_apart(con, uid, row["user_id"])
-        con.execute("UPDATE poems SET answers = ?, answered = CURRENT_TIMESTAMP WHERE id = ?", (other, poem_id))
+        if con.execute("SELECT 1 FROM kept_off WHERE poem_id = ? AND user_id = ?", (poem_id, row["user_id"])).fetchone():
+            raise Bad(403, "They took your poem off theirs")
+        con.execute("UPDATE poems SET answers = ?, answered = CASE public WHEN 1 THEN CURRENT_TIMESTAMP END WHERE id = ?", (other, poem_id))
+
+
+def untie(uid, poem_id, answer):
+    """A poem that answers yours doesn't any more. It stays where it is, and can't answer you again."""
+    with closing(connect()) as con, con:
+        answer = answer if type(answer) is int and 0 < answer < 2**31 else 0
+        if not con.execute("UPDATE poems SET answers = NULL WHERE id = ? AND answers = (SELECT id FROM poems WHERE id = ? AND user_id = ?)", (answer, poem_id, uid)).rowcount:
+            raise Bad(404, "No such poem")
+        con.execute("INSERT OR IGNORE INTO kept_off VALUES (?, ?)", (answer, uid))
 
 
 named_lately = {}
@@ -1419,22 +1609,23 @@ def dedicate(uid, poem_id, username):
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")
         if not username:
-            if con.execute("UPDATE poems SET for_user = NULL, not_for = :me WHERE id = :id AND for_user = :me AND user_id <> :me", {"id": poem_id, "me": uid}).rowcount:
+            if con.execute("UPDATE poems SET for_user = NULL WHERE id = :id AND for_user = :me AND user_id <> :me", {"id": poem_id, "me": uid}).rowcount:
+                con.execute("INSERT OR IGNORE INTO kept_off VALUES (?, ?)", (poem_id, uid))
                 return
             your_poem(con, uid, poem_id)
             con.execute("UPDATE poems SET for_user = NULL WHERE id = ?", (poem_id,))
             return
-        poem = your_poem(con, uid, poem_id)
+        your_poem(con, uid, poem_id)
         row = con.execute("SELECT id FROM users WHERE username = ?", (str(username).strip().removeprefix("@"),)).fetchone()
         if not row:
             raise Bad(404, "No such user")
         if row["id"] == uid:
             raise Bad(400, "Choose someone else")
         keep_apart(con, uid, row["id"])
-        if poem["not_for"] == row["id"]:
+        if con.execute("SELECT 1 FROM kept_off WHERE poem_id = ? AND user_id = ?", (poem_id, row["id"])).fetchone():
             raise Bad(403, "They took their name off this poem")
         not_too_fast(named_lately, uid, 10, 86400, "Ten a day: try again tomorrow")
-        con.execute("UPDATE poems SET for_user = ?, for_since = CURRENT_TIMESTAMP WHERE id = ?", (row["id"], poem_id))
+        con.execute("UPDATE poems SET for_user = ?, for_since = CASE public WHEN 1 THEN CURRENT_TIMESTAMP END WHERE id = ?", (row["id"], poem_id))
 
 
 def turns_of(con, poem, viewer):
@@ -1481,6 +1672,7 @@ def delete_turn(uid, turn_id):
 def remove_turn(con, turn_id):
     """The words go. In the middle their place stays, empty: 2 lines still follow 3."""
     con.execute("UPDATE turns SET body = '' WHERE id = ?", (turn_id,))
+    con.execute("DELETE FROM readings WHERE turn_id = ?", (turn_id,))
     con.execute("DELETE FROM reports WHERE kind = 'turn' AND thing = ?", (turn_id,))
     con.execute("""DELETE FROM turns WHERE poem_id = (SELECT poem_id FROM turns WHERE id = :id)
                    AND id > (SELECT coalesce(max(id), 0) FROM turns WHERE body <> '' AND poem_id = (SELECT poem_id FROM turns WHERE id = :id))""", {"id": turn_id})
@@ -1582,6 +1774,56 @@ def edit_poem(uid, poem_id, title, body, public, art_id, kind="free"):
         if not con.execute("UPDATE poems SET title = ?, body = ?, public = ?, art_id = ?, kind = ?, plain = ? WHERE id = ? AND user_id = ?",
                            (*fields, plain(f"{fields[0]} {fields[1]}"), poem_id, uid)).rowcount:
             raise Bad(404, "No such poem")
+        if now and lines_of(now["body"]) != lines_of(fields[1]):  # nobody read these words
+            con.execute("DELETE FROM readings WHERE poem_id = ? AND turn_id IS NULL", (poem_id,))
+        if public:  # it was private: whoever it's for, or answers, hears about it now
+            con.execute("""UPDATE poems SET for_since = CASE WHEN for_user IS NOT NULL THEN coalesce(for_since, CURRENT_TIMESTAMP) END,
+                           answered = CASE WHEN answers IS NOT NULL THEN coalesce(answered, CURRENT_TIMESTAMP) END WHERE id = ?""", (poem_id,))
+
+
+def booklet(booklet_id, viewer):
+    """A booklet and its poems. Others get the public ones; without any, it isn't there for them."""
+    with closing(connect()) as con:
+        row = con.execute("""SELECT b.id, b.title, b.user_id, b.user_id = ? AS mine, u.username, p.display_name FROM booklets b
+                             JOIN users u ON u.id = b.user_id JOIN profiles p ON p.user_id = u.id WHERE b.id = ?""", (viewer or 0, booklet_id)).fetchone()
+        out = dict(row) if row else {"mine": 0, "user_id": 0}
+        writer = out.pop("user_id")
+        out["poems"] = [dict(r) for r in con.execute("""SELECT m.id, m.title, m.body, m.kind, m.public, m.art_id FROM booklet_poems i JOIN poems m ON m.id = i.poem_id
+                                                        WHERE i.booklet_id = ? AND (m.public = 1 OR ?) ORDER BY i.position""", (booklet_id, out["mine"]))]
+        if not row or not (out["poems"] or out["mine"]):
+            raise Bad(404, "No such booklet")
+        for p in out["poems"]:  # read by who wrote it
+            read = con.execute("""SELECT s.title, s.file, s.seconds FROM readings r JOIN shelf s ON s.id = r.thing_id AND s.public = 1
+                                  WHERE r.poem_id = ? AND r.turn_id IS NULL AND r.user_id = ?""", (p["id"], writer)).fetchone() if p["public"] else None
+            p["reading"] = read and dict(read)
+        return out
+
+
+def save_booklet(uid, booklet_id, title, poems):
+    """A new booklet (booklet_id None), or a change. poems: the numbers of your poems, in order."""
+    title = text(title, "Title", 1, 100)
+    if not isinstance(poems, list) or not all(type(p) is int and 0 < p < 2**31 for p in poems) or not 0 < len(set(poems)) <= MAX_IN_BOOKLET:
+        raise Bad(400, f"Choose 1 to {MAX_IN_BOOKLET} poems")
+    poems = list(dict.fromkeys(poems))
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        if con.execute("SELECT count(*) FROM poems WHERE user_id = ? AND id IN (SELECT value FROM json_each(?))", (uid, json.dumps(poems))).fetchone()[0] != len(poems):
+            raise Bad(404, "No such poem")
+        if booklet_id is None:
+            if con.execute("SELECT count(*) FROM booklets WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_BOOKLETS:
+                raise Bad(403, f"You have {MAX_BOOKLETS} booklets, the most there can be: delete one first")
+            booklet_id = con.execute("INSERT INTO booklets (user_id, title) VALUES (?, ?)", (uid, title)).lastrowid
+        elif not con.execute("UPDATE booklets SET title = ? WHERE id = ? AND user_id = ?", (title, booklet_id, uid)).rowcount:
+            raise Bad(404, "No such booklet")
+        con.execute("DELETE FROM booklet_poems WHERE booklet_id = ?", (booklet_id,))
+        con.executemany("INSERT INTO booklet_poems VALUES (?, ?, ?)", [(booklet_id, p, i) for i, p in enumerate(poems)])
+        return booklet_id
+
+
+def delete_booklet(uid, booklet_id):
+    with closing(connect()) as con, con:
+        if not con.execute("DELETE FROM booklets WHERE id = ? AND user_id = ?", (booklet_id, uid)).rowcount:
+            raise Bad(404, "No such booklet")
 
 
 def pin_poem(uid, poem_id, on):
@@ -1733,8 +1975,10 @@ def sent_postcards(uid, before=0):
 def take_back(uid, card_id):
     """A postcard that hasn't arrived yet."""
     with closing(connect()) as con, con:
-        if not con.execute("DELETE FROM postcards WHERE id = ? AND user_id = ? AND created > CURRENT_TIMESTAMP", (card_id, uid)).rowcount:
-            raise Bad(404, "Too late: it has arrived")
+        if not con.execute("SELECT 1 FROM postcards WHERE id = ? AND user_id = ?", (card_id, uid)).fetchone():
+            raise Bad(404, "No such postcard")
+        if not con.execute("DELETE FROM postcards WHERE id = ? AND created > CURRENT_TIMESTAMP", (card_id,)).rowcount:
+            raise Bad(409, "Too late: it has arrived")
 
 
 def throw_postcard(uid, card_id):
@@ -1799,13 +2043,15 @@ def news(con, uid):
     found += [dict(r) for r in con.execute(f"""
         SELECT 'poem for you' AS what, m.for_since AS created, m.id AS poem_id, m.title, u.username, w.display_name, w.avatar
         FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles w ON w.user_id = u.id WHERE m.for_user = :me AND m.public = 1 AND m.user_id NOT IN ({apart}) AND m.for_since > :since
+        UNION ALL SELECT 'reading', r.created, m.id, m.title, u.username, w.display_name, w.avatar FROM readings r JOIN poems m ON m.id = r.poem_id JOIN shelf s ON s.id = r.thing_id AND s.public = 1
+          JOIN users u ON u.id = r.user_id JOIN profiles w ON w.user_id = u.id WHERE m.user_id = :me AND m.public = 1 AND r.user_id <> :me AND r.user_id NOT IN ({apart}) AND r.created > :since
         UNION ALL SELECT 'poem answer', m.answered, m.id, m.title, u.username, w.display_name, w.avatar FROM poems o JOIN poems m ON m.answers = o.id
           JOIN users u ON u.id = m.user_id JOIN profiles w ON w.user_id = u.id WHERE o.user_id = :me AND m.public = 1 AND m.user_id NOT IN ({apart}) AND m.answered > :since
         ORDER BY 2 DESC LIMIT 21""", {"me": uid, "since": since})]
-    found += [dict(r) for r in con.execute(f"""
-        SELECT 'line hearts' AS what, max(l.added) AS created, m.id AS poem_id, m.title, l.line AS text, count(*) AS count FROM poems m JOIN line_hearts l ON l.poem_id = m.id
+    found += [{k: r[k] for k in r.keys() if k != "body"} for r in con.execute(f"""
+        SELECT 'line hearts' AS what, max(l.added) AS created, m.id AS poem_id, m.title, l.line AS text, count(*) AS count, m.body FROM poems m JOIN line_hearts l ON l.poem_id = m.id
         WHERE m.user_id = :me AND l.user_id NOT IN ({apart}) AND instr(m.body, l.line) > 0 GROUP BY m.id, l.line HAVING max(l.added) > :since
-        ORDER BY 2 DESC LIMIT 21""", {"me": uid, "since": since})]
+        ORDER BY 2 DESC LIMIT 21""", {"me": uid, "since": since}) if r["text"] in lines_of(r["body"])]  # rewritten: not that line any more
     found += [{"what": "postcard", "postcard": c["id"], "text": c["body"], **{k: c[k] for k in ("created", "art_id", "username", "display_name", "avatar")}}
               for c in postcards(con, uid)[:21] if c["created"] > since]
     who = f"JOIN users u ON u.id = c.%s JOIN profiles w ON w.user_id = u.id WHERE u.id NOT IN ({apart}) AND c.%s = :me"
@@ -1814,6 +2060,10 @@ def news(con, uid):
         UNION ALL SELECT 'challenge answered', c.shown, u.username, w.display_name, w.avatar, g.score, m.score, c.day FROM challenges c JOIN games g ON g.user_id = c.to_user AND g.day = c.day
           JOIN games m ON m.user_id = c.user_id AND m.day = c.day {who % ("to_user", "user_id")} AND c.shown > :since
         ORDER BY 2 DESC LIMIT 21""", {"me": uid, "since": since})]
+    found += [dict(r) for r in con.execute(f"""
+        SELECT 'guest' AS what, g.created, c.id AS collection, c.name AS title, g.body AS text, u.username, w.display_name, w.avatar
+        FROM guests g JOIN collections c ON c.id = g.collection_id JOIN users u ON u.id = g.user_id JOIN profiles w ON w.user_id = u.id
+        WHERE c.user_id = :me AND g.user_id NOT IN ({apart}) AND g.created > :since ORDER BY g.id DESC LIMIT 21""", {"me": uid, "since": since})]
     found += [dict(r) for r in con.execute("""
         SELECT 'followers' AS what, max(added) AS created, count(*) AS count FROM follows WHERE followed = ?
         HAVING max(added) > datetime('now', '-30 days')""", (uid,))]
@@ -2012,9 +2262,12 @@ REPORTABLE = {
     "turn": "SELECT user_id, body AS words FROM turns WHERE id = ? AND body <> '' AND poem_id IN (SELECT id FROM poems WHERE public = 1)",
     "thing": "SELECT user_id, title || ' ' || maker || ' ' || link || ' ' || note AS words FROM shelf WHERE id = ? AND public = 1",
     "collection": """SELECT user_id, name || ' ' || coalesce(description, '') || ' ' || (SELECT count(*) FROM pics WHERE collection_id = c.id) || ' pictures'
-                     || coalesce((SELECT ' ' || group_concat(words, ' / ') FROM collection_items WHERE collection_id = c.id AND words <> ''), '') AS words
+                     || coalesce((SELECT ' ' || group_concat(words, ' / ') FROM collection_items WHERE collection_id = c.id AND words <> ''), '')
+                     || coalesce((SELECT ' ' || group_concat(room, ' / ') FROM (SELECT room, collection_id FROM collection_items UNION ALL SELECT room, collection_id FROM pics) WHERE collection_id = c.id AND room <> ''), '') AS words
                      FROM collections c WHERE id = ? AND (public = 1 OR EXISTS (SELECT 1 FROM members WHERE collection_id = c.id))""",
     "postcard": "SELECT user_id, body AS words FROM postcards WHERE id = ?",
+    "guest": "SELECT user_id, body AS words FROM guests WHERE id = ?",
+    "booklet": "SELECT user_id, title AS words FROM booklets b WHERE id = ? AND EXISTS (SELECT 1 FROM booklet_poems JOIN poems p ON p.id = poem_id WHERE booklet_id = b.id AND p.public = 1)",
     "account": "SELECT user_id, display_name || ' ' || coalesce(bio, '') AS words FROM profiles WHERE user_id = ?"}
 
 
@@ -2031,6 +2284,9 @@ def report(uid, kind, thing, reason):
         if row and kind == "collection" and shared_with(con, uid, thing) is None and not con.execute("SELECT public FROM collections WHERE id = ?", (thing,)).fetchone()[0]:
             row = None  # private: only who was asked in can report it
         if row and kind == "postcard" and not con.execute("SELECT 1 FROM postcards WHERE id = ? AND to_user = ? AND gone = 0 AND created <= CURRENT_TIMESTAMP", (thing, uid)).fetchone():
+            row = None
+        if row and kind == "guest" and not con.execute("""SELECT 1 FROM guests g JOIN collections c ON c.id = g.collection_id WHERE g.id = :id AND (c.public = 1 OR c.user_id = :me
+                                                          OR EXISTS (SELECT 1 FROM members WHERE collection_id = c.id AND user_id = :me))""", {"id": thing, "me": uid}).fetchone():
             row = None
         if not row or row["user_id"] == uid:
             raise Bad(404, "No such thing to report")
@@ -2069,7 +2325,7 @@ def settle(kind, thing, remove, owner=None):
             owner = row[0]
             files = []
             if remove:
-                table = {"poem": "poems", "comment": "comments", "turn": "turns", "thing": "shelf", "collection": "collections", "postcard": "postcards", "account": "users"}[kind]
+                table = {"poem": "poems", "comment": "comments", "turn": "turns", "thing": "shelf", "collection": "collections", "postcard": "postcards", "guest": "guests", "booklet": "booklets", "account": "users"}[kind]
                 now = con.execute(f"SELECT {'id' if kind == 'account' else 'user_id'} FROM {table} WHERE id = ?", (thing,)).fetchone()
                 if now and now[0] != owner:
                     raise Bad(409, "Nothing removed: that number is someone else's now. keep takes the old report away")
@@ -2220,7 +2476,7 @@ def spot_text(spot):
 
 def add_comment(uid, body, poem_id=None, art_id=None, spot=None, answers=None):
     """answers = the comment it answers. An answer to an answer goes under the same one."""
-    body = text(body, "Comment", 1, 1000)
+    body = without_gaps(text(body, "Comment", 1, 1000))
     spot = spot_text(spot if art_id or spot is None else [])
     replied = None
     with closing(connect()) as con, con:
@@ -2250,7 +2506,7 @@ def add_comment(uid, body, poem_id=None, art_id=None, spot=None, answers=None):
 
 def edit_comment(uid, comment_id, body):
     """Yours, and only its words."""
-    body = text(body, "Comment", 1, 1000)
+    body = without_gaps(text(body, "Comment", 1, 1000))
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")
         if not con.execute("SELECT 1 FROM comments WHERE id = ? AND user_id = ?", (comment_id, uid)).fetchone():
@@ -2362,11 +2618,11 @@ def delete_thing(uid, thing_id):
 def things_about(art_id, makers, viewer, limit=30):
     """The songs and books that go with this work, then with its artists. Public ones, and your own."""
     with closing(connect()) as con:
-        return [dict(r) for r in con.execute(f"""
+        return with_reads(con, [dict(r) for r in con.execute(f"""
             SELECT {THING}, u.username, p.display_name FROM shelf s JOIN users u ON u.id = s.user_id JOIN profiles p ON p.user_id = u.id
             WHERE (s.art_id = ? OR s.artist IN ({','.join('?' * len(makers))})) AND (s.public = 1 OR s.user_id = ?)
               AND s.user_id NOT IN ({','.join(map(str, apart_from(con, viewer)))})
-            ORDER BY s.art_id IS ? DESC, s.id DESC LIMIT ?""", (viewer, art_id, *makers, viewer or 0, art_id, limit))]
+            ORDER BY s.art_id IS ? DESC, s.id DESC LIMIT ?""", (viewer, art_id, *makers, viewer or 0, art_id, limit))], viewer)
 
 
 def artist_here(name, art_ids, viewer):
@@ -2379,10 +2635,10 @@ def artist_here(name, art_ids, viewer):
             "poems": [dict(r) for r in con.execute(f"""
                 SELECT m.id, m.title, m.kind, m.art_id, p.display_name FROM poems m JOIN profiles p ON p.user_id = m.user_id
                 WHERE m.public = 1 AND m.art_id IN (SELECT value FROM json_each(:ids)) AND m.user_id NOT IN ({apart}) ORDER BY m.id DESC LIMIT 10""", about)],
-            "things": [dict(r) for r in con.execute(f"""
+            "things": with_reads(con, [dict(r) for r in con.execute(f"""
                 SELECT {THING.replace("?", ":me")}, u.username, p.display_name FROM shelf s JOIN users u ON u.id = s.user_id JOIN profiles p ON p.user_id = u.id
                 WHERE s.public = 1 AND (s.artist = :name COLLATE NOCASE OR s.art_id IN (SELECT value FROM json_each(:ids))) AND s.user_id NOT IN ({apart})
-                ORDER BY s.id DESC LIMIT 10""", {**about, "me": viewer or 0})]}
+                ORDER BY s.id DESC LIMIT 10""", {**about, "me": viewer or 0})], viewer)}
 
 
 def save_sound(sound):
@@ -2742,11 +2998,21 @@ def collection(cid, viewer):
                                        WHERE i.collection_id = ?""", (cid,)).fetchall()) if inside else {}
         words = dict(con.execute(f"""SELECT art_id, words FROM collection_items WHERE collection_id = ? AND words <> ''
                                      AND coalesce(by_user, 0) NOT IN ({','.join(map(str, apart_from(con, viewer)))})""", (cid,)).fetchall())
+        rooms = rooms_of(con, cid)
+        apart = ",".join(map(str, apart_from(con, viewer)))
+        out["guests"] = [dict(r) for r in con.execute(f"""SELECT g.id, g.body, g.created, u.username, p.display_name FROM guests g JOIN users u ON u.id = g.user_id
+            JOIN profiles p ON p.user_id = u.id WHERE g.collection_id = :cid AND g.user_id NOT IN ({apart})
+            AND (:public OR g.user_id IN (SELECT user_id FROM members WHERE collection_id = :cid AND joined = 1))  -- private: who can't come in any more isn't in it
+            ORDER BY g.user_id = :me DESC, g.created DESC, g.id DESC LIMIT 1000""", {"cid": cid, "me": viewer or 0, "public": c["public"]})]
+        out["alike"] = [dict(r) for r in con.execute(f"""SELECT c.id, c.name, p.display_name, count(*) AS common, min(i.art_id) AS art_id FROM collection_items i
+            JOIN collections c ON c.id = i.collection_id JOIN profiles p ON p.user_id = c.user_id
+            WHERE i.art_id IN (SELECT art_id FROM collection_items WHERE collection_id = :cid) AND c.id <> :cid AND c.public = 1
+            AND c.user_id NOT IN (:me, :owner) AND c.user_id NOT IN ({apart}) GROUP BY c.id ORDER BY common DESC, c.id DESC LIMIT 2""", {"cid": cid, "me": viewer or 0, "owner": c["user_id"]})]
         pics = {r["id"]: dict(r) for r in con.execute(
             "SELECT id, filename, title FROM pics WHERE collection_id = ?", (cid,))}
         # one list in the owner's order: {"type": "art", "art_id", "position"} or {"type": "pic", ...picture}
-        out["items"] = [{"type": "art", "art_id": key, "position": place, "by": saved_by.get(key), "words": words.get(key, "")} if kind == "art"
-                        else {"type": "pic", **pics[key], "position": place}
+        out["items"] = [{"type": "art", "art_id": key, "position": place, "by": saved_by.get(key), "words": words.get(key, ""), "room": rooms.get((kind, key), "")} if kind == "art"
+                        else {"type": "pic", **pics[key], "position": place, "room": rooms.get((kind, key), "")}
                         for kind, key, place, *_ in ordered(con, cid)]
     out["mine"] = out.pop("user_id") == viewer
     if out["mine"]:  # the page makes the ones that are missing
@@ -2756,7 +3022,49 @@ def collection(cid, viewer):
     return out
 
 
+def first_date(table, uid, thing):
+    """Put back within a day, a thing keeps its first date: it isn't news again (see give())."""
+    date, off = taken_off.pop((table, uid, thing), ("", 0))
+    return date if off > time.time() - 86400 else None
+
+
+def write_in(uid, cid, body):
+    """Your page of a collection's guest book, instead of the one before. Empty: no page any more."""
+    body = without_gaps(text(body or "", "A few words", 0, 300))
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        if not body:  # always, also when you can't see that collection any more
+            gone = con.execute("DELETE FROM guests WHERE collection_id = ? AND user_id = ? RETURNING created", (cid, uid)).fetchone()
+            if not gone:
+                raise Bad(400, "Write a few words first")
+            taken_off["guests", uid, cid] = gone[0], time.time()
+            return
+        row = con.execute("SELECT user_id, public FROM collections WHERE id = ?", (cid,)).fetchone()
+        if not row or (not row["public"] and row["user_id"] != uid and shared_with(con, uid, cid) is None):
+            raise Bad(404, "Collection not found")
+        if row["user_id"] == uid:
+            raise Bad(400, "Your guests write here")
+        keep_apart(con, uid, row["user_id"])
+        if con.execute("SELECT 1 FROM turned_away WHERE kind = 'guest' AND thing = ? AND user_id = ?", (cid, uid)).fetchone():
+            raise Bad(403, "Your page was taken out of this book")
+        not_too_fast(said_lately, uid, 30, 600, "That’s a lot of messages: wait a few minutes")
+        con.execute("""INSERT INTO guests (collection_id, user_id, body, created) VALUES (?, ?, ?, coalesce(?, CURRENT_TIMESTAMP))
+                       ON CONFLICT (collection_id, user_id) DO UPDATE SET body = excluded.body""", (cid, uid, body, first_date("guests", uid, cid)))
+
+
+def tear_out(uid, page):
+    """A page of the guest book of your own collection."""
+    with closing(connect()) as con, con:
+        row = con.execute("DELETE FROM guests WHERE id = ? AND collection_id IN (SELECT id FROM collections WHERE user_id = ?) RETURNING collection_id, user_id", (page, uid)).fetchone()
+        if not row:
+            raise Bad(404, "No such page")
+        con.execute("INSERT OR IGNORE INTO turned_away VALUES ('guest', ?, ?)", tuple(row))
+
+
 # ---------- 6. Saved art ----------
+
+removed = {}  # (who, collection, work) -> (its place, the room it started, when): for Undo by someone who isn't the owner
+
 
 def add_art(uid, cid, art_id, position=None, by=None):
     """Save a work at the end, or back at `position` (Undo puts it where it was). by = who had saved it: it's theirs again."""
@@ -2767,7 +3075,12 @@ def add_art(uid, cid, art_id, position=None, by=None):
         if not there and con.execute("""SELECT count(*) FROM collection_items i JOIN collections c
                                         ON c.id = i.collection_id WHERE c.user_id = ?""", (owner,)).fetchone()[0] >= MAX_SAVES:
             raise Bad(403, "This collection is full" if owner != uid else f"You have {MAX_SAVES:,} saved works, the most there can be: remove some first")
-        if owner != uid or type(position) is not int or not 0 < position < 2**31:
+        room = ""
+        if owner != uid:  # not anywhere they like, but Undo puts it back
+            position, room, when = removed.pop((uid, cid, art_id), (None, "", 0))
+            if when < time.time() - 600:
+                position, room = None, ""
+        if type(position) is not int or not 0 < position < 2**31:
             position = next_position(con, cid)
         theirs = uid
         if owner == uid and by:
@@ -2775,6 +3088,8 @@ def add_art(uid, cid, art_id, position=None, by=None):
             theirs = row["id"] if row else uid
         con.execute("INSERT OR IGNORE INTO collection_items (collection_id, art_id, position, by_user) VALUES (?, ?, ?, ?)",
                     (cid, art_id, position, theirs if theirs != owner else None))
+        if room:
+            start_room(con, cid, "art", art_id, room)
         return not by or theirs != owner  # False: who saved it has left, it's the owner's now
 
 
@@ -2791,8 +3106,13 @@ def set_words(uid, cid, art_id, words):
         con.execute("UPDATE collection_items SET words = ? WHERE collection_id = ? AND art_id = ?", (words, cid, art_id))
 
 
-def reorder(uid, cid, order):
-    """New order from drag and drop: ["art:436535", "pic:7", ...], every item exactly once."""
+def reorder(uid, cid, order, rooms=None):
+    """New order from drag and drop: ["art:436535", "pic:7", ...], every item exactly once.
+    rooms: {"art:436535": "Winter"}, where each room starts now. None: they stay with their works."""
+    if rooms is not None:
+        if not isinstance(rooms, dict) or not isinstance(order, list) or not set(rooms) <= set(map(str, order)):
+            raise Bad(400, "No such work in it")
+        rooms = {item: text(title, "A title", 1, 60) for item, title in rooms.items()}
     with closing(connect()) as con, con:
         owned(con, uid, cid)
         current = [f"{kind}:{key}" for kind, key, *_ in ordered(con, cid)]
@@ -2801,6 +3121,8 @@ def reorder(uid, cid, order):
         for place, item in enumerate(order, 1):
             kind, key = item.split(":")
             set_position(con, cid, kind, int(key), place)
+            if rooms is not None:
+                put_room(con, cid, kind, int(key), rooms.get(item, ""))
 
 
 # ---------- Feed signals ----------
@@ -2816,6 +3138,37 @@ def record_view(uid, art_id, zone=timezone.utc):
             con.execute("""DELETE FROM views WHERE user_id = ? AND art_id NOT IN
                            (SELECT art_id FROM views WHERE user_id = ? ORDER BY seen DESC LIMIT ?)""",
                         (uid, uid, MAX_VIEWS))
+
+
+def card_facts(uid):
+    """For your museum card: the works you opened, and the stamps what you made gives you."""
+    made = {"poem": "poems WHERE user_id = :me", "turn": "turns WHERE user_id = :me AND body <> ''",
+            "voice": "shelf WHERE user_id = :me AND kind = 'recording'", "postcard": "postcards WHERE user_id = :me",
+            "collection": "collection_items i JOIN collections c ON c.id = i.collection_id WHERE c.user_id = :me",
+            "guest": "guests WHERE user_id = :me", "guess": "games WHERE user_id = :me"}
+    with closing(connect()) as con:
+        opened = [r[0] for r in con.execute("SELECT art_id FROM opened WHERE user_id = :me UNION SELECT art_id FROM views WHERE user_id = :me", {"me": uid})]
+        return opened, {name for name, source in made.items() if con.execute(f"SELECT 1 FROM {source} LIMIT 1", {"me": uid}).fetchone()}
+
+
+def stamps_of(uid, earned):
+    """Your stamps, with those you just earned."""
+    with closing(connect()) as con:
+        get = lambda: [dict(r) for r in con.execute("SELECT name, shown, created FROM stamps WHERE user_id = ? ORDER BY created, rowid", (uid,))]
+        have = get()
+        if new := sorted(set(earned) - {s["name"] for s in have}):
+            with con:
+                con.executemany("INSERT OR IGNORE INTO stamps (user_id, name) VALUES (?, ?)", [(uid, name) for name in new])
+            have = get()
+        return have
+
+
+def show_stamps(uid, names):
+    """The stamps on your profile: 3 at most, among yours."""
+    if not isinstance(names, list) or not all(isinstance(n, str) for n in names) or len(set(names)) > 3:
+        raise Bad(400, "3 stamps at most")
+    with closing(connect()) as con, con:
+        con.execute("UPDATE stamps SET shown = name IN (SELECT value FROM json_each(?)) WHERE user_id = ?", (json.dumps(names), uid))
 
 
 def recent_views(uid):
@@ -2883,6 +3236,11 @@ def remove_art(uid, cid, art_id):
         if owner_to_fill(con, uid, cid) != uid and not con.execute(
                 "SELECT 1 FROM collection_items WHERE collection_id = ? AND art_id = ? AND by_user = ?", (cid, art_id, uid)).fetchone():
             raise Bad(403, "Only whoever saved it, or the owner, can take it out")
+        if row := con.execute("SELECT position, room FROM collection_items WHERE collection_id = ? AND art_id = ?", (cid, art_id)).fetchone():
+            for key in [k for k, (*_, when) in list(removed.items()) if when < time.time() - 600]:
+                removed.pop(key, None)
+            removed[uid, cid, art_id] = *row, time.time()
+        hand_over(con, cid, "art", art_id)
         con.execute("DELETE FROM collection_items WHERE collection_id = ? AND art_id = ?", (cid, art_id))
 
 
@@ -2949,6 +3307,7 @@ def delete_pic(uid, pic_id):
     with upload_lock:  # not while its small copy arrives
         with closing(connect()) as con, con:
             filename = owned_pic(con, uid, pic_id)
+            hand_over(con, con.execute("SELECT collection_id FROM pics WHERE id = ?", (pic_id,)).fetchone()[0], "pic", pic_id)
             con.execute("DELETE FROM pics WHERE id = ?", (pic_id,))
         remove_file(filename)
 

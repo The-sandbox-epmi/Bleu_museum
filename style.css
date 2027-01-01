@@ -3421,6 +3421,202 @@ main:has(~ #now-playing) {
   padding-inline: 0;
 }
 
+/* a booklet: a cover, then a poem a page */
+.booklet > .poem-page:not(.open) {
+  display: none;
+}
+
+.booklet > .poem-page {
+  display: grid;
+  align-content: center;
+  min-height: min(60vh, 34rem);
+}
+
+.booklet .front {
+  justify-items: center;
+  gap: 8px;
+  text-align: center;
+}
+
+.booklet .front img {
+  max-width: 100%;
+  max-height: min(44vh, 24rem);
+  margin-bottom: 20px;
+  box-shadow: 0 6px 20px #0003;
+}
+
+.booklet .front p {
+  margin: 0;
+}
+
+#account .booklet .poem-page h3 {
+  margin: 0 0 16px;
+  padding: 0;
+  color: var(--title);
+  font: 600 1.75rem/1.2 var(--serif);
+  letter-spacing: normal;
+  text-align: center;
+  text-transform: none;
+  overflow-wrap: anywhere;
+}
+
+.turn-page {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  justify-content: center;
+  padding: 16px 0 0;
+}
+
+.turn-page button {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+}
+
+.turn-page span {
+  min-width: 6rem;
+  text-align: center;
+}
+
+.pick-poems {
+  display: grid;
+  gap: 4px;
+  max-height: 24rem;
+  overflow: auto;
+}
+
+.pick-poems button {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 44px;
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.pick-poems .number {
+  flex: none;
+  width: 1.75rem;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.pick-poems button:not([aria-pressed=true]) .number {
+  height: 1.25rem;
+  width: 1.25rem;
+  margin-inline: .25rem;
+  border: 1.5px solid var(--text-soft);
+  border-radius: 50%;
+}
+
+@media print {
+  .booklet > .poem-page, .booklet > .poem-page:not(.open) {
+    display: block;
+    min-height: 0;
+    padding: 1cm 0;
+    break-after: page;
+  }
+
+  .booklet > .poem-page:last-of-type {
+    break-after: auto;
+  }
+
+  .booklet .verse {
+    break-inside: avoid;
+  }
+
+  .turn-page {
+    display: none;
+  }
+}
+
+/* the museum card: stamps in blue ink */
+.museum-card .numbers {
+  grid-template-columns: repeat(auto-fit, minmax(6.25rem, 1fr));
+}
+
+.museum-card .numbers li {
+  padding: 16px 12px;
+}
+
+.stamps {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 9rem), 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.stamps.all > li {
+  display: grid;
+}
+
+.stamp {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  justify-items: center;
+  font-size: .8125rem;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.stamps.all .stamp {
+  padding: 16px 12px;
+  color: inherit;
+  white-space: normal;
+  background: var(--card);
+  border-radius: 16px;
+}
+
+.stamps.all .stamp[aria-pressed=true] {
+  box-shadow: inset 0 0 0 2px var(--title);
+}
+
+.ink {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  margin-bottom: 4px;
+  color: var(--title);
+  font: 600 1.375rem/1 var(--serif);
+  font-variant-numeric: lining-nums;
+  background-color: #0000;
+  border: 2px solid;
+  border-radius: 50%;
+  outline: 1px solid;
+  outline-offset: -7px;
+}
+
+.to-get .ink {
+  color: var(--text-soft);
+  border-style: dashed;
+  outline: none;
+}
+
+.tile.mail { --icon: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'%3E%3Crect x='3' y='5' width='18' height='14' rx='2'/%3E%3Cpath d='M12 8v8M15 8.500h3v3h-3zM15 15h3'/%3E%3C/svg%3E"); }
+
+.profile-head .stamps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px 20px;
+  margin-top: 12px;
+}
+
+.profile-head .ink {
+  width: 48px;
+  height: 48px;
+  font-size: 1.0625rem;
+  outline-offset: -5px;
+}
+
 /* your year: big numbers */
 .year {
   display: grid;
@@ -4377,13 +4573,13 @@ details.poem {
   font: 600 1.375rem/1.2 var(--serif);
 }
 
-.poem-page .listen {
+:is(.poem-page, .booklet) .listen {
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.poem-page .poem-tools {
+:is(.poem-page, .booklet) .poem-tools {
   flex-wrap: wrap;
   gap: 12px 20px;
   align-items: center;
@@ -4725,6 +4921,7 @@ body:has(#now-playing) .toast {
 }
 
 .choosing .verse {
+  padding-block: 8px;  /* for a finger */
   border-radius: 6px;
   cursor: pointer;
 }
@@ -4748,7 +4945,7 @@ body:has(#now-playing) .toast {
 .poem-replies {
   display: grid;
   gap: 12px;
-  justify-items: start;
+  justify-items: center;
   margin-top: 32px;
 }
 
@@ -4928,6 +5125,188 @@ body:has(#now-playing) .toast {
   justify-content: center;
   gap: 0 20px;
   margin: 4px var(--gap, 16px) 0;
+}
+
+/* the rooms of a collection */
+#account-body > nav.rooms {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 0 20px;
+}
+
+.rooms button {
+  color: #fff;
+  background: #ffffff26;
+}
+
+.rooms button:hover {
+  background: #ffffff40;
+}
+
+#account .mini-grid > .room {
+  align-self: start;
+  margin: 0;
+  padding: 32px 0 8px;
+  color: var(--title);
+  font: 600 1.625rem/1.2 var(--serif);
+  letter-spacing: normal;
+  text-transform: none;
+  overflow-wrap: anywhere;
+  scroll-margin-top: 16px;
+}
+
+#account .mini-grid > .room:has(input) {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.room button {
+  flex: none;
+  font: 1rem/1.2 -apple-system, BlinkMacSystemFont, Inter, system-ui, sans-serif;
+}
+
+.room + .mini .new-room {  /* it starts one already */
+  display: none;
+}
+
+#account-body > :has(+ .mini-grid > .room:first-child) {
+  padding-bottom: 20px;
+}
+
+.mini-grid:has(> .room:first-child) {  /* under the blue band, not across its edge */
+  padding-top: 0;
+  border-image: none;
+}
+
+.room:focus {
+  outline: none;
+}
+
+.room .caption {
+  width: 100%;
+  font: inherit;
+  color: inherit;
+  text-align: start;
+  background: none;
+  border: 1px dashed var(--hair);
+  border-radius: 8px;
+}
+
+.guest-book {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+}
+
+.guest-book form {
+  width: 100%;
+}
+
+.guest {
+  box-sizing: border-box;
+  width: 100%;
+  padding: 16px;
+  background: var(--card);
+  border-radius: 14px;
+}
+
+.guest p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.guest .said {
+  margin-bottom: 4px;
+  font: 500 1.25rem/1.4 var(--serif);
+  white-space: pre-line;
+}
+
+.alike {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+  text-align: start;
+}
+
+.alike img {
+  flex: none;
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  background: var(--plate);
+  border-radius: 8px;
+}
+
+.alike > span {
+  display: grid;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+/* a very long name goes on from the word before it */
+.name-link {
+  padding-block: 12px;  /* for a finger: it takes no room */
+  color: var(--accent-text);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.name-link:hover {
+  text-decoration: underline;
+}
+
+.for-someone .quiet {
+  display: inline;
+  text-align: inherit;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.poem-page .poem-replies .row {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.poem-page .poem-replies .row :is(button, span, .soft) {
+  text-align: start;
+}
+
+/* people read a poem */
+.readings {
+  display: grid;
+  gap: 16px;
+  justify-items: center;
+  margin-top: 24px;
+}
+
+.reading {
+  width: min(100%, 26rem);
+  margin: 0 auto;
+}
+
+.reading p {
+  margin: 0 0 4px;
+}
+
+.readings form {
+  width: 100%;
+}
+
+.verses {
+  transition: color .4s;
+}
+
+.verses.being-read {
+  color: var(--title);
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: .3em;
 }
 
 /* the postcards you sent, and one whose detail is to find */
@@ -5213,7 +5592,11 @@ body:has(#now-playing) .toast {
   top: 10px;
   right: 10px;
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
+  justify-content: flex-end;
+  max-width: calc(100% - 20px);
+  white-space: nowrap;
   opacity: 0;
   transition: opacity .2s var(--ease), transform .4s var(--ease);
 }
@@ -5236,8 +5619,13 @@ body:has(#now-playing) .toast {
   .mini .mini-tools {
     right: auto;
     left: 10px;
-    flex-wrap: wrap;  /* two works in a row on a phone */
-    max-width: calc(100% - 20px);
+    justify-content: flex-start;
+  }
+
+  .mini-grid.editing .mini .mini-tools {  /* under the work: three rows of buttons would hide it, and its title */
+    position: static;
+    max-width: none;
+    margin-top: 8px;
   }
 }
 

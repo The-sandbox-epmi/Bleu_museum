@@ -1353,10 +1353,155 @@ async function play() {
   await post('/api/login', { username: fan, password: 'a long pass phrase' });
   await refreshMe();
   await showPoem(pond);
-  $('account-body').querySelector('.turns > button').click();
+  $('account-body').querySelector('.turns .go-on').click();
   $('account-body').querySelector('.turns textarea').value = 'Rings\nReeds';
   $('account-body').querySelector('.turns form').requestSubmit();
-  await until('their lines are in the poem', () => $('account-body').querySelector('.turns .verses')?.textContent === 'Rings\nReeds' && !$('account-body').querySelector('.turns > button') && document.activeElement.matches('.turns .verses'));
+  await until('their lines are in the poem', () => $('account-body').querySelector('.turns .verses')?.textContent === 'Rings\nReeds' && !$('account-body').querySelector('.turns .go-on') && document.activeElement.matches('.turns .verses'));
+  // each reads their own lines, and you hear them all
+  {
+    const bytes = new Uint8Array(40 * 417);
+    for (let i = 0; i < bytes.length; i += 417) bytes.set([0xff, 0xfb, 0x90, 0x64], i);
+    const record = async title => (await post('/api/recordings', new Blob([bytes]), { 'X-Fields': encodeURIComponent(JSON.stringify({ kind: 'recording', title, public: true })) })).id;
+    const lend = async box => {
+      [...$('account-body').querySelectorAll(box + ' button')].find(button => button.textContent === 'Lend your voice').click();
+      await until('which one', () => $('account-body').querySelector(box + ' form select'));
+      $('account-body').querySelector(box + ' form').requestSubmit();
+      await until('heard', () => $('account-body').querySelector(box + ' .reading'));
+    };
+    const number = await record('My lines');
+    await lend('.turns');
+    check('not all of them yet', !$('account-body').querySelector('.poem-page .listen')?.textContent.includes('Hear them all'));
+    await fetch('/api/logout', { method: 'POST' });
+    await post('/api/login', { username: visit, password: 'another pass phrase' });
+    await refreshMe();
+    const other = await record('My haiku');
+    await showPoem(pond);
+    await lend('.readings');
+    const all = [...$('account-body').querySelectorAll('.poem-page .listen')].find(button => button.textContent === 'Hear them all');
+    for (const sound of $('account-body').querySelectorAll('audio')) sound.muted = true;
+    all.click();
+    await until('the haiku is read', () => $('account-body').querySelector('.being-read')?.textContent.startsWith('An old pond'));
+    all.click();
+    await until('one press stops it', () => !$('account-body').querySelector('.being-read') && all.textContent === 'Hear them all');
+    await showProfile(visit);
+    check('the recording says what it reads', document.getElementById('thing-' + other).textContent.includes('Reads “Pond”'));
+    await post(`/api/shelf/${other}/delete`);
+    await fetch('/api/logout', { method: 'POST' });
+    await post('/api/login', { username: fan, password: 'a long pass phrase' });
+    await refreshMe();
+    await post(`/api/shelf/${number}/delete`);
+    await showPoem(pond);
+    check('gone with the recordings', !$('account-body').querySelector('.reading'));
+  }
+  // a booklet: choose, read page by page, hear it all
+  {
+    const body = $('account-body');
+    const two = [];
+    for (const n of [1, 2]) two.push((await post('/api/poems', { title: 'Leaf ' + n, body: 'one leaf\nand ' + n, public: true, kind: 'free' })).id);
+    await showProfile(me.username);
+    [...body.querySelectorAll('button')].find(button => button.textContent === '+ New booklet').click();
+    const form = body.querySelector('.pick-poems').closest('form');
+    form.querySelector('input').value = 'Leaves';
+    const pick = name => [...form.querySelectorAll('.pick-poems button')].find(button => button.textContent.includes(name));
+    for (const name of ['Leaf 1', 'Leaf 2', 'Leaf 1', 'Leaf 1']) pick(name).click();  // off, and on again: now it's last
+    check('the order you press', pick('Leaf 2').textContent === '1Leaf 2' && pick('Leaf 1').textContent === '2Leaf 1');
+    form.requestSubmit();
+    await until('the cover', () => body.querySelector('.booklet .front.open')?.textContent.includes('Leaves'));
+    const open = () => body.querySelector('.booklet > .open h3')?.textContent;
+    const shown = () => [...body.querySelectorAll('.booklet > .poem-page')].filter(page => page.offsetHeight).length;
+    dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight' }));
+    check('a page at a time', open() === 'Leaf 2' && shown() === 1);
+    body.querySelector('.turn-page button:last-child').click();
+    check('the last page', open() === 'Leaf 1' && body.querySelector('.turn-page button:last-child').disabled);
+    body.querySelector('.turn-page button').click();
+    if (window.speechSynthesis) {
+      const own = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+      const read = [];  // a made-up voice: it says each line at once
+      Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: { getVoices: () => [], cancel() {}, speak: line => setTimeout(() => {
+        read.push(line.text);
+        line.onstart?.();
+        line.onend?.();
+      }, 20) } });
+      const hear = body.querySelector('.booklet .listen');
+      hear.click();
+      await until('it reads on to the next page', () => open() === 'Leaf 1');
+      await until('and stops at the end', () => hear.textContent === 'Hear it');
+      check('every line, in order', read.join() === 'one leaf,and 2,one leaf,and 1');
+      if (own) Object.defineProperty(window, 'speechSynthesis', own);
+      else delete window.speechSynthesis;
+    }
+    await post(`/api/booklets/${location.hash.slice(9)}/delete`);
+    for (const id of two) await post(`/api/poems/${id}/delete`);
+    await showProfile(me.username);
+  }
+
+  // the museum card: a stamp on your profile, and a room you never visited
+  {
+    await showCard();
+    const body = $('account-body');
+    const stamp = [...body.querySelectorAll('button.stamp')].find(stamp => stamp.textContent.includes('First look'));
+    check('a stamp for the first work, not shown', stamp?.ariaPressed === 'false');
+    check('how to get the others', body.querySelectorAll('.to-get').length + body.querySelectorAll('button.stamp').length === Object.keys(STAMPS).length);
+    stamp.click();
+    await until('the stamp is shown', () => stamp.ariaPressed === 'true' && !stamp.disabled);
+    await showProfile(me.username);
+    check('on the profile', body.querySelector('.profile-head .stamps')?.textContent === '1First look');
+    await post('/api/card', { show: [] });
+    await showCard();
+    const room = [...body.querySelectorAll('.museum-card .fact')].at(-1);
+    const name = room.querySelector('b').textContent;
+    room.click();
+    await until('the works of the room', () => !$('account').open && $('department').value === name && $('grid').querySelector('button, a'));
+    $('department').value = '';
+    newSearch();
+    await showProfile(me.username);
+  }
+
+  // the rooms of a collection, its guest book, and one that looks like it
+  {
+    const mine = (await post('/api/collections', { name: 'Rooms of ' + visit, description: '', public: true })).id;
+    for (const art of [1, 2, 7]) await post(`/api/collections/${mine}/art`, { art_id: art });
+    await showCollection(mine);
+    const cards = () => [...$('account-body').querySelectorAll('.mini')];
+    const start = card => [...card.querySelectorAll('.mini-tools button')].find(button => button.textContent === 'New room here');
+    for (const [n, name] of [[0, 'Winter'], [2, 'Spring']]) {
+      const card = cards()[n];
+      start(card).click();
+      const input = card.querySelector('.mini-tools input');
+      const key = name => input.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }));
+      check('the keys write', key('a') && key('Tab'));
+      input.value = name;
+      input.dispatchEvent(new Event('change'));
+      await until('the room ' + name, () => [...$('account-body').querySelectorAll('.room input')].some(input => input.value === name));
+    }
+    check('its rooms above the wall', [...$('account-body').querySelectorAll('.rooms button')].map(button => button.textContent).join() === 'Winter,Spring');
+    const before = cards()[2].work.id;
+    cards()[2].querySelector('.mini-tools button').click();  // one step earlier: its title comes along
+    check('the title stays before its work', cards()[1].work.id === before && cards()[1].previousElementSibling.querySelector('input')?.value === 'Spring');
+    {  // the first two works of a room change places, and the room keeps both
+      const [first, second] = cards().slice(1);
+      second.querySelector('.mini-tools button').click();
+      check('in front of the first one, in the same room', cards()[1] === second && second.previousElementSibling.isTitle && !first.previousElementSibling.isTitle);
+      second.querySelectorAll('.mini-tools button')[1].click();
+      check('and back', cards()[1] === first && first.previousElementSibling.isTitle);
+    }
+    check('a title has all the width', cards()[1].previousElementSibling.getBoundingClientRect().width > cards()[1].getBoundingClientRect().width || innerWidth < 500);
+    await until('the order is kept', () => document.querySelector('.toast')?.textContent === 'New order saved');
+    await fetch('/api/logout', { method: 'POST' });
+    await post('/api/login', { username: visit, password: 'another pass phrase' });
+    await refreshMe();
+    await showCollection(mine);
+    check('titles to read', [...$('account-body').querySelectorAll('.room')].map(room => room.textContent).join() === 'Winter,Spring');
+    [...$('account-body').querySelectorAll('.guest-book button')].find(button => button.textContent === 'Sign the guest book').click();
+    $('account-body').querySelector('.guest-book textarea').value = 'I will come back';
+    $('account-body').querySelector('.guest-book form').requestSubmit();
+    await until('signed', () => $('account-body').querySelector('.guest')?.textContent.includes('I will come back'));
+    await fetch('/api/logout', { method: 'POST' });
+    await post('/api/login', { username: fan, password: 'a long pass phrase' });
+    await refreshMe();
+    await post(`/api/collections/${mine}/delete`);
+    await showPoem(pond);
+  }
   // the line they love, and a poem that answers it
   {
     const tool = name => [...$('account-body').querySelectorAll('.poem-page button')].find(button => button.textContent === name);
@@ -1392,6 +1537,12 @@ async function play() {
     await showPostcard(card.id);
     $('account-body').querySelector('.to-find').click();
     await until('the hunt of the postcard', () => !$('hunt').hidden && document.activeElement === $('spot'));
+    $('viewer').dispatchEvent(new Event('cancel', { cancelable: true }));
+    check('Escape gives up without an answer', $('hunt').hidden && $('viewer').open && $('spot').hidden);
+    closeViewer();
+    await until('still to find', () => !$('viewer').open && $('account-body').querySelector('.to-find'));
+    $('account-body').querySelector('.to-find').click();
+    await until('the hunt again', () => !$('hunt').hidden && document.activeElement === $('spot'));
     moveSpot(300, 600);
     $('spot').click();
     await until('back to read it', () => !$('viewer').open && location.hash === '#postcard/' + card.id && $('account-body').querySelector('.written')?.textContent === 'You found me');

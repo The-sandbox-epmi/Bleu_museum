@@ -64,9 +64,12 @@ Then share the `https://` address: old `http://` links stop answering. With a ce
 - **Look here:** under a work, "Point at a spot" puts a ring on the picture, and it goes with your comment. "See the spot" takes others there.
 - **Memories:** what you made here 1, 3 or 6 months ago, or some years ago today, waits on your profile. **Your year in the museum** counts what you opened, saved, wrote and recorded. Only you see them.
 - **The work of the day:** a highlight nobody here has written, sung or said anything about, the same for everyone. Whoever answers first gets their name on it until midnight (UTC).
-- **Exhibitions:** write a few words under each work of a collection: they show on its wall and during the visit. Collections get hearts, and a work's page says where it hangs.
+- **Exhibitions:** write a few words under each work of a collection: they show on its wall and during the visit. Give titles to its rooms, and let people sign its guest book. Collections get hearts, and a work's page says where it hangs.
 - **Shared collections:** invite people by username at the bottom of a collection. They save works in it and can take out their own; its pictures, name and order stay yours. Everyone sees how many fill it, only those in it see who. Someone who says no can be asked again after a month.
 - **The visit with your voices:** press Play on a collection, and what its people recorded about each work is played with it. The next work comes when the voice ends.
+- **Booklets:** gather your poems in a little book, read it page by page, hear it, print it.
+- **Your museum card:** the rooms you visited, the ones you never did, and stamps to show on your profile.
+- **Real voices:** lend one of your recordings to a poem. When a haiku is written by several people, hear each one read their own lines.
 - **A poem for a poem:** answer someone's poem with yours, and each shows the other. Dedicate one to somebody, and put your heart on the line you love most.
 - **Your turn:** under a public haiku, go on from it: 2 lines, then someone 3, up to 5 turns. Never two in a row by the same person. Once others went on from it, the haiku's lines stay as they are.
 - **Two looks at one picture:** an answer can point at the picture too: both spots show. From three spots on, see them all at once.

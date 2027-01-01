@@ -12,3 +12,5 @@ Read before each task. One line each: date, what happened, cause, **rule**. 20 l
 - **A new function had the name of an old one, twice:** Python keeps the last one without a word, and the search broke. Look for the name first; a test refuses doubles now.
 - 2027-01-01: a private note typed without a line was sent later as the next person who logged in. **What waits to be sent carries the name of who typed it, and is forgotten when someone else comes.**
 - 2027-01-01: a test failed 2 times in 15, and 60 repeats couldn't show why: the viewer's close event came late and put the old title back. **Can't repeat it? Make the event you suspect late on purpose, with the old line and with the new one.**
+- 2027-01-01: 8 of the 13 findings came from what happens **while** something is sent or asked: you leave, press again, reload. **For each thing that waits for the server, try the three: leave the page, press the button again, reload.**
+- 2027-01-01: a link between two things was made by a second request, and was lost when you left between the two. **One action, one request.**

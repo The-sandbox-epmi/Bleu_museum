@@ -2881,7 +2881,7 @@ function monthYear(sqliteTime) {
 function shortDate(sqliteTime) {
   const date = fromSqlite(sqliteTime);
   const year = date.getFullYear() === new Date().getFullYear() ? undefined : 'numeric';
-  return date.toLocaleString(LOCALE, { day: 'numeric', month: 'short', year, hour: '2-digit', minute: '2-digit' })
+  return firstOfMonth(date.toLocaleString(LOCALE, { day: 'numeric', month: 'short', year, hour: '2-digit', minute: '2-digit' }))
     .replaceAll(' ', '\u00a0');  // never "23" on one line and "Dec" on the next
 }
 
@@ -3074,7 +3074,7 @@ async function showCard() {
     const item = make('li');
     const stamp = stampOf(name, got ? 'button' : 'div');
     stamp.classList.toggle('to-get', !got);
-    stamp.append(make('span', 'soft', !got ? STAMPS[name][2] : !got.created ? '' : fromSqlite(got.created).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric' })));
+    stamp.append(make('span', 'soft', !got ? STAMPS[name][2] : !got.created ? '' : longDate(fromSqlite(got.created))));
     if (got) {
       stamp.ariaPressed = String(Boolean(got.shown));
       stamp.onclick = async () => {
@@ -3359,8 +3359,9 @@ function canClose(form, close) {
   stop.onclick = () => {
     const typed = [...form.querySelectorAll('input:not([type=checkbox]), textarea')].some(input => input.value !== (input.saved ?? ''));
     if (typed && !confirm(t('Discard what you typed?'))) return;
-    if (form.finish) form.finish();  // the start of it is saved: see saved()
-    else close();
+    if (!form.finish) return close();
+    for (const input of form.querySelectorAll('input, textarea')) if ('saved' in input) input.saved = input.value;  // you said yes: nothing for offerUnsaved()
+    form.finish();  // the start of it is saved: see saved()
   };
   form.addEventListener('keydown', event => {
     if (event.key !== 'Escape' || event.isComposing) return;
@@ -3918,10 +3919,10 @@ function poemForm(poem, buttonText, done, cancel) {
   const form = makeForm('', all, buttonText, async () => {
     const was = stateOf(all), works = new Set([poem?.id && poem.art?.id, art?.id]);
     const subject = art;
-    const fields = { title: title.input.value.trim(), body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art_id: art?.id, word: poem?.word?.day ?? poem?.word };
-    const { id } = await post(poem?.id ? `/api/poems/${poem.id}/edit` : '/api/poems', fields);
+    const fields = { title: title.input.value.trim(), body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art_id: art?.id, word: poem?.word?.day ?? poem?.word, ...poem?.reply && !poem.id && { answers: poem.reply } };
+    const { id, refused } = await post(poem?.id ? `/api/poems/${poem.id}/edit` : '/api/poems', fields);
     keepDraft(owner, about, null);
-    poem = { ...poem, ...fields, id: poem?.id || id, art: subject };  // ...poem: its likes
+    poem = { ...poem, ...refused && { refused }, ...fields, id: poem?.id || id, art: subject };  // ...poem: its likes
     typedOn = saved(form, all, was);
     if (typedOn) {  // from now on it changes that poem
       about = 'poem' + poem.id;
@@ -4151,6 +4152,7 @@ function soundPlayer({ title, file, seconds }) {
   let turn = 0;          // a new try or press: what the server says about the one before doesn't count any more
   let asking = 0;        // the turn the server is asked about: once each
   let heard = false;     // in this try, some of it played
+  let again = true;      // nothing played: one more try before we say so
   // sound.wanted: you pressed play, and didn't stop it since. A sound also stops by itself, when the line is cut
   const play = () => {
     turn++;  // what the server says about the last stop comes too late
@@ -4184,18 +4186,19 @@ function soundPlayer({ title, file, seconds }) {
     // meanwhile you pressed play again, or pause, or another one, or the sound came: it was only slow
     if (asked !== turn || !sound.wanted || onPage && !box.isConnected || cut && !sound.error && (sound.currentTime !== at || sound.paused && !sound.ended)) return;
     reset();
-    if (cut && status && status < 400) {  // it's back already
+    if ((cut || again) && status && status < 400) {  // it's back already
+      again &&= Boolean(cut);
       patience *= 2;
       return play();
     }
     sound.wanted = false;
-    sound.dispatchEvent(new Event('gone'));
+    sound.dispatchEvent(new CustomEvent('gone', { detail: status }));
     toast(status === 404 ? t('This recording is no longer here') : status && status < 500 ? t('This browser can’t play it') : SERVER_DOWN);
   };
   sound.addEventListener('timeupdate', () => {  // cut, Firefox jumps to the end: that isn't where you were
     if (!sound.error || Math.abs(sound.currentTime - place) < 2) place = sound.currentTime;
     if (!sound.paused && !sound.seeking && sound.readyState > 2) {
-      heard = true;
+      heard = again = true;
       sayWaiting(false);
     }
   });
@@ -4245,7 +4248,10 @@ function soundPlayer({ title, file, seconds }) {
     show();
   };
   const toggle = () => {
-    if (sound.paused) return play();
+    if (sound.paused) {
+      again = true;
+      return play();
+    }
     sound.wanted = false;
     sound.pause();
   };
@@ -4664,7 +4670,7 @@ async function sendAllNotes() {
     const id = parseInt(key);
     const here = () => noteOnScreen?.key === key ? noteOnScreen : null;
     const { text, was } = note;
-    const sent = [...note.sent || [], text].slice(-9);
+    const sent = [...note.sent || [], text].filter(text => text.length <= NOTE_MAX).slice(-9);
     noteWaits(key, { ...note, sent });  // now: the answer may never come
     const tooLong = new AbortController();  // a line can also stay open and give nothing
     const timer = setTimeout(() => tooLong.abort(), 20000);
@@ -4734,15 +4740,22 @@ function showNote(work) {
     box.hidden = false;
     $('take-note').hidden = true;
   };
-  const waits = () => notesWaiting()[key] || Object.entries(notesWaiting()).filter(([other]) => parseInt(other) === work.id).at(-1)?.[1];  // or from a tab that's closed
+  const ofThis = () => Object.entries(notesWaiting()).filter(([other]) => parseInt(other) === work.id);
+  const waits = () => notesWaiting()[key] || ofThis().at(-1)?.[1];  // or from another tab
   const load = here.load = async () => {
     const before = input.value;
+    const left = ofThis().findLast(([, note]) => note.left);
+    if (left && !here.ready && !notesWaiting()[key]) {  // its tab is closed, or was reloaded: it's this one's now
+      noteWaits(left[0], null);
+      noteWaits(key, { ...left[1], left: undefined });
+    }
     const waiting = waits();
     const body = waiting ? waiting.text : (await getJSON(`/api/work/${work.id}/note`)).body;
     if (here.ready && (input.value !== before || waits())) return;  // you typed meanwhile
     here.was = waiting ? waiting.was : body;
     if (input.value !== body) input.value = body;
     here.ready = true;
+    if (waiting) said.textContent = t('Not saved yet: kept on this device.');
     if (body && noteOnScreen === here) show();
   };
   let coming = load();
@@ -4763,7 +4776,14 @@ $('viewer').addEventListener('close', () => {
   noteOnScreen = null;
   sendNotes();
 });
-addEventListener('pagehide', () => sendNotes());
+const markNotes = left => {
+  for (const [key, note] of Object.entries(notesWaiting())) if (key.endsWith('/' + THIS_TAB)) noteWaits(key, { ...note, left });
+};
+addEventListener('pagehide', () => {
+  markNotes(true);  // another tab may take them over
+  sendNotes();
+});
+addEventListener('pageshow', ({ persisted }) => persisted && markNotes());  // Back to it: they're this one's again
 addEventListener('online', () => sendNotes());
 // back on this tab: the note may have changed in another one, or on your phone
 addEventListener('focus', () => { if (noteOnScreen?.ready && !someNoteWaits()) noteOnScreen.load().catch(() => {}); });
@@ -4799,7 +4819,17 @@ async function showNotebook() {
     const gone = sendNotes();
     await Promise.race([gone, new Promise(done => setTimeout(done, 3000))]);
     if (mine !== pageNumber) return;  // you went elsewhere
-    if (someNoteWaits()) gone.then(() => pageShown === '#notebook' && $('account').open && !someNoteWaits() && showNotebook());
+    if (someNoteWaits()) gone.then(async () => {
+      if (pageShown !== '#notebook' || !$('account').open || someNoteWaits()) return;
+      const box = () => $('account-body').querySelector('.notes-search');
+      const before = box(), focused = before && document.activeElement === before;
+      await showNotebook();
+      const now = box();
+      if (!before || !now || now === before) return;
+      now.value = before.value;  // what you were looking for
+      now.oninput();
+      if (focused) now.focus({ preventScroll: true });
+    });
   }
   const notes = await fetchPage('/api/notes', '#notebook', showNotebook, []);
   if (!notes) return;
@@ -4828,7 +4858,7 @@ async function showNotebook() {
       form.before(was);
     };
     const foot = make('p', 'soft');
-    foot.append(fromSqlite(changed).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric' }), ' ', ...(art ? [write] : []));
+    foot.append(longDate(fromSqlite(changed)), ' ', ...(art ? [write] : []));
     card.append(...(art ? [aboutWork(art)] : []), words, foot);
     card.words = plainText(`${art?.title || ''} ${body}`);
     return card;
@@ -4836,6 +4866,7 @@ async function showNotebook() {
   const none = make('p', 'soft');
   none.role = 'status';
   const search = field(t('Search in your notes'), 'search');
+  search.input.className = 'notes-search';
   search.input.oninput = () => {
     const words = plainText(search.input.value).split(/\s+/);
     for (const card of cards) card.hidden = !words.every(word => card.words.includes(word));
@@ -4874,8 +4905,9 @@ const yearName = year => year > 0 ? String(year) : t`${-year} BCE`;
 // "1789", "300BC", "−300", "300 av. J.-C.", "1 500", "avril 1889", "1789-1799" (its first), "18th century" (its middle). 0 = not a year
 function yearOf(typed) {
   const words = typed.trim().replace(/(\d)[\s.,](?=\d{3}(?!\d))/g, '$1');
-  let number = Number(words.match(/\d+/)?.[0]);
-  if (/\d\s*(st|nd|rd|th|e|er|ère|ème|eme)?[\s-]+(century|si[eè]cle)/i.test(words)) number = number * 100 - 50;
+  const numbers = words.match(/\d+/g) || [];
+  let number = Number(numbers.find(digits => digits.length > 2) || numbers[0]);  // "14 juillet 1789"
+  if (number < 100 && /\d\s*(st|nd|rd|th|e|er|ère|ème|eme)?[\s-]+(century|si[eè]cle|s\.)/i.test(words)) number = number * 100 - 50;
   return /^[-−–]\s*\d/.test(words) || /(^|\d|[\s(])(b\.?\s?c|av|avant)(?![a-df-zé])/i.test(words) ? -number : number || 0;
 }
 
@@ -5534,6 +5566,7 @@ function fillComments(box, url, { count, total = count, comments, spots = 0 }, w
       countSpots();
     }
     const said = await getJSON(url).catch(() => null);
+    if (!form.isConnected && halfSaid.get(url)?.text !== answer.input.value) answer.input.oninput = null;  // you came back and typed in another form: that's its own
     const now = answer.input.value;  // what you typed meanwhile is for the next one
     answer.input.value = now.startsWith(body) ? now.slice(body.length).trimStart() : now;
     answer.input.dispatchEvent(new Event('input'));  // it's kept, or forgotten; and no names under an empty box
@@ -5836,7 +5869,7 @@ async function showBooklet(id) {
   // read it all: with the writer's own voice where there is one
   const hear = make('button', 'listen');
   hear.append(...$('listen').cloneNode(true).childNodes);
-  let heard = -1, sounding = -1;
+  let heard = -1;
   const say = now => {
     heard = now;
     hear.lastChild.textContent = heard < 0 ? t('Hear it') : t('Stop');
@@ -5845,9 +5878,12 @@ async function showBooklet(id) {
     if (heard < 0) return;
     const { sound } = reads[heard];
     say(-1);
-    sounding = -1;
     if (speaking?.button === hear) hush();
-    sound?.querySelector('audio').pause();
+    const audio = sound?.querySelector('audio');
+    if (audio) {
+      audio.wanted = false;  // also while the server is asked where it is
+      audio.pause();
+    }
     say(-1);  // hush() writes its own word
   };
   const read = i => {
@@ -5856,15 +5892,15 @@ async function showBooklet(id) {
     const { poem, verses, sound } = reads[i];
     turnTo(i + 1);
     say(i);
-    sounding = sound ? i : -1;
     if (sound) return sound.querySelector('button').click();
     listenToPoem(poem, verses, hear, () => read(i + 1));
   };
   reads.forEach(({ sound }, i) => {
     const audio = sound?.querySelector('audio');
     audio?.addEventListener('ended', () => heard === i && !audio.error && read(i + 1));
-    audio?.addEventListener('pause', () => heard === i && !audio.ended && say(-1));
-    audio?.addEventListener('gone', () => sounding === i && read(i + 1));  // it can't be heard: on to the next
+    audio?.addEventListener('pause', () => heard === i && !audio.ended && !audio.wanted && say(-1));  // wanted: it stopped by itself, see soundPlayer()
+    // it can't be heard: on to the next. The line is cut: the booklet waits on this page
+    audio?.addEventListener('gone', ({ detail: status }) => heard === i && (status && status < 500 ? read(i + 1) : say(-1)));
   });
   hear.onclick = () => heard >= 0 && (speaking?.button === hear || reads[heard].sound) ? stop() : read(Math.max(0, at - 1));
   say(-1);
@@ -6572,7 +6608,7 @@ async function showSent() {
     const side = make('div');
     const line = make('p', 'soft', t('To') + ' ');
     const when = make('p', 'soft');
-    const day = fromSqlite(card.created).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric' });
+    const day = longDate(fromSqlite(card.created));
     line.append(nameLink(card.username, card.display_name));
     when.textContent = card.on_its_way ? t`arrives on ${day}` : day;
     const words = make('p', 'said', card.body);
@@ -6716,7 +6752,9 @@ function showTheme(theme) {
 const GUESS = { from: 1400, to: 1950 };
 // --- the word of the day: #word, or #word/2027-01-01 ---
 $('see-word').onclick = () => showWord();
-const dayName = (day, options) => new Date(day + 'T12:00:00Z').toLocaleDateString(LOCALE, { timeZone: 'UTC', day: 'numeric', month: 'long', ...options });
+const firstOfMonth = (date, to = language) => to !== 'fr' ? date : date.replace(/(^|\s)1(?= [a-zéû])/, (one, before) => before + '1er');  // "1er janvier"
+const longDate = (date, options) => firstOfMonth(date.toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric', ...options }));
+const dayName = (day, options) => longDate(new Date(day + 'T12:00:00Z'), { timeZone: 'UTC', year: undefined, ...options });
 
 async function showWord(day = '') {
   const hash = '#word' + (day && '/' + day);
@@ -6811,10 +6849,7 @@ async function showWordWriting(about) {  // a day, or a day and a work: "2027-01
   const word = found.word[language] || found.word.en;
   if (!me) return showLogin(() => showWordWriting(about), t`To write from the word “${word}”`);
   const form = poemForm({ draft: 'word' + about, word: day, art: found.works.find(work => work.id === Number(id)) }, t('Add poem'), saved => {
-    form.remove();  // saved: nothing for offerUnsaved()
-    history.replaceState(history.state, '', '#poem/' + saved.id);
-    showPoem(saved.id);
-    toast(t('Added to your profile'));
+    poemIsSaved(form, saved.id, t('Added to your profile'));
   }, () => {
     $('account-body').replaceChildren();
     pageHash = '';
@@ -7160,12 +7195,8 @@ async function showReplying(id) {
   const poem = await fetchPage('/api/poems/' + id, hash, () => showReplying(id), [t('This poem isn’t here'), t('It was deleted, or it’s private.')]);
   if (!poem) return;
   if (!me) return showLogin(() => showReplying(id), t`To answer the poem “${short(poem.title)}”`);
-  const form = poemForm({ art: poem.art, draft: 'reply' + id }, t('Add poem'), async saved => {
-    form.remove();  // saved: nothing for offerUnsaved()
-    const linked = await postOrToast(`/api/poems/${saved.id}/answer`, { poem: id });
-    history.replaceState(history.state, '', '#poem/' + saved.id);
-    showPoem(saved.id);
-    if (linked) toast(t`Your poem answers “${short(poem.title)}”`);
+  const form = poemForm({ art: poem.art, draft: 'reply' + id, reply: id }, t('Add poem'), saved => {
+    poemIsSaved(form, saved.id, saved.refused ? fromServer(saved.refused) : t`Your poem answers “${short(poem.title)}”`);
   }, () => {
     $('account-body').replaceChildren();
     pageHash = '';
@@ -7528,6 +7559,17 @@ async function showPoem(id) {
 }
 
 // "Write a poem about it", from the viewer
+// on to its page, unless you left while it was sent: then only a word
+function poemIsSaved(form, id, words) {
+  const here = form.isConnected && $('account').open;
+  form.remove();  // saved: nothing for offerUnsaved()
+  if (here) {
+    history.replaceState(history.state, '', '#poem/' + id);  // Back goes to the work, not to an empty form
+    showPoem(id);
+  }
+  toast(words);
+}
+
 async function showWriting(id, kind = '', given = {}) {
   const hash = `#write/${id}${kind && '/' + kind}`;
   await refreshMe().catch(() => {});  // another tab may have changed the account: a draft is only for who wrote it
@@ -7536,10 +7578,7 @@ async function showWriting(id, kind = '', given = {}) {
   if (!work) return;
   if (!me) return showLogin(() => showWriting(id, kind, given), kind === 'story' ? t`To write a story about “${short(work.title)}”` : t`To write a poem about “${short(work.title)}”`);
   const form = poemForm({ kind: kind || undefined, art: { id: work.id, title: work.title }, ...given }, kind === 'story' ? t('Add') : t('Add poem'), saved => {
-    form.remove();  // saved: nothing for offerUnsaved()
-    history.replaceState(history.state, '', '#poem/' + saved.id);  // Back goes to the work, not to an empty form
-    showPoem(saved.id);
-    toast(t('Added to your profile'));
+    poemIsSaved(form, saved.id, t('Added to your profile'));
   }, () => {
     $('account-body').replaceChildren();
     pageHash = '';  // the next "Write a poem" makes a new form
@@ -7984,14 +8023,13 @@ function deviceName(ua) {
 }
 
 function logoutButton() {
-  const button = make('button', 'quiet row', t('Log out'));
-  button.onclick = async () => {
-    if (button.disabled) return;
+  const leave = (button, url, left) => async () => {
+    const name = button.textContent;
     button.disabled = true;
     button.textContent = t('Logging out…');
     try {
       if (!await notesLeft()) return;
-      await post('/api/logout');
+      await post(url);
       halfSaid.clear();
       forgetNotes();
       keep('drafts', null);  // the next person here can't read them
@@ -8000,23 +8038,17 @@ function logoutButton() {
       return toast(problem.message);
     } finally {
       button.disabled = false;
-      button.textContent = t('Log out');
+      button.textContent = name;
     }
     showLogin();
-    toast(t('Logged out'));
+    toast(left);
   };
+  const button = make('button', 'quiet row', t('Log out'));
+  button.onclick = leave(button, '/api/logout', t('Logged out'));
   // someone else may be logged in as you (a shared computer, a stolen cookie): end every session
   const everywhere = make('button', 'quiet row', t('Log out everywhere'));
-  everywhere.onclick = async () => {
-    if (!confirm(t('Log out on every device, this one too?'))) return;
-    if (!await notesLeft() || !await postOrToast('/api/logout/all')) return;
-    halfSaid.clear();
-    forgetNotes();
-    keep('drafts', null);
-    await refreshMe();
-    showLogin();
-    toast(t('Logged out everywhere'));
-  };
+  const leaveAll = leave(everywhere, '/api/logout/all', t('Logged out everywhere'));
+  everywhere.onclick = () => confirm(t('Log out on every device, this one too?')) && leaveAll();
   const row = make('div', 'session-buttons');
   row.append(button, everywhere);
   return row;

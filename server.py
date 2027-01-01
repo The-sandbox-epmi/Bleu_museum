@@ -1781,7 +1781,13 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/poems":
             f = form()
             fields = poem_form(f)
-            return waking(fields[3], lambda: users_db.add_poem(uid, *fields, word=f.get("word")))
+            out = waking(fields[3], lambda: users_db.add_poem(uid, *fields, word=f.get("word")))
+            if f.get("answers") is not None:  # it's saved all the same: the page says why it answers nothing
+                try:
+                    users_db.answer_poem(uid, out["id"], f["answers"])
+                except users_db.Bad as problem:
+                    out["refused"] = str(problem)
+            return out
         if sound:
             fields = thing_form(form(unquote(self.headers.get("X-Fields", ""))))
             return waking(fields[-3], lambda: audited_upload(users_db.add_recording, uid, ip, fields, body))

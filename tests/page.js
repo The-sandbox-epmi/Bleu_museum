@@ -179,7 +179,22 @@ async function badLines() {
     one.box.remove();
     two.box.remove();
   };
+  const blink = async () => {
+    const { sound, button, go } = await on('blink', 'cut');
+    const real = window.fetch;
+    window.fetch = async (url, ...rest) => {
+      if (String(url).includes('line-blink')) await go('good');  // the line is back before the server is asked
+      return real(url, ...rest);
+    };
+    said.length = 0;
+    button.click();
+    await until('cut at once, and back: it plays', () => sound.currentTime > .3);
+    window.fetch = real;
+    check('without a word: ' + said, !said.length);
+    sound.pause();
+  };
   await gone();
+  await blink();
   await goneLater();
   await Promise.all([slow(), lost('silent'), oldPress()]);  // a browser has 6 connections: not all at once
   await Promise.all([lost('cut'), loading()]);
@@ -1596,7 +1611,8 @@ async function play() {
   {
     const body = $('account-body');
     check('centuries have names', [-5, -1, 1, 2, 3, 11, 21].map(centuryName).join() === '5th century BCE,1st century BCE,1st century,2nd century,3rd century,11th century,21st century');
-    const years = { '1789': 1789, '300BC': -300, '300 BCE': -300, '300av': -300, '−300': -300, '-300': -300, '300 av. J.-C.': -300, 'avril 1889': 1889, '1789-1799': 1789, '1 500': 1500, '1,500': 1500, '18th century': 1750, '3e siècle av. J.-C.': -250, 'soon': 0 };
+    const years = { '1789': 1789, '300BC': -300, '300 BCE': -300, '300av': -300, '−300': -300, '-300': -300, '300 av. J.-C.': -300, 'avril 1889': 1889, '1789-1799': 1789, '1 500': 1500, '1,500': 1500, '18th century': 1750, '3e siècle av. J.-C.': -250, 'soon': 0, '14 juillet 1789': 1789, 'July 14, 1789': 1789, '14/07/1789': 1789, '19e s.': 1850, '44 av. J.-C.': -44 };
+    check('the first of the month in French', ['1 janvier 2027', 'ven. 1 janv., 18:35', '11 août', '21 mai'].map(date => firstOfMonth(date, 'fr')).join() === '1er janvier 2027,ven. 1er janv., 18:35,11 août,21 mai' && firstOfMonth('1 January') === '1 January');
     for (const [typed, year] of Object.entries(years)) check(`a year: ${typed} is ${yearOf(typed)}`, yearOf(typed) === year);
     await showTime();
     await until('the centuries', () => body.querySelector('.through-time .year-form'));
@@ -1711,6 +1727,23 @@ async function play() {
       await until('the text of now', () => box().value === 'from the phone');
       type('x'.repeat(4003));
       check('too long: it says so', $('work-note').textContent.includes('Letters to take out: 3'));
+      box().onblur();
+      await until('too long: not sent', () => !sendingNotes);
+      type('x'.repeat(3999));
+      await until('short enough: saved at once', () => $('work-note').textContent.includes('Saved') && !someNoteWaits());
+      // a reload: what its old tab left waiting is this one's, with what the server may have had
+      await leave();
+      window.fetch = cutNotes;
+      noteWaits('1/oldtab', { text: 'I hate this blue', was: 'x'.repeat(3999), sent: ['I hate this blue'], left: true });
+      await post('/api/notes', { art_id: 1, text: 'I hate this blue', was: 'x'.repeat(3999) }).catch(() => {});
+      await realFetch('/api/notes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ art_id: 1, text: 'I hate this blue' }) });
+      await openLinkedWork(1);
+      await until('it says that it waits', () => box()?.value === 'I hate this blue' && $('work-note').textContent.includes('Not saved yet'));
+      check('one note waits, not two', Object.keys(notesWaiting()).length === 1);
+      type('I love it');
+      window.fetch = realFetch;
+      box().onblur();
+      await until('what you took out stays out', async () => !someNoteWaits() && await noteOf(1) === 'I love it');
       type('short');
       await until('short again', async () => await noteOf(1) === 'short' && !someNoteWaits());
       // a log out asks first
@@ -1736,6 +1769,56 @@ async function play() {
       window.fetch = realFetch;
     }
     await post('/api/notes', { art_id: 1, text: '' });
+    {  // a note arrives while you look for another one: what you typed stays
+      const [realJSON, realSend] = [getJSON, sendNotes];
+      let arrive;
+      getJSON = async url => url === '/api/notes' ? [1, 1, 1, 1].map((id, i) => ({ work: { id, title: 'Work ' + i }, art: { id, title: 'Work ' + i }, art_id: id, body: 'number ' + i, changed: '2027-01-01 10:00:00' })) : realJSON(url);
+      sendNotes = () => new Promise(done => { arrive = done; });
+      try {
+        noteWaits('1/slow', { text: 'slow', was: '' });
+        await showNotebook();
+        const search = () => body.querySelector('.notes-search');
+        const old = search();
+        old.value = 'number 3';
+        old.focus();
+        forgetNotes();
+        arrive();
+        await until('the notebook, drawn again', () => search() && search() !== old);
+        await until('with your words', () => search().value === 'number 3' && document.activeElement === search());
+      } finally {
+        [getJSON, sendNotes] = [realJSON, realSend];
+        forgetNotes();
+      }
+    }
+    {  // "Log out everywhere" says what it waits for; Cancel asks once
+      const [realLeft, sure] = [notesLeft, window.confirm];
+      let answer;
+      notesLeft = () => new Promise(done => { answer = done; });
+      window.confirm = () => true;
+      const all = logoutButton().lastChild;
+      all.click();
+      check('it waits for your note, and says so', all.disabled && all.textContent === 'Logging out…');
+      answer(false);
+      await until('you stay', () => !all.disabled && all.textContent === 'Log out everywhere');
+      notesLeft = realLeft;
+      await showProfile(me.username);
+      const form = newCollectionForm();
+      canClose(form, () => {});
+      body.append(form);
+      const name = form.querySelector('input');
+      name.value = 'Half';
+      form.requestSubmit();
+      name.value = 'Half typed';
+      await until('it is saved, and the form stays', () => form.finish && form.querySelector('[type=submit]').textContent === 'Save changes');
+      toasted.length = 0;
+      form.querySelector('button[type=button]').click();
+      await until('the collection', () => location.hash.startsWith('#collection/'));
+      await wait(300);
+      check('no second question: ' + toasted, !toasted.some(text => text.includes('weren’t saved')));
+      window.confirm = sure;
+      await post(`/api/collections/${location.hash.split('/')[1]}/delete`);
+      await refreshMe();
+    }
     const you = me;
     me = null;
     await showNotebook();
@@ -1868,6 +1951,50 @@ async function play() {
       if (own) Object.defineProperty(window, 'speechSynthesis', own);
       else delete window.speechSynthesis;
     }
+    {  // recordings: one that is gone is skipped, a cut line waits on its page
+      const real = getJSON, number = Number(location.hash.slice(9)), realFetch = window.fetch;
+      const file = n => `leaf${n}-${visit}.mp3`;
+      const line = (n, how) => realFetch(`/line?${file(n)}=${how}`);
+      getJSON = async url => {
+        const answer = await real(url);
+        if (url === '/api/booklets/' + number) answer.poems.forEach((poem, i) => { poem.reading = { title: 'Voice ' + i, file: 'line-' + file(i), seconds: 200 }; });
+        return answer;
+      };
+      const fresh = async (...how) => {
+        for (const i of [0, 1]) await line(i, how[i]);
+        $('account-body').replaceChildren();
+        await showBooklet(number);
+        for (const sound of body.querySelectorAll('audio')) sound.muted = true;
+        return body.querySelector('.booklet .listen');
+      };
+      const voice = n => body.querySelectorAll('.booklet audio')[n];
+      try {
+        let hear = await fresh('gone', 'good');
+        hear.click();
+        await until('the first is gone: the second plays', () => open() === 'Leaf 1' && voice(1).currentTime > .3);
+        hear.click();
+        await until('it stops', () => voice(1).paused && hear.textContent === 'Hear it');
+        hear = await fresh('cut', 'good');
+        hear.click();
+        await until('the line is cut: it stops', () => hear.textContent === 'Hear it');
+        await wait(300);
+        check('on its page', open() === 'Leaf 2' && voice(1).paused);
+        hear = await fresh('gone', 'good');
+        window.fetch = async (url, ...rest) => {
+          if (String(url).includes('/uploads/line-')) await wait(1200);
+          return realFetch(url, ...rest);
+        };
+        hear.click();
+        await wait(500);
+        check('it looks for it: the button stops it', hear.textContent === 'Stop');
+        body.querySelector('.turn-page button').click();
+        await wait(1500);
+        check('you turned the page: nothing starts by itself', body.querySelector('.booklet .front.open') && voice(1).paused && hear.textContent === 'Hear it');
+      } finally {
+        getJSON = real;
+        window.fetch = realFetch;
+      }
+    }
     await post(`/api/booklets/${location.hash.slice(9)}/delete`);
     for (const id of two) await post(`/api/poems/${id}/delete`);
     await showProfile(me.username);
@@ -1960,6 +2087,46 @@ async function play() {
     document.activeElement.nextElementSibling.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     await until('their heart is on it', () => $('account-body').querySelector('.loved-line p')?.textContent === '1 heart on the line “A frog”' && $('account-body').querySelector('.verse.loved').textContent === 'A frog\n');
     check('back on the button', document.activeElement === tool('Your line') && !$('account-body').querySelector('.verse[role]'));
+    {  // a slow line, and you don't wait for it
+      const real = window.fetch;
+      const slow = part => { window.fetch = async (url, options) => {
+        if (options?.method === 'POST' && String(url).endsWith(part)) await wait(900);
+        return real(url, options);
+      }; };
+      const url = `/api/poems/${pond}/comments`;
+      const say = text => {
+        const box = $('account-body').querySelector('.poem-comments form textarea');
+        box.value = text;
+        box.dispatchEvent(new Event('input'));
+        return box.closest('form');
+      };
+      slow('/comments');
+      await until('the comments', () => $('account-body').querySelector('.poem-comments form'));
+      say('The first one').requestSubmit();
+      await showProfile(me.username);
+      await showPoem(pond);
+      await until('the comments, again', () => $('account-body').querySelector('.poem-comments form'));
+      say('The second one');
+      toasted.length = 0;
+      await until('the first is posted', () => toasted.some(text => text.endsWith('Posted')));
+      check('the second still waits', halfSaid.get(url)?.text === 'The second one');
+      halfSaid.delete(url);
+      slow('/api/poems');
+      await showWriting(1);
+      const form = $('account-body').querySelector('.poem-form');
+      form.querySelector('.field input').value = 'Slow boat';
+      form.querySelector('textarea').value = 'It comes when it comes';
+      form.requestSubmit();
+      await wait(100);
+      await showProfile(me.username);
+      await until('it is saved', () => toasted.some(text => text.endsWith('Added to your profile')));
+      check('you stay where you went', location.hash === '#user/' + me.username);
+      window.fetch = real;
+      const { poems } = await getJSON('/api/profile/' + me.username);
+      await post(`/api/poems/${poems.find(poem => poem.title === 'Slow boat').id}/delete`);
+      await showPoem(pond);
+      await until('back on their poem', () => tool('Answer with a poem'));
+    }
     tool('Answer with a poem').click();
     await until('the form', () => location.hash === '#reply/' + pond && $('account-body').querySelector('.poem-form'));
     check('with the poem above', $('account-body').querySelector('.answered-poem').textContent.includes('An old pond'));

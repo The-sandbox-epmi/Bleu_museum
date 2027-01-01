@@ -222,7 +222,7 @@ class Page(test_accounts.TinyMuseum, test_accounts.Base):
         found = {}
         with contextlib.suppress(queue.Empty):
             while len(found) < len(said):
-                visit, wrong = ended.get(timeout=180)  # about 100 on a quiet computer
+                visit, wrong = ended.get(timeout=240)  # about 150 on a quiet computer
                 found[visit] = wrong
         for visit, output in said.items():
             if visit not in found:

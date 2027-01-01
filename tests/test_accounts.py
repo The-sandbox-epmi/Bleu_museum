@@ -2337,6 +2337,15 @@ class PoemsThatAnswer(Base):
         self.assertRefused(404, users_db.answer_poem, self.carol, mine, self.sea)
         for nothing in (None, 999, "1", True, 10**20):
             self.assertRefused(404, users_db.answer_poem, self.bob, mine, nothing)
+        def write(**more):  # like the page: the poem and what it answers, in one go
+            r = FakeRequest("/api/poems", "POST", json.dumps({"title": "Wave", "body": "me too", "public": True, **more}).encode())
+            r.answer(lambda u, _: r.post(u, self.carol))
+            return json.loads(r.wfile.getvalue().split(b"\r\n\r\n")[1])
+        lost, wave = write(answers=999), write(answers=self.sea)
+        self.assertEqual((lost["refused"], users_db.poem(lost["id"], None)["answers"]), ("No such poem", None))  # saved all the same
+        self.assertEqual(("refused" in wave, sorted(seen())), (False, ["Shore", "Wave"]))
+        for poem in lost, wave:
+            users_db.delete_poem(self.carol, poem["id"])
         users_db.block(self.carol, "bob", True)
         self.assertEqual(seen(self.carol), [])
         users_db.edit_poem(self.bob, mine, "Shore", "I wait too", False, None, "free")

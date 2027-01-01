@@ -67,6 +67,8 @@ Then share the `https://` address: old `http://` links stop answering. With a ce
 - **Exhibitions:** write a few words under each work of a collection: they show on its wall and during the visit. Give titles to its rooms, and let people sign its guest book. Collections get hearts, and a work's page says where it hangs.
 - **Shared collections:** invite people by username at the bottom of a collection. They save works in it and can take out their own; its pictures, name and order stay yours. Everyone sees how many fill it, only those in it see who. Someone who says no can be asked again after a month.
 - **The visit with your voices:** press Play on a collection, and what its people recorded about each work is played with it. The next work comes when the voice ends.
+- **The visit:** Play on a collection says when you come into one of its rooms. A booklet remembers your page, on your device only.
+- **The word of the day:** one word for everyone, in French and English. Write a poem from it, and read what the others made of it.
 - **Booklets:** gather your poems in a little book, read it page by page, hear it, print it.
 - **Your museum card:** the rooms you visited, the ones you never did, and stamps to show on your profile.
 - **Real voices:** lend one of your recordings to a poem. When a haiku is written by several people, hear each one read their own lines.

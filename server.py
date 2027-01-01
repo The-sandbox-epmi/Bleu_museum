@@ -34,6 +34,7 @@ from zoneinfo import ZoneInfo
 
 import build_db
 import users_db
+from words import word_of
 from explain import NOBODY, explain
 from french import in_english, phrases_in_english
 
@@ -964,7 +965,7 @@ def museum_card(uid):
     been = Counter(w["department"] for w in works)
     rooms = [{"name": name, "opened": been[name]} for name, _ in departments()]
     centuries = {(w["y0"] - (w["y0"] > 0)) // 100 for w in works if w["y0"]}  # 1801 to 1900 is one. No year 0: the Met writes it on undated works
-    earned |= {name for name, yes in {
+    earned |= {name: "" for name, yes in {
         "work": works, "hundred": len(works) >= 100, "rooms": len(been) >= 10, "all rooms": len(been) == len(rooms),
         "old": any(w["y0"] and w["y1"] is not None and w["y1"] < 0 for w in works), "centuries": len(centuries) >= 20}.items() if yes}
     return {"works": len(works), "rooms": rooms, "centuries": len(centuries), "stamps": users_db.stamps_of(uid, earned)}
@@ -1377,6 +1378,17 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == "/api/images":
             ids = [int(x) for x in param(parse_qs(u.query), "ids").split(",") if re.fullmatch(r"\d{1,9}", x)]
             return images(list(dict.fromkeys(ids))[:MAX_IDS], self.client_address[0])
+        if m := re.fullmatch(r"/api/word(?:/(\d{4}-\d\d-\d\d))?", u.path):
+            today = users_db.days_back(0)[0]
+            day = m[1] or today
+            try:
+                word = word_of(day)
+            except ValueError:  # 2027-02-31
+                word = None
+            if not word or day > today or day < "2026-01-01":
+                raise users_db.Bad(404, "No word for that day")
+            out = users_db.poems_of_word(day, uid, num(parse_qs(u.query), "before"))
+            return {**out, "day": day, "word": word, "poems": with_art(out["poems"]), "days": [{**d, "word": word_of(d["day"])} for d in out["days"]]}
         if u.path == "/api/day":
             return never_answered()
         if u.path == "/api/suggest":
@@ -1476,7 +1488,8 @@ class Handler(BaseHTTPRequestHandler):
             out = users_db.booklet(int(m[1]), uid)
             return {**out, "poems": with_art(out["poems"])}
         if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
-            return with_art([users_db.poem(int(m[1]), uid)])[0]
+            poem = with_art([users_db.poem(int(m[1]), uid)])[0]
+            return {**poem, "word": poem["word"] and {"day": poem["word"], **word_of(poem["word"])}}
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
             c = users_db.collection(int(m[1]), uid)
             found = {w["id"]: w for w in arts([i["art_id"] for i in c["items"] if i["type"] == "art"])}
@@ -1769,8 +1782,9 @@ class Handler(BaseHTTPRequestHandler):
             if m := re.fullmatch(r"/api/readings/(\d{1,9})/delete", u.path):
                 users_db.stop_reading(uid, int(m[1]))
                 return {"ok": True}
-            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(answer|for|line|untie)", u.path):
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(answer|for|line|untie|word)", u.path):
                 {"untie": lambda f: users_db.untie(uid, int(m[1]), f.get("poem")), "answer": lambda f: users_db.answer_poem(uid, int(m[1]), f.get("poem")), "for": lambda f: users_db.dedicate(uid, int(m[1]), f.get("to")),
+                 "word": lambda f: users_db.from_word(uid, int(m[1]), f.get("day")),
                  "line": lambda f: users_db.love_line(uid, int(m[1]), f.get("line"))}[m[2]](form())
                 return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(pin|unpin)", u.path):
@@ -1816,7 +1830,7 @@ class Handler(BaseHTTPRequestHandler):
                         if f.get("words") and same_person:  # Undo: your words come back too, not someone else's
                             with suppress(users_db.Bad):
                                 users_db.set_words(uid, cid, art_id, f["words"])
-                        if f.get("room"):  # Undo, and the room it started. Only for the owner
+                        if f.get("room"):  # Undo by the owner, and the room it started (add_art() remembers it for the others)
                             with suppress(users_db.Bad):
                                 users_db.set_room(uid, cid, f"art:{art_id}", f["room"])
                     elif action == "words":

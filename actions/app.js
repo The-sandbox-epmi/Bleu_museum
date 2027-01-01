@@ -887,6 +887,10 @@ async function openWork(position, thumbnail) {
   paintSave();
 
   if (slideTimer) nextSlideIn(SLOW_SLIDE);
+  enterRoom(slideTimer ? work : {});
+  const room = viewing?.slice(0, position + 1).reverse().find(other => other.room)?.room;  // the last one that started
+  $('in-room').hidden = !room;
+  $('in-room').textContent = room ? t`In the room “${room}”` : '';
   stopTelling();
   told = null;
   $('told-by').classList.toggle('line', Boolean(work.line));
@@ -904,7 +908,7 @@ async function openWork(position, thumbnail) {
   $('detail-status').textContent = '';
   $('big-image').alt = work.title;
   // a screen reader says the new title (a fresh open already reads it: the dialog is named after it)
-  $('now-showing').textContent = flipping ? [work.title, makerOf(work)].filter(Boolean).join(', ') : '';
+  $('now-showing').textContent = flipping ? [viewing && work.room, work.title, makerOf(work)].filter(Boolean).join(', ') : '';
 
   // The user moved on while we were waiting.
   const movedOn = () => current !== position || shown()[position] !== work || !$('viewer').open;
@@ -1037,7 +1041,7 @@ function hush() {
   speaking = null;
   speechSynthesis.cancel();
   window.CSS?.highlights?.delete('spoken');
-  button.lastChild.textContent = t(guide && button === $('listen') ? 'Stop' : 'Listen');
+  button.lastChild.textContent = guide && button === $('listen') ? t('Stop') : button.calm || t('Listen');
   if (player.contains(document.activeElement)) button.focus({ preventScroll: true });
   player.remove();
 }
@@ -1084,10 +1088,10 @@ function sayable(words, lang) {
 }
 
 // parts: [{ text (a text node), index, words }]
-function readAloud(button, parts, lang = 'en-US', secret = false) {
+function readAloud(button, parts, lang = 'en-US', secret = false, next = null, pitch = 1) {  // next(): after the end, or without a voice for it
   if (speaking?.button === button) return hush();
   hush();
-  const mine = speaking = { button, parts, lang, secret, at: 0, round: null };
+  const mine = speaking = { button, parts, lang, secret, next, pitch, at: 0, round: null };
   button.lastChild.textContent = t('Stop');
   player.replaceChildren();
   button.parentElement.after(player);
@@ -1104,12 +1108,14 @@ function readAloud(button, parts, lang = 'en-US', secret = false) {
 // From the part where it was, one at a time: Chrome goes quiet in the middle of a long text
 function readOn() {
   stopSounds();
-  const { button, parts, lang, secret, at } = speaking;
+  const { button, parts, lang, secret, at, pitch } = speaking;
   const voice = naturalVoice(lang, secret);
   if (voice === undefined) {
     guide = false;  // or it would say so at every work
+    const { next } = speaking;
     hush();
-    return toast(t('This device has no voice of its own for this language'));
+    toast(t('This device has no voice of its own for this language'));
+    return next?.();
   }
   const round = speaking.round = {};
   // some voices never start, or never say they're done: well after its time, on to the next sentence
@@ -1128,6 +1134,7 @@ function readOn() {
     sentence.lang = voice?.lang || lang;
     sentence.voice = voice;
     sentence.rate = (button === $('listen') ? .95 : .85) * listening.speed;  // a poem takes its time
+    sentence.pitch = pitch;
     sentence.onerror = () => {
       if (isOver()) return;
       if (!voice || voice.localService) return hush();
@@ -1583,6 +1590,19 @@ function toldAll() {
 voice.onended = toldAll;
 voice.onerror = toldAll;
 
+// Into a room of a collection: its name on the picture, for a moment
+let signTimer;
+function enterRoom({ room }) {
+  const sign = $('room-sign');
+  sign.hidden = true;
+  if (!room) return;
+  sign.textContent = room;
+  void sign.offsetWidth;  // hidden, then shown: its animation starts again
+  sign.hidden = false;
+  clearTimeout(signTimer);
+  signTimer = setTimeout(() => { sign.hidden = true; }, 3600);  // the length of its animation
+}
+
 function startSlideshow() {
   stopSlideshow();
   guide = Boolean(speaking);  // you were listening: it goes on
@@ -1597,6 +1617,7 @@ function startSlideshow() {
   const later = shown().find(work => work.voice);
   if (later) stopSounds(voice);  // they are going to speak
   if (ready) tell(here);
+  if (here) enterRoom(here);
   if (later && !canTell && !(ready && here.voice)) {  // the first voice comes later, and your finger won't count any more then
     told = null;
     voice.muted = true;
@@ -2286,6 +2307,8 @@ function route(back = false) {
   else if (location.hash === '#sent') showSent();
   else if (location.hash === '#awake') showAwake();
   else if (location.hash === '#guess') showGuess();
+  else if (/^#word(\/\d{4}-\d\d-\d\d)?$/.test(location.hash)) showWord(location.hash.slice(6));
+  else if (/^#word-poem\/\d{4}-\d\d-\d\d$/.test(location.hash)) showWordWriting(location.hash.slice(11));
   else if (location.hash === '#card') showCard();
   else if (/^#year\/20\d\d$/.test(location.hash)) showYear(Number(location.hash.slice(6)));
   else if (location.hash === '#settings') me ? showSettings() : showLogin(showSettings);  // log in, then on to Settings
@@ -2938,7 +2961,7 @@ const STAMPS = {
   centuries: ['XX', t('Twenty centuries'), t('Open works from 20 centuries')],
   poem: ['poem', t('First poem'), t('Write your first poem')],
   turn: ['5·7·5', t('Two hands'), t('Go on from someone’s haiku')],
-  voice: ['recording', t('Your voice'), t('Record something for your profile')],
+  voice: ['recording', t('First recording'), t('Record something for your profile')],
   collection: ['collection', t('First collection'), t('Save a work in a collection')],
   postcard: ['mail', t('First postcard'), t('Send a postcard')],
   guest: ['book', t('Signed'), t('Sign a guest book')],
@@ -2969,7 +2992,7 @@ async function showCard() {
     list.append(tile);
   }
   const rooms = make('li');
-  rooms.append(make('b', '', String(been.length)), make('span', '', t`of ${card.rooms.length} rooms`));
+  rooms.append(make('b', '', String(been.length)), make('span', '', been.length < 2 && language === 'fr' ? t`room of ${card.rooms.length}` : t`of ${card.rooms.length} rooms`));
   list.firstChild.after(rooms);
   page.append(list);
 
@@ -2977,25 +3000,29 @@ async function showCard() {
   const grid = make('ul', 'stamps all');
   const count = make('p', 'soft');
   const say = () => { count.textContent = mine.size ? t`${plural([...mine.values()].filter(stamp => stamp.shown).length, 'stamp')} on your profile, 3 at most. Press one of yours to show it.` : t('Your first one comes when you open a work.'); };
+  let sending = Promise.resolve();
   for (const name of Object.keys(STAMPS).sort((a, b) => mine.has(b) - mine.has(a))) {
     const got = mine.get(name);
     const item = make('li');
     const stamp = stampOf(name, got ? 'button' : 'div');
     stamp.classList.toggle('to-get', !got);
-    stamp.append(make('span', 'soft', got ? fromSqlite(got.created).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric' }) : STAMPS[name][2]));
+    stamp.append(make('span', 'soft', !got ? STAMPS[name][2] : !got.created ? '' : fromSqlite(got.created).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric' })));
     if (got) {
       stamp.ariaPressed = String(Boolean(got.shown));
       stamp.onclick = async () => {
-        const shown = [...mine.values()].filter(other => other.shown).map(other => other.name);
-        if (!got.shown && shown.length > 2) return toast(t('3 stamps at most: press one to take it off first'));
-        stamp.disabled = true;
-        if (await postOrToast('/api/card', { show: got.shown ? shown.filter(other => other !== name) : [...shown, name] })) {
+        const shown = () => [...mine.values()].filter(other => other.shown).map(other => other.name);
+        if (!got.shown && shown().length > 2) return toast(t('3 stamps at most: press one to take it off first'));
+        const turn = () => {
           got.shown = !got.shown;
           stamp.ariaPressed = String(got.shown);
           say();
-        }
-        stamp.disabled = false;
-        stamp.focus({ preventScroll: true });
+        };
+        turn();
+        stamp.ariaBusy = 'true';
+        // one after the other, each with what is pressed then: three quick presses are three stamps
+        const sent = sending = sending.then(() => postOrToast('/api/card', { show: shown() }));
+        if (!await sent) turn();
+        stamp.ariaBusy = 'false';
       };
     }
     item.append(stamp);
@@ -4061,6 +4088,7 @@ function soundPlayer({ title, file, seconds }) {
       patience *= 2;
       return play();
     }
+    sound.dispatchEvent(new Event('gone'));
     toast(status === 404 ? t('This recording is no longer here') : status && status < 500 ? t('This browser can’t play it') : SERVER_DOWN);
   };
   sound.addEventListener('timeupdate', () => {  // cut, Firefox jumps to the end: that isn't where you were
@@ -5101,27 +5129,52 @@ function bookletForm(booklet, poems, then, close) {
   const box = make('div', 'pick-poems');
   box.role = 'group';
   box.ariaLabel = t('Its poems, in the order you press them');
-  const buttons = poems.map(({ id, title, public: open }) => {
-    const button = make('button', '', '');
-    button.type = 'button';
+  const order = make('input');  // not to see: closing the form looks at it, like at what you typed
+  order.type = 'hidden';
+  order.value = order.saved = chosen.join();
+  const rows = new Map(poems.map(({ id, title, public: open }) => {
+    const row = make('div', 'pick-row');
+    const button = make('button', 'choose');
     const number = make('span', 'number');
     const name = make('span', '', title + (open ? '' : t(' · Private')));
     name.dir = 'auto';
     button.append(number, name);
-    button.say = () => {
+    const up = make('button', 'quiet up');
+    up.append(iconOf('previous'));
+    up.setAttribute('aria-label', t`${t('Move earlier')}: ${title}`);
+    up.title = t('Move earlier');
+    button.type = up.type = 'button';
+    row.say = () => {
       const at = chosen.indexOf(id) + 1;
       button.ariaPressed = String(at > 0);
       number.textContent = at || '';
+      up.hidden = at < 2;
     };
     button.onclick = () => {
       chosen.includes(id) ? chosen.splice(chosen.indexOf(id), 1) : chosen.push(id);
-      buttons.forEach(other => other.say());
+      say();
     };
-    button.say();
-    return button;
-  });
-  box.append(...buttons);
-  const form = makeForm('', [title, { label: make('p', 'soft', t('Its poems, in the order you press them')) }, { label: box }], t('Save'), async () => {
+    up.onclick = () => {
+      const at = chosen.indexOf(id);
+      chosen.splice(at - 1, 2, id, chosen[at - 1]);
+      sort();
+      (up.hidden ? button : up).focus();
+    };
+    row.append(button, up);
+    return [id, row];
+  }));
+  const say = () => {
+    order.value = chosen.join();
+    rows.forEach(row => row.say());
+  };
+  const sort = () => {  // the chosen ones on top, in their order. Not at each press: the next one would move from under your finger
+    box.append(...chosen.map(id => rows.get(id)), ...poems.filter(({ id }) => !chosen.includes(id)).map(({ id }) => rows.get(id)));
+    say();
+  };
+  sort();
+  const label = make('div');
+  label.append(make('p', 'soft', t('Its poems, in the order you press them')), box, order);
+  const form = makeForm('', [title, { label, input: order }], t('Save'), async () => {
     const { id } = await post('/api/booklets' + (booklet.id ? '/' + booklet.id : ''), { title: title.input.value, poems: chosen });
     form.remove();  // saved: nothing for offerUnsaved()
     then(id);
@@ -5148,18 +5201,32 @@ async function showBooklet(id) {
     pages[0].append(image);
   }
   pages[0].append(make('h2', '', booklet.title), make('p', 'soft', booklet.display_name));
+  const mark = kept('bookmark-' + id);  // one each: two tabs don't write over each other
+  if (mark && mark < booklet.poems.length) {
+    const goOn = make('button', 'quiet bookmark', t`Go on at page ${mark}`);
+    goOn.onclick = () => {
+      turnTo(mark);
+      after.focus({ preventScroll: true });
+    };
+    pages[0].append(goOn);
+  }
   const reads = booklet.poems.map(poem => {
     const page = make('section', 'poem-page');
     const title = make('h3', '', poem.title);
     title.dir = 'auto';
     const verses = versesOf(poem);
-    if (poem.art) page.append(aboutWork(poem.art));
-    page.append(title, verses);
+    page.append(title, ...(poem.public ? [] : [make('p', 'soft only-you', t('Only you see this page.'))]), verses);
     const sound = poem.reading && soundPlayer(poem.reading);
     if (sound) page.append(sound);
     pages.push(page);
-    return { poem, verses, sound };
+    return { poem, page, verses, sound };
   });
+  const draw = i => {  // its work, once you're near: a booklet of 100 doesn't ask for 100 pictures
+    const { poem, page } = reads[i] || {};
+    if (poem?.art && !page.querySelector('.about-work')) page.prepend(aboutWork(poem.art));
+  };
+  const drawAll = () => book.isConnected ? reads.forEach((_, i) => draw(i)) : removeEventListener('beforeprint', drawAll);
+  addEventListener('beforeprint', drawAll);
 
   const turn = make('nav', 'turn-page');
   const [before, after] = [['previous', t('Previous page'), -1], ['next', t('Next page'), 1]].map(([icon, name, step]) => {
@@ -5179,6 +5246,10 @@ async function showBooklet(id) {
   const turnTo = page => {
     at = Math.min(Math.max(page, 0), pages.length - 1);
     pages.forEach((other, i) => other.classList.toggle('open', i === at));
+    draw(at - 1);
+    draw(at);
+    if (at) keep('bookmark-' + id, at < reads.length ? at : 0);  // read to the end: no more mark
+    if (pages[at].getBoundingClientRect().top < 0) pages[at].scrollIntoView();  // you read the last one to its end
     where.textContent = at ? t`${at} of ${reads.length}` : t('Cover');
     if (at === 0 && document.activeElement === before) after.focus({ preventScroll: true });
     if (at === pages.length - 1 && document.activeElement === after) before.focus({ preventScroll: true });
@@ -5189,7 +5260,7 @@ async function showBooklet(id) {
   // read it all: with the writer's own voice where there is one
   const hear = make('button', 'listen');
   hear.append(...$('listen').cloneNode(true).childNodes);
-  let heard = -1;
+  let heard = -1, sounding = -1;
   const say = now => {
     heard = now;
     hear.lastChild.textContent = heard < 0 ? t('Hear it') : t('Stop');
@@ -5198,6 +5269,7 @@ async function showBooklet(id) {
     if (heard < 0) return;
     const { sound } = reads[heard];
     say(-1);
+    sounding = -1;
     if (speaking?.button === hear) hush();
     sound?.querySelector('audio').pause();
     say(-1);  // hush() writes its own word
@@ -5208,14 +5280,15 @@ async function showBooklet(id) {
     const { poem, verses, sound } = reads[i];
     turnTo(i + 1);
     say(i);
+    sounding = sound ? i : -1;
     if (sound) return sound.querySelector('button').click();
-    listenToPoem(poem, verses, hear);
-    speaking.next = () => read(i + 1);
+    listenToPoem(poem, verses, hear, () => read(i + 1));
   };
   reads.forEach(({ sound }, i) => {
     const audio = sound?.querySelector('audio');
     audio?.addEventListener('ended', () => heard === i && !audio.error && read(i + 1));
     audio?.addEventListener('pause', () => heard === i && !audio.ended && say(-1));
+    audio?.addEventListener('gone', () => sounding === i && read(i + 1));  // it can't be heard: on to the next
   });
   hear.onclick = () => heard >= 0 && (speaking?.button === hear || reads[heard].sound) ? stop() : read(Math.max(0, at - 1));
   say(-1);
@@ -5224,7 +5297,14 @@ async function showBooklet(id) {
   if (reads.length && (window.speechSynthesis || reads.some(({ sound }) => sound))) tools.append(hear);
   if (booklet.poems.some(poem => poem.public)) tools.append(shareButton(location.origin + '/#booklet/' + id));
   const print = make('button', '', t('Print'));
-  print.onclick = () => window.print();
+  print.onclick = async () => {
+    drawAll();
+    print.disabled = true;
+    const until = Date.now() + 8000;  // the pictures on their way; not for ever
+    while (Date.now() < until && [...book.querySelectorAll('img')].some(image => !image.src || !image.complete)) await new Promise(done => setTimeout(done, 100));
+    print.disabled = false;
+    if (book.isConnected) window.print();
+  };
   if (window.print) tools.append(print);
   if (booklet.mine) {
     const edit = make('button', 'quiet', t('Edit'));
@@ -5447,14 +5527,14 @@ function voiceOf(body) {
   return count(FRENCH_WORDS) + words.filter(word => /[àâçèéêîôùûœ]/.test(word)).length > count(ENGLISH_WORDS) ? 'fr-FR' : 'en-US';
 }
 
-function listenToPoem(poem, verses, whole) {  // whole = the button of a booklet: it starts at once, and reads only this one
+function listenToPoem(poem, verses, whole, next, pitch) {  // whole = the button of a booklet: it starts at once, reads only this one, then next()
   const button = make('button', 'listen');
   button.append(...$('listen').cloneNode(true).childNodes);
   button.lastChild.textContent = t('Listen');
   // a poem line by line, a story sentence by sentence: Chrome goes quiet in a long paragraph
   const partsOf = line => (isStory(poem) ? [...line.textContent.matchAll(/[^.!?…]*[.!?…]+[\s"'»”’)]*|[^.!?…]+$/g)] : [{ 0: line.textContent, index: 0 }])
     .filter(part => part[0].trim()).map(part => ({ text: line.firstChild, index: part.index, words: part[0].trimEnd() }));
-  if (whole) return readAloud(whole, [...verses.querySelectorAll('.verse')].flatMap(partsOf), voiceOf(poem.body), !poem.public);
+  if (whole) return readAloud(whole, [...verses.querySelectorAll('.verse')].flatMap(partsOf), voiceOf(poem.body), !poem.public, next, pitch);
   button.onclick = () => readAloud(button, [...(verses.closest('.poem-page') || verses).querySelectorAll('.verse')].flatMap(partsOf), voiceOf(poem.body), !poem.public);
   return button;
 }
@@ -6065,6 +6145,100 @@ function showTheme(theme) {
 // ---------- GUESS THE YEAR ----------
 
 const GUESS = { from: 1400, to: 1950 };
+// --- the word of the day: #word, or #word/2027-01-01 ---
+$('see-word').onclick = () => showWord();
+const dayName = (day, options) => new Date(day + 'T12:00:00Z').toLocaleDateString(LOCALE, { timeZone: 'UTC', day: 'numeric', month: 'long', ...options });
+
+async function showWord(day = '') {
+  const hash = '#word' + (day && '/' + day);
+  const found = await fetchPage('/api/word' + (day && '/' + day), hash, () => showWord(day), [t('No word for that day'), t('There is a new one every day.')]);
+  if (!found) return;
+  const today = found.days[0].day;
+  const word = found.word[language] || found.word.en;
+  const page = make('article', 'word-page');
+  const top = make('header', 'word-top');
+  top.append(make('p', 'soft', found.day === today ? t`The word of the day, ${dayName(found.day)}` : dayName(found.day, { weekday: 'long', year: 'numeric' })), make('h2', '', word));
+  const open = found.days.some(other => other.day === found.day);  // older: to read only
+  if (open) {
+    const write = make('button', 'main-button', t('Write from this word'));
+    write.onclick = () => showWordWriting(found.day);
+    top.append(write);
+  }
+  page.append(top);
+
+  const list = make('div', 'word-poems');
+  const add = ({ poems, more }) => {
+    list.append(...poems.map(poem => {
+      const card = make('article', 'word-poem');
+      const title = make('button', 'quiet', poem.title);
+      title.dir = 'auto';
+      title.onclick = () => showPoem(poem.id);
+      const name = make('h3');
+      name.append(title);
+      const by = make('p', 'soft', kindName(poem) + t(' by '));
+      by.append(nameLink(poem.username, poem.display_name));
+      card.append(name, versesOf(poem), by);
+      return card;
+    }));
+    if (!more) return;
+    const button = make('button', 'quiet', t('Show more'));
+    button.onclick = async () => {
+      const next = await getJSON(`/api/word/${found.day}?before=${poems.at(-1).id}`).catch(() => null);
+      if (!next) return toast(SERVER_DOWN);
+      const at = list.children.length - 1;
+      button.remove();
+      add(next);
+      list.children[at]?.querySelector('button').focus({ preventScroll: true });
+    };
+    list.append(button);
+  };
+  add(found);
+  if (!found.poems.length) list.append(make('p', 'soft', open ? t('Nobody has written from it yet. Yours would be the first.') : t('Nobody wrote from it.')));
+  page.append(sectionOf(t('What people made of it'), list));
+
+  const before = found.days.filter(other => other.day !== found.day);
+  const rowOf = ({ day: date, word: its, count }) => {
+    const row = make('button', 'quiet row fact');
+    row.append(make('b', '', its[language] || its.en), make('span', 'soft', dayName(date) + (count ? ' · ' + plural(count, 'poem') : '')));
+    row.onclick = () => showWord(date === today ? '' : date);
+    return row;
+  };
+  const card = cardWith(...before.slice(0, 7).map(rowOf));
+  const more = make('button', 'quiet row more', t`Show ${before.length - 7} more`);
+  more.onclick = () => {
+    const rest = before.slice(7).map(rowOf);
+    more.replaceWith(...rest);
+    rest[0].focus({ preventScroll: true });
+  };
+  card.append(more);
+  page.append(sectionOf(t('Other days'), card));
+  showPage(hash, t`The word “${word}”`, page);
+}
+
+async function showWordWriting(day) {
+  const hash = '#word-poem/' + day;
+  await refreshMe().catch(() => {});
+  const found = await fetchPage('/api/word/' + day, hash, () => showWordWriting(day), [t('No word for that day'), t('There is a new one every day.')]);
+  if (!found) return;
+  const word = found.word[language] || found.word.en;
+  if (!me) return showLogin(() => showWordWriting(day), t`To write from the word “${word}”`);
+  const form = poemForm({}, t('Add poem'), async saved => {
+    form.remove();  // saved: nothing for offerUnsaved()
+    await postOrToast(`/api/poems/${saved.id}/word`, { day });
+    history.replaceState(history.state, '', '#poem/' + saved.id);
+    showPoem(saved.id);
+    toast(t('Added to your profile'));
+  }, () => {
+    $('account-body').replaceChildren();
+    pageHash = '';
+    if (history.state?.inside) history.back();
+    else showWord(day);
+  });
+  const given = make('p', 'given-word', word);
+  showPage(hash, t`The word “${word}”`, make('h2', '', t('New poem')), given, form);
+  form.querySelector('.field input').focus();
+}
+
 $('see-guess').onclick = () => showGuess();
 
 // Five works a day, the same for everyone. What you said so far waits in this browser; the whole game, on your account
@@ -6502,6 +6676,7 @@ function readingRow(poem, { id, turn_id, username, display_name, title, file, se
 }
 
 function lendVoice(poem, turn) {
+  if (poem.turned_away) return make('p', 'soft', t('Your reading was taken off this poem'));
   const ask = make('button', '', t('Lend your voice'));
   ask.onclick = async () => {
     if (!me) return showLogin(() => showPoem(poem.id), t`To read “${short(poem.title)}”`);
@@ -6606,6 +6781,35 @@ function forSomeone(poem, tools) {
   return line.firstChild ? [line] : [];
 }
 
+// The poem it answers, then this one in a lower voice
+function hearBoth(poem, verses, page) {
+  const both = make('button', 'listen');
+  both.append(...$('listen').cloneNode(true).childNodes);
+  both.lastChild.textContent = both.calm = t('Hear them both');
+  const coming = getJSON('/api/poems/' + poem.answers.id).catch(() => null);  // now: an iPhone only speaks right after your finger
+  let first = null;
+  both.onclick = async () => {
+    if (speaking?.button === both) return hush();
+    const theirs = await coming;
+    if (!theirs) return toast(SERVER_DOWN);
+    if (!first) {
+      first = make('article', 'poem-page first-voice');
+      first.verses = versesOf(theirs);
+      const by = make('p', 'soft', kindName(theirs) + t(' by '));
+      by.append(nameLink(theirs.username, theirs.display_name));
+      first.append(make('h3', '', theirs.title), by, first.verses);
+      page.before(first);
+    }
+    first.scrollIntoView({ block: 'center', behavior: calm.matches ? 'auto' : 'smooth' });
+    listenToPoem(theirs, first.verses, both, () => {
+      if (!both.isConnected) return;
+      verses.scrollIntoView({ block: 'center', behavior: calm.matches ? 'auto' : 'smooth' });
+      listenToPoem(poem, verses, both, null, .8);
+    });
+  };
+  return both;
+}
+
 async function showPoem(id) {
   const from = pageShown;
   const poem = await fetchPage('/api/poems/' + id, '#poem/' + id, () => showPoem(id),
@@ -6620,8 +6824,7 @@ async function showPoem(id) {
     showProfile(username);
   };
   back.onclick = () => toProfile(home ? me.username : poem.username);
-  const writer = make('button', 'quiet', poem.display_name);
-  writer.onclick = () => showProfile(poem.username);
+  const writer = nameLink(poem.username, poem.display_name);
   const by = make('p', 'soft poem-by', kindName(poem) + t(' by '));
   by.append(writer, poem.public ? '' : t(' · Private, only you can see it'));
   const page = make('article', 'poem-page');
@@ -6634,7 +6837,13 @@ async function showPoem(id) {
     open.onclick = () => showPoem(poem.answers.id);
     before.append(t('Answers') + ' ', open, t(' by ') + poem.answers.display_name);
   }
-  page.append(make('h2', '', poem.title), ...forSomeone(poem, tools), ...(poem.answers ? [before] : []), by, verses);
+  const fromWord = make('p', 'soft from-word');
+  if (poem.word) {
+    const open = make('button', 'quiet', t`From the word “${poem.word[language] || poem.word.en}”`);
+    open.onclick = () => showWord(poem.word.day);
+    fromWord.append(open);
+  }
+  page.append(make('h2', '', poem.title), ...forSomeone(poem, tools), ...(poem.answers ? [before] : []), by, ...(poem.word ? [fromWord] : []), verses);
   const heart = likeOf(poem, poem.mine);
   if (heart) tools.append(heart);
   if (window.speechSynthesis && isStory(poem)) {  // up here: the end of a story is ten screens away
@@ -6642,6 +6851,7 @@ async function showPoem(id) {
     listen.append(listenToPoem(poem, verses));
     verses.before(listen);
   } else if (window.speechSynthesis) tools.append(listenToPoem(poem, verses));
+  if (poem.answers && window.speechSynthesis) tools.append(hearBoth(poem, verses, page));
   if (poem.public) tools.append(shareButton(location.origin + '/#poem/' + id));
   if (!isStory(poem)) {
     const hang = make('button', '', t('Hang it'));
@@ -7198,7 +7408,6 @@ function logoutButton() {
 
 let editing = false;  // touch screens: are the tools on the works showing?
 
-// The titles of its rooms, above the wall: press one to walk there
 // the page was drawn again, or a box closed: the keyboard goes on from here, unless you went elsewhere
 function keepKeyboard(...choices) {
   if (document.activeElement && document.activeElement !== document.body && document.activeElement !== $('account')) return;
@@ -7217,6 +7426,7 @@ function nameLink(username, name) {
   return link;
 }
 
+// The titles of its rooms, above the wall: press one to walk there
 function roomNames(titles) {
   const nav = make('nav', 'rooms');
   nav.setAttribute('aria-label', t('Rooms'));
@@ -7269,7 +7479,8 @@ function guestBook(collection, reload) {
     page.append(words, by);
     return page;
   });
-  if (!mine) {
+  if (collection.turned_away) section.append(make('p', 'soft', t('Your page was taken out of this book')));
+  else if (!mine && (collection.public || collection.shared !== 'invited')) {
     const ask = make('button', '', own ? t('Change your page') : t('Sign the guest book'));
     ask.onclick = () => {
       if (!me) return showLogin(() => showCollection(id), t`To sign the guest book of “${short(name)}”`);
@@ -7450,25 +7661,32 @@ async function showCollection(id) {
   wall?.add(cards.flatMap(card => [...titles.filter(title => title.first === card), card]));
   const reorder = wall?.reorder;
   if (wall) wall.reorder = held => {  // a room starts with the work after its title
-    for (const title of titles) if (!title.nextElementSibling?.work) title.first.before(title);  // its last work left: with it
     for (const title of titles) {
-      title.first = title.nextElementSibling;
+      title.first = title.nextElementSibling?.work ? title.nextElementSibling : null;  // null: its last work left. It waits here, until the page is drawn again
       title.say?.();
     }
     reorder(held);
   };
-  if (canMove) enableDragging(grid.querySelectorAll('.mini'), wall, saveOrder);
+  if (canMove) enableDragging(grid.querySelectorAll('.mini'), wall, saveOrder, titles);
   goDown(place);
 
   // the order you see on the wall becomes the order on the server (and in the viewer)
+  let saving = Promise.resolve();
   async function saveOrder() {
     const cards = [...grid.querySelectorAll('.mini')];
-    const rooms = new Map(titles.map(title => [title.first.work, title.room]));
+    const rooms = new Map(titles.filter(title => title.first).map(title => [title.first.work, title.room]));
     if (cards.every(({ work }, i) => work === everything[i] && work.room === (rooms.get(work) || ''))) return;  // nothing moved
     for (const { work } of cards) work.room = rooms.get(work) || '';
     everything.splice(0, everything.length, ...cards.map(card => card.work));
     everything.forEach((work, i) => { work.position = i + 1; });
-    if (await postOrToast(`/api/collections/${id}/order`, { order: everything.map(keyOf), rooms: Object.fromEntries([...rooms].map(([work, room]) => [keyOf(work), room])) })) toast(t('New order saved'));
+    const body = { order: everything.map(keyOf), rooms: Object.fromEntries([...rooms].map(([work, room]) => [keyOf(work), room])) };
+    // one after the other: pressed fast, an older order mustn't get there last
+    const sent = saving = saving.then(() => postOrToast(`/api/collections/${id}/order`, body));
+    if (await sent) {
+      if (sent !== saving) return;  // the last one says it
+      const empty = titles.find(title => !title.first);
+      toast(empty ? t`“${empty.room}” is empty: put a work under its title, or the room goes away` : t('New order saved'));
+    }
     else reload();
   }
 
@@ -7482,7 +7700,7 @@ async function showCollection(id) {
     title.tabIndex = -1;
     if (!collection.mine) title.textContent = work.room;
     else {
-      const input = roomInput(() => title.first.work);
+      const input = roomInput(() => title.first?.work);
       const off = make('button', 'quiet danger', t('Remove'));
       off.setAttribute('aria-label', t`Remove the title “${work.room}”. Its works stay`);
       off.onclick = () => input.save('');
@@ -7496,9 +7714,10 @@ async function showCollection(id) {
   function roomInput(workOf) {
     const input = make('input', 'caption');
     Object.assign(input, { value: workOf().room, maxLength: 60, placeholder: t('Title of this room'), dir: 'auto' });
-    input.say = () => input.setAttribute('aria-label', t`Title of the room that starts with ${short(workOf().title)}`);
+    input.say = () => input.setAttribute('aria-label', workOf() ? t`Title of the room that starts with ${short(workOf().title)}` : t('Title of this room'));
     input.say();
     input.save = async title => {
+      if (!workOf()) return reload();  // empty: it goes away
       const item = keyOf(workOf());
       if (title === workOf().room || !await postOrToast(`/api/collections/${id}/room`, { item, title })) return;
       await reload();
@@ -7511,7 +7730,7 @@ async function showCollection(id) {
       if (event.key === 'Enter') input.blur();
       if (event.key !== 'Escape') return;
       event.preventDefault();  // or the whole page closes
-      input.value = workOf().room;
+      input.value = workOf()?.room ?? input.defaultValue;
       input.blur();
     };
     return input;
@@ -7549,13 +7768,10 @@ async function showCollection(id) {
           move.onclick = event => {
             const { previousElementSibling: before, nextElementSibling: after } = card;
             const other = step < 0 ? before : after;
-            // alone in its room, it goes with the title. Else going over a title is a step: into the room before, or the next one
-            const alone = before?.isTitle && !after?.work;
+            // going over a title is a step: into the room before, or the next one
             if (event.detail) lastMove = { move, x: event.clientX, y: event.clientY, time: event.timeStamp };  // not the keyboard
-            if (!other || alone && !(step < 0 ? before.previousElementSibling : after)) return;
-            if (!alone) step < 0 ? before.before(card) : after.after(card);
-            else if (step < 0) before.previousElementSibling.before(before, card);
-            else after.nextElementSibling.after(before, card);
+            if (!other) return;
+            step < 0 ? other.before(card) : other.after(card);
             wall.reorder(card);
             move.focus();
             saveOrder();
@@ -7653,8 +7869,18 @@ function keyOf(work) {
 }
 
 // Drag cards to reorder them. onDone runs once you let go.
-function enableDragging(cards, wall, onDone) {
+function enableDragging(cards, wall, onDone, titles = []) {
   let dragged = null;
+  for (const title of titles) {  // over the title of a room: the first of that room
+    title.ondragover = event => {
+      if (!dragged) return;
+      event.preventDefault();
+      if (title.nextElementSibling === dragged) return;
+      title.after(dragged);
+      wall.reorder();
+    };
+    title.ondrop = event => event.preventDefault();
+  }
   for (const card of cards) {
     card.draggable = true;
     card.ondragstart = event => {

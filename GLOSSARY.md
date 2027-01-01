@@ -98,6 +98,7 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | Postcard | Carte postale | A work and a few words, for one person. | table `postcards`, `send_postcard()`, `showPostcard()` |
 | You both love | Vos goûts en commun | Artists and works two people share, from what is public. | `in_common()`, `commonSection()` |
 | Words on the wall | Mots au mur | A few words under a work in a collection, by who saved it there. | `collection_items.words`, `set_words()`, `wordsUnder()` |
+| Word of the day | Mot du jour | One word a day, the same for everyone, until midnight UTC. | `words.py`, `poems.word`, `#word` |
 | Booklet | Recueil | Your poems in an order you chose. Others read the public ones. | tables `booklets`, `booklet_poems`, `showBooklet()` |
 | Museum card | Carte du musée | Your numbers, rooms and stamps. Only you see it. | `#card`, `museum_card()` |
 | Stamp | Tampon | A first, kept for good. 3 at most on your profile. | table `stamps`, `STAMPS` |

@@ -8,12 +8,22 @@ function check(what, ok) {
 }
 
 // a slow computer gets its time; what never comes ends the visit
+// every message it shows, for when a step fails
+const toasted = [];
+{
+  const show = toast;
+  toast = (...args) => {
+    toasted.push(`${Math.round(performance.now() / 100) / 10}s ${args[0]}`);
+    return show(...args);
+  };
+}
+
 async function until(what, test) {
   for (const end = Date.now() + 15000; Date.now() < end; await wait(20)) {
     if (await test()) return;
   }
   const screen = document.querySelector('dialog[open] #account-body') || document.body;
-  throw new Error(`never happened: ${what} (at ${location.hash || 'the wall'}: “${screen.innerText.slice(0, 150).replace(/\s+/g, ' ')}”)`);
+  throw new Error(`never happened: ${what} (at ${location.hash || 'the wall'}: “${screen.innerText.slice(0, 150).replace(/\s+/g, ' ')}”, now ${Math.round(performance.now() / 1000)}s, messages: ${toasted.slice(-4).join(' | ')})`);
 }
 
 // the work of the day changes: it comes on top of the others
@@ -1076,7 +1086,7 @@ async function play() {
   await until('the wall, before the visit', () => !$('account').open && document.title === 'Bleu Museum' && location.hash === '' && !loading);
   const icon = Promise.resolve({ small: '/icon.png', large: '/icon.png', extra: [] });  // one of the test's works has no picture
   const voiceFile = `line-voice-${visit}.mp3`;
-  viewing = [{ ...works[0], images: icon, voice: { file: voiceFile, display_name: 'Bob' } }, { ...works[1], images: icon, gone: false }];
+  viewing = [{ ...works[0], room: 'Blue', images: icon, voice: { file: voiceFile, display_name: 'Bob' } }, { ...works[1], images: icon, gone: false }];
   const teller = $('voice');  // the site's <audio>
   teller.muted = true;  // Firefox and Safari: a script may only play a muted sound. The page turns the sound on: not here
   Object.defineProperty(teller, 'muted', { configurable: true, get: () => false, set() {} });
@@ -1084,6 +1094,7 @@ async function play() {
   await fetch(`/line?voice-${visit}.mp3=good`);
   openWork(0);
   startSlideshow();
+  check('the name of the room on the picture, and above the title', !$('room-sign').hidden && $('room-sign').textContent === 'Blue' && $('in-room').textContent === 'In the room “Blue”');
   await until('Bob is heard', () => !teller.paused && !teller.muted && teller.currentTime > .3 && $('told-by').textContent === 'Bob tells you about it');
   $('play').click();
   check('pause stops him', teller.paused && $('told-by').hidden);
@@ -1393,6 +1404,30 @@ async function play() {
     await showPoem(pond);
     check('gone with the recordings', !$('account-body').querySelector('.reading'));
   }
+  // the word of the day: write from it, and find the poem on its page
+  {
+    const body = $('account-body');
+    const closed = new Promise(done => $('account').addEventListener('close', done, { once: true }));
+    $('account').close();
+    await closed;  // the event comes later
+    await until('the wall', () => !location.hash);
+    $('see-word').click();
+    await until('the word of the day', () => body.querySelector('.word-top h2')?.textContent);
+    const word = body.querySelector('.word-top h2').textContent;
+    body.querySelector('.main-button').click();
+    await until('a page to write on, with the word', () => body.querySelector('.given-word')?.textContent === word);
+    const form = body.querySelector('.poem-form');
+    form.querySelector('input').value = 'From a word by ' + visit;
+    form.querySelector('textarea').value = 'only one line';
+    form.requestSubmit();
+    await until('the poem says its word', () => body.querySelector('.from-word button')?.textContent.includes(word));
+    const id = Number(location.hash.slice(6));
+    body.querySelector('.from-word button').click();
+    await until('on the page of the word', () => body.querySelector('.word-poems')?.textContent.includes('From a word by ' + visit));
+    await post(`/api/poems/${id}/delete`);
+    await showProfile(me.username);
+  }
+
   // a booklet: choose, read page by page, hear it all
   {
     const body = $('account-body');
@@ -1414,6 +1449,15 @@ async function play() {
     body.querySelector('.turn-page button:last-child').click();
     check('the last page', open() === 'Leaf 1' && body.querySelector('.turn-page button:last-child').disabled);
     body.querySelector('.turn-page button').click();
+    await showBooklet(Number(location.hash.slice(9)));
+    if (visit === 'tablet') {  // it blocks storage: nothing to remember
+      check('no page to go on at', !body.querySelector('.bookmark'));
+      body.querySelector('.turn-page button:last-child').click();
+    } else {
+      check('on its cover, with the page you were on', body.querySelector('.front.open .bookmark')?.textContent === 'Go on at page 1');
+      body.querySelector('.bookmark').click();
+    }
+    check('back where you stopped', open() === 'Leaf 2');
     if (window.speechSynthesis) {
       const own = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
       const read = [];  // a made-up voice: it says each line at once
@@ -1443,7 +1487,7 @@ async function play() {
     check('a stamp for the first work, not shown', stamp?.ariaPressed === 'false');
     check('how to get the others', body.querySelectorAll('.to-get').length + body.querySelectorAll('button.stamp').length === Object.keys(STAMPS).length);
     stamp.click();
-    await until('the stamp is shown', () => stamp.ariaPressed === 'true' && !stamp.disabled);
+    await until('the stamp is shown', () => stamp.ariaPressed === 'true' && stamp.ariaBusy === 'false');
     await showProfile(me.username);
     check('on the profile', body.querySelector('.profile-head .stamps')?.textContent === '1First look');
     await post('/api/card', { show: [] });
@@ -1475,15 +1519,26 @@ async function play() {
       await until('the room ' + name, () => [...$('account-body').querySelectorAll('.room input')].some(input => input.value === name));
     }
     check('its rooms above the wall', [...$('account-body').querySelectorAll('.rooms button')].map(button => button.textContent).join() === 'Winter,Spring');
-    const before = cards()[2].work.id;
-    cards()[2].querySelector('.mini-tools button').click();  // one step earlier: its title comes along
-    check('the title stays before its work', cards()[1].work.id === before && cards()[1].previousElementSibling.querySelector('input')?.value === 'Spring');
-    {  // the first two works of a room change places, and the room keeps both
-      const [first, second] = cards().slice(1);
-      second.querySelector('.mini-tools button').click();
-      check('in front of the first one, in the same room', cards()[1] === second && second.previousElementSibling.isTitle && !first.previousElementSibling.isTitle);
-      second.querySelectorAll('.mini-tools button')[1].click();
-      check('and back', cards()[1] === first && first.previousElementSibling.isTitle);
+    {  // a step over a title goes into the next room, and never takes a work that didn't move
+      const [a, b, c] = cards();
+      const grid = a.parentElement;
+      const now = () => [...grid.children].map(one => one.isTitle ? one.querySelector('input').value : 'abc'[[a, b, c].indexOf(one)]).join(' ');
+      const step = (card, later) => card.querySelectorAll('.mini-tools button')[later].click();
+      check('a wall of two rooms', now() === 'Winter a b Spring c');
+      step(c, 0);
+      check('out of its room: the title waits', now() === 'Winter a b c Spring');
+      step(c, 1);
+      check('and back in it', now() === 'Winter a b Spring c');
+      step(b, 1);
+      check('into the next room', now() === 'Winter a Spring b c');
+      step(c, 0);
+      check('the first in the same room', now() === 'Winter a Spring c b');
+      step(c, 1);
+      step(a, 1);
+      check('alone in its room, it takes nobody', now() === 'Winter Spring a b c');
+      await until('it says so', () => document.querySelector('.toast')?.textContent.startsWith('“Winter” is empty'));
+      step(a, 0);
+      check('one step back, the same wall', now() === 'Winter a Spring b c');
     }
     check('a title has all the width', cards()[1].previousElementSibling.getBoundingClientRect().width > cards()[1].getBoundingClientRect().width || innerWidth < 500);
     await until('the order is kept', () => document.querySelector('.toast')?.textContent === 'New order saved');
@@ -1518,12 +1573,29 @@ async function play() {
     $('account-body').querySelector('.poem-form textarea').value = 'I only wanted a bath';
     $('account-body').querySelector('.poem-form').requestSubmit();
     await until('it says what it answers', () => $('account-body').querySelector('.poem-page h2')?.textContent === 'The frog’s side' && $('account-body').querySelector('.for-someone')?.textContent.includes('Pond'));
+    const frog = Number(location.hash.slice(6));
     tool('For someone').click();
     $('account-body').querySelector('.can-close input').value = visit;
     $('account-body').querySelector('.can-close').requestSubmit();
     await until('it is for the writer', () => [...$('account-body').querySelectorAll('.for-someone button')].some(button => button.textContent === 'Remove'));
     $('account-body').querySelector('.for-someone button.danger').click();
     await until('for nobody', () => $('account-body').querySelectorAll('.for-someone').length === 1 && tool('For someone'));
+    if (window.speechSynthesis) {  // both voices, the first poem first
+      const own = Object.getOwnPropertyDescriptor(window, 'speechSynthesis');
+      const read = [];
+      Object.defineProperty(window, 'speechSynthesis', { configurable: true, value: { getVoices: () => ['en-US', 'fr-FR'].map(lang => ({ name: 'Made up', voiceURI: lang, lang, localService: true })), cancel() {}, speak: line => setTimeout(() => {
+        read.push(line.text);
+        line.onstart?.();
+        line.onend?.();
+      }, 20) } });
+      await showPoem(frog);
+      const both = tool('Hear them both');
+      both.click();
+      await until('the pond, then the frog', () => read[0]?.startsWith('An old pond') && read.at(-1).startsWith('I only wanted a bath') && both.textContent === 'Hear them both');
+      check('the first poem is there to read', $('account-body').querySelector('.first-voice').textContent.includes('An old pond'));
+      if (own) Object.defineProperty(window, 'speechSynthesis', own);
+      else delete window.speechSynthesis;
+    }
     await showPoem(pond);
     check('the haiku shows its answer', $('account-body').querySelector('.poem-replies .row')?.textContent.startsWith('The frog’s side'));
   }

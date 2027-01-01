@@ -1577,7 +1577,7 @@ button.quiet.row:active {
 }
 
 /* only the buttons, the title, the maker, and Listen */
-.slideshow aside > :not(.buttons, #work-title, #work-maker, #work-actions, #told-by:not([hidden])),
+.slideshow aside > :not(.buttons, #in-room:not([hidden]), #work-title, #work-maker, #work-actions, #told-by:not([hidden])),
 .slideshow #work-actions:not(:has(#listen:not([hidden]))),
 .slideshow #work-actions > :not(#listen) {
   display: none;
@@ -2040,11 +2040,14 @@ button.quiet {
 /* "‹ Your profile" */
 button.back {
   display: inline-flex;
+  text-align: start;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 4px;
 }
 
 button.back svg {
+  flex: none;
   margin: 0 0 0 -6px;  /* the arrow itself lines up with the title, not the air in its picture */
 }
 
@@ -3421,7 +3424,143 @@ main:has(~ #now-playing) {
   padding-inline: 0;
 }
 
+/* the visit comes into a room */
+#room-sign {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  width: fit-content;
+  max-width: min(86%, 40rem);
+  height: fit-content;
+  margin: auto;
+  padding: 20px 32px;
+  color: #fff;
+  font: 600 clamp(1.75rem, 5vw, 3.25rem)/1.15 var(--serif);
+  text-align: center;
+  overflow-wrap: anywhere;
+  background: #000000b8;
+  border-radius: 20px;
+  pointer-events: none;
+  animation: room-sign 3.6s both;
+}
+
+@keyframes room-sign {
+  0%, 100% { opacity: 0; }
+  12%, 80% { opacity: 1; }
+}
+
+#in-room {
+  margin: 0;
+  color: var(--text-soft);
+  font-size: .875rem;
+  overflow-wrap: anywhere;
+}
+
+/* the poem that this one answers, while you hear them both */
+.first-voice {
+  margin-bottom: 16px;
+}
+
+/* the word of the day */
+@media (max-width: 600px) {
+  #today:not([hidden]) {  /* one row to slide: the art comes first */
+    flex-wrap: nowrap;
+    justify-content: flex-start;
+    margin-inline: 0;
+    padding-inline: var(--gap, 16px);
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  #today button {
+    flex: none;
+  }
+}
+
+.word-page {
+  margin-top: 12px;
+  display: grid;
+  gap: 32px;
+}
+
+.word-top {
+  display: grid;
+  gap: 12px;
+  justify-items: center;
+  padding: clamp(40px, 9vw, 88px) 16px;
+  text-align: center;
+  background: var(--card);
+  border-radius: 14px;
+}
+
+.word-top p {
+  margin: 0;
+}
+
+#account .word-top h2 {
+  margin: 0 0 12px;
+  padding: 0;
+  font-size: clamp(3rem, 11vw, 5.5rem);
+  line-height: 1;
+  overflow-wrap: anywhere;
+}
+
+.main-button {
+  color: #fff;
+  background: var(--blue);
+}
+
+.main-button:hover {
+  background: color-mix(in srgb, var(--blue) 88%, #fff);
+}
+
+.word-poems {
+  display: grid;
+  gap: 12px;
+}
+
+.word-poem {
+  padding: 20px 16px;
+  background: var(--card);
+  border-radius: 14px;
+  overflow-wrap: anywhere;
+}
+
+#account .word-poem h3 {
+  margin: 0;
+  padding: 0;
+  letter-spacing: normal;
+  text-transform: none;
+}
+
+.word-poem h3 button {
+  color: var(--title);
+  font: 600 1.5rem/1.2 var(--serif);
+  text-align: start;
+  white-space: normal;
+}
+
+.word-poem p:last-child {
+  margin: 8px 0 0;
+}
+
+.given-word {
+  margin: 0 0 16px;
+  color: var(--title);
+  font: 600 clamp(2.5rem, 9vw, 4rem)/1.1 var(--serif);
+  overflow-wrap: anywhere;
+}
+
+.from-word {
+  margin: 0;
+  text-align: center;
+}
+
 /* a booklet: a cover, then a poem a page */
+.booklet {
+  touch-action: pan-y pinch-zoom;  /* sideways turns the page, and doesn't go Back */
+}
+
 .booklet > .poem-page:not(.open) {
   display: none;
 }
@@ -3449,7 +3588,7 @@ main:has(~ #now-playing) {
   margin: 0;
 }
 
-#account .booklet .poem-page h3 {
+#account .first-voice h3, #account .booklet .poem-page h3 {
   margin: 0 0 16px;
   padding: 0;
   color: var(--title);
@@ -3489,8 +3628,24 @@ main:has(~ #now-playing) {
   overflow: auto;
 }
 
-.pick-poems button {
+.pick-poems .pick-row {
   display: flex;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+}
+
+.pick-poems .up {
+  flex: none;
+  justify-content: center;
+  width: 44px;
+  padding: 0;
+  transform: rotate(90deg);
+}
+
+.pick-poems .choose {
+  display: flex;
+  flex: 1;
   gap: 12px;
   align-items: center;
   min-height: 44px;
@@ -3506,7 +3661,7 @@ main:has(~ #now-playing) {
   text-align: center;
 }
 
-.pick-poems button:not([aria-pressed=true]) .number {
+.pick-poems .choose:not([aria-pressed=true]) .number {
   height: 1.25rem;
   width: 1.25rem;
   margin-inline: .25rem;
@@ -3536,11 +3691,11 @@ main:has(~ #now-playing) {
 }
 
 /* the museum card: stamps in blue ink */
-.museum-card .numbers {
+.year.museum-card .numbers {
   grid-template-columns: repeat(auto-fit, minmax(6.25rem, 1fr));
 }
 
-.museum-card .numbers li {
+.year.museum-card .numbers li {
   padding: 16px 12px;
 }
 
@@ -3593,6 +3748,19 @@ main:has(~ #now-playing) {
   border-radius: 50%;
   outline: 1px solid;
   outline-offset: -7px;
+}
+
+.ink.tile {  /* the drawing in the same ink */
+  background-image: none;
+}
+
+.ink.tile::before {
+  content: '';
+  width: 24px;
+  height: 24px;
+  background: currentColor;
+  -webkit-mask: var(--icon) 50% / contain no-repeat;
+  mask: var(--icon) 50% / contain no-repeat;
 }
 
 .to-get .ink {
@@ -5728,7 +5896,7 @@ body:has(#now-playing) .toast {
   #account-home, #account::after,
   header, #skip, #message, #zoom-buttons, #work-actions, #work-details summary, #work-poems > button, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, #add-menu, .star, .player,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
-  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, .profile-foot, .comment-form, .comments .soft .quiet, .comments .soft button.like, .comments + .more, .turns button, .hung button.quiet, .people-card button, .people-card form, #now-playing, #today, #see-detail, .guess .poem-tools, .first-line, #account .back, .hint, #account-close {
+  .collection-actions, .profile-actions, .poem-tools, .bookmark, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, .profile-foot, .comment-form, .comments .soft .quiet, .comments .soft button.like, .comments + .more, .turns button, .hung button.quiet, .people-card button, .people-card form, #now-playing, #today, #see-detail, .guess .poem-tools, .first-line, #account .back, .hint, #account-close {
     display: none !important;
   }
 

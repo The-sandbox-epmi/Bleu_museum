@@ -37,6 +37,7 @@ from urllib.parse import quote, urlencode
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import server  # noqa: E402
 import users_db  # noqa: E402
+import words
 from users_db import Bad  # noqa: E402
 
 # met.db is built from the Met's CSV (a big Git LFS download): CI doesn't have it
@@ -2367,6 +2368,31 @@ class PoemsThatAnswer(Base):
         users_db.block(self.alice, "bob", True)
         self.assertRefused(403, users_db.love_line, self.bob, self.sea, "it sleeps")
 
+    def test_the_word_of_the_day(self):
+        self.assertEqual(len({words.word_of(str(datetime.date(2027, 1, 1) + datetime.timedelta(days=n)))["en"] for n in range(len(words.WORDS))}), len(words.WORDS))  # each comes once
+        ask = lambda path, uid=None: FakeRequest("/").get(server.urlparse(path), uid)
+        today, *before = users_db.days_back(30)
+        for wrong in ("2027-02-31", "2999-01-01", "1999-01-01"):
+            self.assertRefused(404, ask, "/api/word/" + wrong)
+        for wrong in ("2020-01-01", None, 3, "x"):
+            self.assertRefused(400, users_db.from_word, self.alice, self.sea, wrong)
+        self.assertRefused(404, users_db.from_word, self.bob, self.sea, today)
+        users_db.from_word(self.alice, self.sea, today)
+        secret = users_db.add_poem(self.alice, "Secret", "x", False)
+        users_db.from_word(self.alice, secret, before[-1])
+        seen = ask("/api/word")
+        self.assertEqual((seen["day"], seen["word"], [p["title"] for p in seen["poems"]], seen["more"]), (today, words.word_of(today), ["Sea"], False))
+        self.assertEqual((len(seen["days"]), seen["days"][0]["count"], seen["days"][-1]["count"]), (31, 1, 0))  # not the private one
+        self.assertEqual(ask(f"/api/poems/{self.sea}")["word"], {"day": today, **words.word_of(today)})
+        users_db.block(self.carol, "alice", True)
+        self.assertEqual((ask("/api/word", self.carol)["poems"], ask("/api/word", self.carol)["days"][0]["count"]), ([], 0))
+        users_db.delete_poem(self.alice, secret)
+        for n in range(21):
+            users_db.from_word(self.bob, users_db.add_poem(self.bob, f"P{n}", "x", True), before[0])
+        first = ask(f"/api/word/{before[0]}")
+        rest = ask(f"/api/word/{before[0]}?before={first['poems'][-1]['id']}")
+        self.assertEqual((len(first["poems"]), first["more"], [p["title"] for p in rest["poems"]], rest["more"]), (20, True, ["P0"], False))
+
     def test_booklets(self):
         secret = users_db.add_poem(self.alice, "Secret", "nobody reads it", False)
         theirs = users_db.add_poem(self.bob, "Shore", "I wait too", True)
@@ -2390,9 +2416,9 @@ class PoemsThatAnswer(Base):
             self.assertRefused(404, users_db.booklet, book, who)
         self.assertIsNone(users_db.reports()[0]["words"])
         self.assertEqual(users_db.export_data(self.alice)["booklets"][0]["poems"], [secret])
-        users_db.delete_poem(self.alice, secret)
-        self.assertEqual(titles(self.alice), [])
-        users_db.delete_booklet(self.alice, book)
+        users_db.save_booklet(self.alice, book, "Secrets", [self.sea])  # all others: still the same booklet
+        users_db.save_booklet(self.alice, book, "Secrets", [secret])
+        users_db.delete_poem(self.alice, secret)  # its last poem: it goes too
         self.assertRefused(404, users_db.booklet, book, self.alice)
         self.assertEqual(users_db.reports(), [])
 
@@ -2641,6 +2667,10 @@ class Exhibitions(Base):
         self.assertEqual(self.rooms(), [(2, ""), (1, "Spring"), (3, "")])
         users_db.add_art(self.bob, self.cid, 4)  # Undo, by who isn't the owner
         self.assertEqual(self.rooms(), [(2, ""), (4, "Spring"), (1, ""), (3, "")])
+        users_db.remove_art(self.bob, self.cid, 4)
+        users_db.set_room(self.alice, self.cid, "art:1", "")  # she takes the title off meanwhile
+        users_db.add_art(self.bob, self.cid, 4)
+        self.assertEqual(self.rooms(), [(2, ""), (4, ""), (1, ""), (3, "")])
 
     def test_the_guest_book(self):
         pages = lambda viewer=None: [(g["username"], g["body"]) for g in users_db.collection(self.cid, viewer)["guests"]]
@@ -2662,6 +2692,7 @@ class Exhibitions(Base):
         self.assertEqual(pages(), [])
         self.assertRefused(400, users_db.write_in, self.bob, self.cid, "  ")  # there was none
         self.assertRefused(403, users_db.write_in, self.carol, self.cid, "Again")  # taken out: for good
+        self.assertEqual([users_db.collection(self.cid, who)["turned_away"] for who in (self.carol, self.bob, None)], [True, False, False])
         told = lambda: [n["username"] for n in users_db.news(con, self.alice) if n["what"] == "guest"]
         with contextlib.closing(users_db.connect()) as con:
             users_db.write_in(self.bob, self.cid, "One\n\n \n\n\nTwo")
@@ -2682,6 +2713,8 @@ class Exhibitions(Base):
         self.assertRefused(404, users_db.write_in, outsider, self.cid, "x")
         self.assertRefused(404, users_db.report, outsider, "guest", page, "rude")
         self.assertEqual(pages(self.alice), [])  # who can't come in any more isn't in it
+        users_db.invite(self.alice, self.cid, "dave")
+        self.assertRefused(403, users_db.write_in, outsider, self.cid, "x")  # only asked: not in it yet
         users_db.write_in(dave, self.cid, "")  # but can always empty it
         users_db.block(self.alice, "carol", True)
         users_db.update_collection(self.alice, self.cid, "Water", "", True)
@@ -2981,6 +3014,9 @@ class Memories(TinyMuseum, Base):
         self.assertEqual(names(self.alice), {"work", "poem", "old", "all rooms"})
         users_db.delete_poem(self.alice, poem)
         self.assertIn("poem", names(self.alice))  # nothing to lose
+        self.when("poems", users_db.add_poem(self.bob, "Old", "x"), "2025-03-01")
+        self.assertEqual({s["name"]: s["created"] for s in server.museum_card(self.bob)["stamps"]}, {"poem": "2025-03-01 10:00:00"})  # its own day
+        self.assertEqual([s["created"] for s in server.museum_card(self.alice)["stamps"] if s["name"] == "work"], [""])  # nobody knows
         shown = lambda: users_db.profile("alice", None)["stamps"]
         self.assertEqual(shown(), [])
         for wrong in (None, "work", [1], ["work", "poem", "old", "all rooms"]):

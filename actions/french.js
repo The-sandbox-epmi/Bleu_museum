@@ -535,6 +535,7 @@ const FRENCH = {
   '100 answers at most: say it as a new comment': '100 réponses au maximum : écrivez plutôt un nouveau commentaire',
   'You can’t like your own comment': 'Vous ne pouvez pas aimer votre propre commentaire',
   'Posted': 'Publié',
+  'It wasn’t sent.': 'L’envoi a échoué.',
   'Show {} earlier': 'Voir plus tôt ({})',
   'Delete the comment by {}': 'Supprimer le commentaire de {}',
   'Delete this comment? This cannot be undone.': 'Supprimer ce commentaire ? C’est définitif.',

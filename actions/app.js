@@ -2601,6 +2601,7 @@ function makeForm(title, fields, buttonText, action) {
       await action();
     } catch (problem) {
       error.textContent = problem.message;
+      if (!form.isConnected && !again) toast(t('It wasn’t sent.') + ' ' + problem.message);  // you left: nobody reads the red line
       // most likely a wrong password: ready to type it again. Not if you did already, or went to another box or button
       // meanwhile (the login may have moved you on to the code)
       const now = document.activeElement;
@@ -3846,6 +3847,21 @@ function keepDraft(owner, about, fields) {
   keep('drafts', { owner, poems });
 }
 
+// What is being sent. You may leave its form and come back to a new one: form = the last one, arrived = what it does then
+const poemsSent = new Map();     // what its draft is about -> { form, arrived, over, end }
+const commentsSent = new Map();  // url -> the same
+function onItsWay(all, key, form) {
+  const mine = { form };
+  mine.over = new Promise(done => {
+    mine.end = () => {
+      if (all.get(key) === mine) all.delete(key);
+      setTimeout(done);  // once the page knows it's there
+    };
+  });
+  all.set(key, mine);
+  return mine;
+}
+
 // What you typed in this box is in a draft (not when the browser blocks storage)
 const isDraft = box => Boolean(box.closest('.poem-form')) && Object.values(draftsOf(me?.username)).some(fields => [fields.title, fields.body].includes(box.value));
 
@@ -3915,22 +3931,45 @@ function poemForm(poem, buttonText, done, cancel) {
   guide();
   let art = draft?.art === undefined ? poem?.art : draft.art;
   let typedOn = false;  // it's saved, but you wrote more while it was sent: the form stays
-  const all = [kind, title, body, isPublic];
-  const form = makeForm('', all, buttonText, async () => {
-    const was = stateOf(all), works = new Set([poem?.id && poem.art?.id, art?.id]);
-    const subject = art;
-    const fields = { title: title.input.value.trim(), body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art_id: art?.id, word: poem?.word?.day ?? poem?.word, ...poem?.reply && !poem.id && { answers: poem.reply } };
-    const { id, refused } = await post(poem?.id ? `/api/poems/${poem.id}/edit` : '/api/poems', fields);
-    keepDraft(owner, about, null);
-    poem = { ...poem, ...refused && { refused }, ...fields, id: poem?.id || id, art: subject };  // ...poem: its likes
+  let moved = false;    // it's saved and you're on its page, or you were
+  // it's saved. By this form, or by the one you left: you came back with its draft before it was sent
+  const arrived = (sent, was) => {
+    poem = sent;
     typedOn = saved(form, all, was);
     if (typedOn) {  // from now on it changes that poem
       about = 'poem' + poem.id;
-      saveDraft();
-    } else done(poem);
+      if (form.isConnected) saveDraft();
+    } else {
+      moved = true;
+      done(poem);
+    }
+  };
+  const all = [kind, title, body, isPublic];
+  const form = makeForm('', all, buttonText, async () => {
+    const earlier = poemsSent.get(about);
+    if (earlier) {  // from the form you left: it's there once
+      await earlier.over;
+      if (moved) return;
+    }
+    const was = stateOf(all), works = new Set([poem?.id && poem.art?.id, art?.id]);
+    const subject = art;
+    const fields = { title: title.input.value.trim(), body: body.input.value, kind: kind.input.value, public: isPublic.input.checked, art_id: art?.id, word: poem?.word?.day ?? poem?.word, ...poem?.reply && !poem.id && { answers: poem.reply } };
+    const key = about;
+    const mine = onItsWay(poemsSent, key, form);
+    const { id, refused } = await post(poem?.id ? `/api/poems/${poem.id}/edit` : '/api/poems', fields).finally(mine.end);
+    const sent = { ...poem, ...refused && { refused }, ...fields, id: poem?.id || id, art: subject };  // ...poem: its likes
+    const left = draftsOf(owner)[key];
+    if (form.isConnected || left && JSON.stringify([left.kind, left.title, left.body, left.public]) === was) keepDraft(owner, key, null);
+    else if (left && !mine.dropped) {  // you came back and wrote more: it's a change of that poem now
+      keepDraft(owner, key, null);
+      keepDraft(owner, 'poem' + sent.id, left);
+    }
+    if (form.isConnected || !mine.form.isConnected) arrived(sent, was);
+    else mine.arrived(sent, was);
     for (const work of works) repaintPoem(work);
   });
   form.classList.add('poem-form');
+  if (draft && poemsSent.has(about)) Object.assign(poemsSent.get(about), { form, arrived });
   body.label.after(start);
   showStart();
   if (draft) {
@@ -3949,6 +3988,7 @@ function poemForm(poem, buttonText, done, cancel) {
   stop.onclick = () => {
     if ([title, body].some(({ input }) => input.value !== input.saved) && !confirm(t('Discard what you typed?'))) return;
     keepDraft(owner, about, null);
+    if (poemsSent.has(about)) poemsSent.get(about).dropped = true;
     if (typedOn) done(poem);
     else cancel(form);
   };
@@ -4213,6 +4253,12 @@ function soundPlayer({ title, file, seconds }) {
       sound.wanted = false;
     }
   });
+  // the browser paused it: a call, a headset taken off
+  sound.addEventListener('pause', () => setTimeout(() => {
+    if (!sound.wanted || !sound.paused || sound.ended || sound.error || asking === turn) return;
+    sound.wanted = false;
+    sound.dispatchEvent(new Event('stopped'));
+  }));
   sound.addEventListener('progress', () => { still = 0; });  // slow, but it comes
   sound.addEventListener('play', () => {  // Chrome and Safari's engine wait without a word, for ever
     clearInterval(watch);
@@ -4686,7 +4732,10 @@ async function sendAllNotes() {
       if (here()) {
         here().was = body;
         here().said.textContent = more || !body ? '' : t('Saved');
-      } else if (noteOnScreen?.id === id && noteOnScreen.ready && !notesWaiting()[noteOnScreen.key]) noteOnScreen.input.value = noteOnScreen.was = body;  // another tab's
+      } else if (noteOnScreen?.id === id && noteOnScreen.ready && !notesWaiting()[noteOnScreen.key]) {  // another tab's
+        noteOnScreen.input.value = noteOnScreen.was = body;
+        noteOnScreen.said.textContent = body ? t('Saved') : '';
+      }
       continue;
     }
     if (problem.message === LOGGED_OUT) return;  // it's said already; they go when you're back
@@ -4744,10 +4793,13 @@ function showNote(work) {
   const waits = () => notesWaiting()[key] || ofThis().at(-1)?.[1];  // or from another tab
   const load = here.load = async () => {
     const before = input.value;
-    const left = ofThis().findLast(([, note]) => note.left);
-    if (left && !here.ready && !notesWaiting()[key]) {  // its tab is closed, or was reloaded: it's this one's now
-      noteWaits(left[0], null);
-      noteWaits(key, { ...left[1], left: undefined });
+    const [from, left] = !here.ready && !notesWaiting()[key] && (ofThis().findLast(([, note]) => note.left) || ofThis().at(-1)) || [];
+    if (from && (left.left || !await isOpen(from.split('/')[1]))) {  // its tab is closed, was reloaded or killed: it's this one's now
+      const note = notesWaiting()[from];
+      if (note) {
+        noteWaits(from, null);
+        noteWaits(key, { ...note, left: undefined });
+      }
     }
     const waiting = waits();
     const body = waiting ? waiting.text : (await getJSON(`/api/work/${work.id}/note`)).body;
@@ -4755,7 +4807,9 @@ function showNote(work) {
     here.was = waiting ? waiting.was : body;
     if (input.value !== body) input.value = body;
     here.ready = true;
-    if (waiting) said.textContent = t('Not saved yet: kept on this device.');
+    const notYet = t('Not saved yet: kept on this device.');
+    if (waiting) said.textContent = body.length > NOTE_MAX ? lettersOver(body) : notYet;
+    else if (said.textContent.startsWith(notYet)) said.textContent = '';  // another tab saved it
     if (body && noteOnScreen === here) show();
   };
   let coming = load();
@@ -4775,6 +4829,21 @@ function showNote(work) {
 $('viewer').addEventListener('close', () => {
   noteOnScreen = null;
   sendNotes();
+});
+// Is that tab still open? It answers through the storage, where its note is too. A killed one never does
+const isOpen = tab => new Promise(done => {
+  const answer = yes => {
+    removeEventListener('storage', listen);
+    done(yes);
+  };
+  const listen = ({ key }) => key === 'tab-here' && kept('tab-here')?.tab === tab && answer(true);
+  addEventListener('storage', listen);
+  keep('tab-asked', { tab, at: Date.now() });
+  setTimeout(answer, 400, false);
+});
+addEventListener('storage', ({ key }) => {
+  if (key === 'tab-asked' && kept('tab-asked')?.tab === THIS_TAB) keep('tab-here', { tab: THIS_TAB, at: Date.now() });
+  if (key === 'notes' && noteOnScreen?.ready && !someNoteWaits()) noteOnScreen.load().catch(() => {});  // another tab saved it
 });
 const markNotes = left => {
   for (const [key, note] of Object.entries(notesWaiting())) if (key.endsWith('/' + THIS_TAB)) noteWaits(key, { ...note, left });
@@ -4904,10 +4973,12 @@ const yearName = year => year > 0 ? String(year) : t`${-year} BCE`;
 
 // "1789", "300BC", "−300", "300 av. J.-C.", "1 500", "avril 1889", "1789-1799" (its first), "18th century" (its middle). 0 = not a year
 function yearOf(typed) {
-  const words = typed.trim().replace(/(\d)[\s.,](?=\d{3}(?!\d))/g, '$1');
+  const words = typed.trim().replace(/(\d)[\s.,](?=\d{3}(?!\d))/g, '$1')
+    .replace(/\b\d{1,2}(er|st|nd|rd|th)?\s+(?=(jan|f[eé]v|feb|mar|a[vp]r|ma[iy]|ju[inl]|ao[uû]|aug|sep|o[ck]t|nov|d[eé]c)[a-zéû]*\.?\s+\d)/i, '')  // the day: "15 mars 44 av. J.-C."
+    .replace(/([a-z]{3,}\.?)\s+\d{1,2}(st|nd|rd|th)?,\s*(?=\d)/i, '$1 ');  // "March 15, 44 BC"
   const numbers = words.match(/\d+/g) || [];
   let number = Number(numbers.find(digits => digits.length > 2) || numbers[0]);  // "14 juillet 1789"
-  if (number < 100 && /\d\s*(st|nd|rd|th|e|er|ère|ème|eme)?[\s-]+(century|si[eè]cle|s\.)/i.test(words)) number = number * 100 - 50;
+  if (number < 100 && /\d\s*(st|nd|rd|th|e|er|ère|ème|eme)?[\s-]+(century|si[eè]cle)|\d\s*(st|nd|rd|th|e|er|ère|ème|eme)[\s-]+(c|cent|s)\b/i.test(words)) number = number * 100 - 50;
   return /^[-−–]\s*\d/.test(words) || /(^|\d|[\s(])(b\.?\s?c|av|avant)(?![a-df-zé])/i.test(words) ? -number : number || 0;
 }
 
@@ -5552,32 +5623,42 @@ function fillComments(box, url, { count, total = count, comments, spots = 0 }, w
   const keep = () => answer.input.value.trim() || points?.spot() ? halfSaid.set(url, { by: me?.username, text: answer.input.value, spot: points?.spot() }) : halfSaid.delete(url);
   const points = onPicture ? spotButtons(answer.input, (!began?.by || began.by === me?.username) && began?.spot, keep) : null;
   answer.input.oninput = keep;
+  const rest = (now, body) => now.startsWith(body) ? now.slice(body.length).trimStart() : now;
+  // it's posted. By this form, or by the one you left
+  const arrived = async (id, body, at) => {
+    if (at && String(points?.spot()) === String(at)) points.clear();
+    answer.input.value = rest(answer.input.value, body);  // what you typed meanwhile is for the next one
+    answer.input.dispatchEvent(new Event('input'));  // it's kept, or forgotten; and no names under an empty box
+    const said = await getJSON(url).catch(() => null);
+    const mine = said?.comments.find(comment => comment.id === id);
+    if (!mine || list.querySelector(`[data-id="${id}"]`)) return;
+    const row = rowOf(mine);
+    list.append(row);
+    countBy(1);
+    row.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+  };
   const form = makeForm('', [answer], t('Post'), async () => {
+    if (commentsSent.has(url)) await commentsSent.get(url).over;  // the same one, from the form you left?
     const body = answer.input.value;
+    if (!body.trim()) return;
     if (!me) {  // what you typed waits here
       onceLoggedIn = () => {};
       onceLoggedIn.why = why;
       return logInAgain();
     }
     const at = points?.spot();
-    const { id } = await post(url, { body, ...at && { spot: at } });
-    if (at) {
-      points.clear();
-      countSpots();
-    }
-    const said = await getJSON(url).catch(() => null);
-    if (!form.isConnected && halfSaid.get(url)?.text !== answer.input.value) answer.input.oninput = null;  // you came back and typed in another form: that's its own
-    const now = answer.input.value;  // what you typed meanwhile is for the next one
-    answer.input.value = now.startsWith(body) ? now.slice(body.length).trimStart() : now;
-    answer.input.dispatchEvent(new Event('input'));  // it's kept, or forgotten; and no names under an empty box
-    const mine = said?.comments.find(comment => comment.id === id);
+    const mine = Object.assign(onItsWay(commentsSent, url, form), { arrived });
+    const { id } = await post(url, { body, ...at && { spot: at } }).finally(mine.end);
     toast(t('Posted'));  // a screen reader says it
-    if (!mine) return;
-    const row = rowOf(mine);
-    list.append(row);
-    countBy(1);
-    row.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+    if (at) countSpots();
+    if (mine.form.isConnected) return mine.arrived(id, body, at);
+    const kept = halfSaid.get(url);  // you left. What you typed after it waits for the next one
+    if (!kept) return;
+    const next = { ...kept, text: rest(kept.text, body), spot: String(kept.spot) === String(at) ? null : kept.spot };
+    if (next.text.trim() || next.spot) halfSaid.set(url, next);
+    else halfSaid.delete(url);
   });
+  if (commentsSent.has(url)) Object.assign(commentsSent.get(url), { form, arrived });  // you came back before it was sent
   form.classList.add('comment-form');
   answer.label.after(suggestNames(answer.input));
   if (points) {
@@ -5607,7 +5688,7 @@ async function showAdding(kind, id) {
     else $('account').close();
   };
   const form = thingForm(kind, { art: { id: work.id, title: work.title } }, t('Add'), () => {
-    leave();
+    if (stillOn(form)) leave();
     toast(t('Added to your profile'));
   });
   canClose(form, leave);
@@ -5779,8 +5860,14 @@ function bookletForm(booklet, poems, then, close) {
   sort();
   const label = make('div');
   label.append(make('p', 'soft', t('Its poems, in the order you press them')), box, order);
-  const form = makeForm('', [title, { label, input: order }], t('Save'), async () => {
+  const all = [title, { label, input: order }];
+  const form = makeForm('', all, t('Save'), async () => {
+    const was = stateOf(all);
     const { id } = await post('/api/booklets' + (booklet.id ? '/' + booklet.id : ''), { title: title.input.value, poems: chosen });
+    booklet = { ...booklet, id };
+    form.finish = () => then(id);
+    if (saved(form, all, was)) return;
+    if (!stillOn(form)) return toast(t('Saved'));  // you left meanwhile: stay where you are
     form.remove();  // saved: nothing for offerUnsaved()
     then(id);
   });
@@ -5892,13 +5979,14 @@ async function showBooklet(id) {
     const { poem, verses, sound } = reads[i];
     turnTo(i + 1);
     say(i);
-    if (sound) return sound.querySelector('button').click();
+    if (sound) return sound.querySelector('audio').paused && sound.querySelector('button').click();  // it may play already
     listenToPoem(poem, verses, hear, () => read(i + 1));
   };
   reads.forEach(({ sound }, i) => {
     const audio = sound?.querySelector('audio');
     audio?.addEventListener('ended', () => heard === i && !audio.error && read(i + 1));
     audio?.addEventListener('pause', () => heard === i && !audio.ended && !audio.wanted && say(-1));  // wanted: it stopped by itself, see soundPlayer()
+    audio?.addEventListener('stopped', () => heard === i && say(-1));
     // it can't be heard: on to the next. The line is cut: the booklet waits on this page
     audio?.addEventListener('gone', ({ detail: status }) => heard === i && (status && status < 500 ? read(i + 1) : say(-1)));
   });
@@ -7489,11 +7577,7 @@ async function showPoem(id) {
     const edit = make('button', 'quiet', t('Edit'));
     edit.onclick = () => {
       hush();
-      const form = poemForm(poem, t('Save changes'), () => {
-        form.remove();  // saved: nothing for offerUnsaved()
-        showPoem(id);
-        toast(t('Saved'));
-      }, putBack(page));
+      const form = poemForm(poem, t('Save changes'), () => poemIsSaved(form, id, t('Saved')), putBack(page));
       page.replaceWith(form);
       form.querySelector('textarea').focus();
     };
@@ -7560,8 +7644,9 @@ async function showPoem(id) {
 
 // "Write a poem about it", from the viewer
 // on to its page, unless you left while it was sent: then only a word
+const stillOn = form => form.isConnected && $('account').open;
 function poemIsSaved(form, id, words) {
-  const here = form.isConnected && $('account').open;
+  const here = stillOn(form);
   form.remove();  // saved: nothing for offerUnsaved()
   if (here) {
     history.replaceState(history.state, '', '#poem/' + id);  // Back goes to the work, not to an empty form

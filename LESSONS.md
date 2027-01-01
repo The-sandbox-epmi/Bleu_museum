@@ -14,3 +14,4 @@ Read before each task. One line each: date, what happened, cause, **rule**. 20 l
 - 2027-01-01: a test failed 2 times in 15, and 60 repeats couldn't show why: the viewer's close event came late and put the old title back. **Can't repeat it? Make the event you suspect late on purpose, with the old line and with the new one.**
 - 2027-01-01: 8 of the 13 findings came from what happens **while** something is sent or asked: you leave, press again, reload. **For each thing that waits for the server, try the three: leave the page, press the button again, reload.**
 - 2027-01-01: a link between two things was made by a second request, and was lost when you left between the two. **One action, one request.**
+- 2027-01-01: a fix for "you left while it was sent" made a poem you could post twice: the form you came back to didn't know about the first one. **What is being sent belongs to the page, not to its form: see `onItsWay()`.**

@@ -14,9 +14,8 @@ Done = its "Done when" is true, tested and committed. Then delete its line: `git
 ### Code and docs
 
 ## Ideas (not decided)
+- **Find it** (M): the detail of the day becomes a small hunt: you see the piece and the words, then press where it is in the whole picture.
 - **Five voices** (M): each person who goes on from a haiku can also record their own lines, and Listen on the finished poem plays them one after the other, in their real voices. People would love it because a poem by five strangers becomes something they hear together, in front of the work it's about. Smallest version: a "Record it" (an MP3 or M4A, as today) next to your own lines; the computer reads those of the others.
-- **A detail a day** (M): each day the wall shows one small piece of a picture, a spot someone pointed at, very close, with their words. Press it: it zooms out to the whole work. People would love it because they see a painting the way a friend shows it: "look here". Smallest version: one card, the newest public spot, opened with `lookAt()` played backwards.
-- **Walk through your year** (S): "Walk through it" on "Your year": one work per month, with your own words from that month (a poem's first line, a comment) under it. People would love it because it's a visit of their own year, not a page of numbers. Smallest version: the slideshow of "Hang it", with the 12 lines taken from `year_of()`.
 - HTTPS for the site.
 - Backups on another computer.
 - Start the site by itself after a restart.

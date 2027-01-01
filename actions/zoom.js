@@ -109,7 +109,9 @@ const isSpot = at => Boolean(spot && at) && isSame(spot, at);
 let zoomedForSpot = false;     // "See the spot" came closer: hiding it goes back
 
 // The spots of other comments: [{ at, label, press }], a light each. One ring at most is more than a light: see showSpot()
+// Those that would touch become one light with their number: press it to come closer, until they're apart
 let otherSpots = [];
+const TOUCHING = 36;  // pixels between two lights
 function showLights(spots, dark = false) {
   for (const { light } of otherSpots) light.remove();
   stage.classList.toggle('dark', dark);
@@ -117,13 +119,49 @@ function showLights(spots, dark = false) {
   otherSpots = spots.map(({ at, label, press }) => {
     const light = document.createElement('button');
     light.className = dark ? 'light' : 'light ring';
-    light.title = label;
-    light.setAttribute('aria-label', label);
-    light.onclick = press;
+    const other = { at, light, label, off: null, group: [] };
+    light.onclick = () => other.group.length > 1 ? takeApart(other.group) : press();
     $('spot').after(light);
-    return { at, light };
+    return other;
   });
   placeSpot();
+}
+
+function groupLights(width, height) {
+  const firsts = [];
+  const apart = (a, b) => Math.hypot((a.at[0] - b.at[0]) / 1000 * width, (a.at[1] - b.at[1]) / 1000 * height) * zoom;
+  for (const other of [...otherSpots].reverse()) {  // the first on the page is the one you see: the keyboard starts there
+    const first = stage.classList.contains('dark') && !other.off && firsts.find(one => !one.off && apart(one, other) < TOUCHING);
+    other.group = first ? [] : [other];
+    if (first) first.group.push(other);
+    else firsts.push(other);
+  }
+  for (const { light, label, group } of otherSpots) {
+    const many = group.length > 1;
+    light.hidden = !width || !group.length;
+    light.textContent = many ? group.length : '';
+    light.title = many ? t`${group.length} spots, one on the other` : label;
+    light.setAttribute('aria-label', light.title);
+  }
+}
+
+// Closer, so that these lights don't touch any more. At the same place, or as close as it gets: in a spiral around it
+function takeApart(group) {
+  const [width, height] = artSize();
+  const [[left, right], [top, bottom]] = [0, 1].map(n => [Math.min(...group.map(({ at }) => at[n])) / 1000, Math.max(...group.map(({ at }) => at[n])) / 1000]);
+  const closer = Math.min(MAX_ZOOM, .7 * stage.clientWidth / ((right - left) * width || 1), .7 * stage.clientHeight / ((bottom - top) * height || 1));
+  const enough = 1.5 * TOUCHING * (group.length - 1) / (Math.hypot((right - left) * width, (bottom - top) * height) || .001);
+  if (enough <= closer && enough > zoom) zoom = enough;
+  else {
+    const step = Math.min(38, (Math.min(stage.clientWidth, stage.clientHeight) / 2 - 24) / Math.sqrt(group.length));
+    group.forEach((other, i) => { other.off = [Math.cos(i * 2.4), Math.sin(i * 2.4)].map(n => n * step * Math.sqrt(i + .5)); });
+  }
+  glide(600);
+  zoomedForSpot = true;
+  moveX = -((left + right) / 2 - .5) * width * zoom;
+  moveY = -((top + bottom) / 2 - .5) * height * zoom;
+  fullDetail();
+  drawZoom();
 }
 
 function showSpot(at, onMove = null) {
@@ -142,19 +180,20 @@ function showSpot(at, onMove = null) {
 
 function placeSpot() {
   const [width, height] = artSize();
-  const place = (mark, at) => {
+  const place = (mark, at, [x, y] = [0, 0]) => {
     mark.hidden = !width;  // until the picture is here
     mark.style.transition = picture.style.transition;  // the same glide as the picture: they move together
-    mark.style.transform = `translate(${moveX + (at[0] / 1000 - .5) * width * zoom}px, ${moveY + (at[1] / 1000 - .5) * height * zoom}px)`;
+    mark.style.transform = `translate(${moveX + (at[0] / 1000 - .5) * width * zoom + x}px, ${moveY + (at[1] / 1000 - .5) * height * zoom + y}px)`;
   };
   if (spot) place($('spot'), spot);
-  for (const { light, at } of otherSpots) place(light, at);
+  for (const { light, at, off } of otherSpots) place(light, at, off || undefined);
+  groupLights(width, height);
 }
 
-function hideSpot() {
+function hideSpot(slowly) {
   showSpot(null);
   if (!zoomedForSpot) return;
-  glide();
+  glide(slowly);
   resetZoom();
 }
 

@@ -94,8 +94,12 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | The museum wakes up | Le musée se réveille | The highlights as squares; awake = someone here said something about it, for everyone to see. | `awake()` in `server.py`, `showAwake()` in `actions/app.js` |
 | See the spots | Voir les endroits | All the places people point at on a work, a light each. | `spots()`, `showLights()` |
 | … woke it up | Réveillée par … | Who answered a masterpiece first. | `woken()`, `sayWoken()` |
+| The detail of the day | Le détail du jour | A spot someone pointed at, above the wall, the same all day. | `detail_of_the_day()`, `showDetail()` |
 | Postcard | Carte postale | A work and a few words, for one person. | table `postcards`, `send_postcard()`, `showPostcard()` |
 | You both love | Vos goûts en commun | Artists and works two people share, from what is public. | `in_common()`, `commonSection()` |
+| Words on the wall | Mots au mur | A few words under a work in a collection, by who saved it there. | `collection_items.words`, `set_words()`, `wordsUnder()` |
+| Hung in | Accrochée dans | The public collections a work is in. | `hung_in()`, `showHungIn()` |
+| Challenge | Défi | You ask someone to play your five works of today. They see your guesses after playing; you see theirs when they show them. | table `challenges`, `challenge()`, `show_game()`, `rivals()` |
 | Guess the year | Devinez l’année | Five works a day, played once. | table `games`, `guess_game()`, `showGuess()` |
 | The theme of the week | Le thème de la semaine | A subject, the same for everyone, until Sunday evening (UTC). | `THEMES`, `theme_of_the_week()` |
 | A first line | Un premier vers | A line to begin a poem with. | `FIRST_LINES` |

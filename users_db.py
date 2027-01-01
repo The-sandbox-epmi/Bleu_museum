@@ -15,8 +15,9 @@ import time
 import unicodedata
 from collections import Counter
 from contextlib import closing, suppress
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from statistics import median_low
 
 if not hasattr(hashlib, "scrypt"):  # else the site opens, and every signup and login fails
     sys.exit("This Python can't hash passwords (macOS's own python3 lacks scrypt).\n"
@@ -233,13 +234,16 @@ CREATE TABLE IF NOT EXISTS mentions (
 CREATE INDEX IF NOT EXISTS mentions_user ON mentions(user_id);
 -- the work of the day, once chosen
 CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, art_id INTEGER NOT NULL);
--- a work sent to someone, with a few words. user_id wrote it. gone: thrown away, but reported: kept for whoever runs the server
+-- the five works of "Guess the year", once chosen
+CREATE TABLE IF NOT EXISTS game_days (day TEXT PRIMARY KEY, works TEXT NOT NULL);
+-- a work sent to someone, with a few words. user_id wrote it. gone: thrown away by who got it. It still counts for the limits, and stays in the data of who wrote it
 CREATE TABLE IF NOT EXISTS postcards (
     id      INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     to_user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     art_id  INTEGER NOT NULL,
     body    TEXT NOT NULL,
+    spot    TEXT,  -- "x,y" like a comment's: the detail on its front
     gone    INTEGER NOT NULL DEFAULT 0,
     created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
@@ -253,6 +257,14 @@ CREATE TABLE IF NOT EXISTS thing_hearts (
     PRIMARY KEY (thing_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS thing_hearts_user ON thing_hearts(user_id);
+-- and on collections
+CREATE TABLE IF NOT EXISTS collection_hearts (
+    collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    added         TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (collection_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS collection_hearts_user ON collection_hearts(user_id);
 -- "Guess the year": five works a day, played once
 CREATE TABLE IF NOT EXISTS games (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -262,6 +274,16 @@ CREATE TABLE IF NOT EXISTS games (
     PRIMARY KEY (user_id, day)
 );
 CREATE INDEX IF NOT EXISTS games_day ON games(day, score);
+-- "Beat me": who you asked to play the same five works
+CREATE TABLE IF NOT EXISTS challenges (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    to_user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    day     TEXT NOT NULL,
+    shown   TEXT,  -- when the one you asked let you see their game
+    created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, to_user, day)
+);
+CREATE INDEX IF NOT EXISTS challenges_to ON challenges(to_user, day);
 -- whose new things you want to see. Everyone sees how many follow someone, never who
 CREATE TABLE IF NOT EXISTS follows (
     follower INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -384,12 +406,18 @@ def init():
         if "by_user" not in columns("collection_items"):  # who saved it, in a shared collection. Empty: the owner
             con.execute("ALTER TABLE collection_items ADD COLUMN by_user INTEGER REFERENCES users(id) ON DELETE SET NULL")
             con.execute("CREATE INDEX IF NOT EXISTS items_by ON collection_items(by_user)")
+        if "words" not in columns("collection_items"):  # a few words under it, by who saved it
+            con.execute("ALTER TABLE collection_items ADD COLUMN words TEXT NOT NULL DEFAULT ''")
+            con.execute("""CREATE TRIGGER IF NOT EXISTS words_gone AFTER UPDATE OF by_user ON collection_items WHEN old.by_user IS NOT NULL AND new.by_user IS NULL
+                           BEGIN UPDATE collection_items SET words = '' WHERE id = new.id; END""")  # their account is deleted: not the owner's words
+            con.execute("CREATE INDEX IF NOT EXISTS items_art ON collection_items(art_id)")
         if "news_seen" not in columns("profiles"):  # what's new for you, since when: see news()
             for column in ("news_seen", "wall_seen"):
                 con.execute(f"ALTER TABLE profiles ADD COLUMN {column} TEXT")
                 con.execute(f"UPDATE profiles SET {column} = datetime('now')")  # not everything from before at once
         if "spot" not in columns("comments"):  # "x,y" in thousandths of the work's first picture: what the comment points at
             con.execute("ALTER TABLE comments ADD COLUMN spot TEXT")
+        con.execute("CREATE INDEX IF NOT EXISTS comments_spot ON comments(id) WHERE spot IS NOT NULL")
         if not con.execute("SELECT 1 FROM opened LIMIT 1").fetchone():  # begins with what we know: the last time you opened each work
             con.execute("INSERT INTO opened (user_id, year, art_id, count) SELECT user_id, strftime('%Y', seen), art_id, count FROM views")
         if "answers" not in columns("comments"):  # the comment it answers: one level deep
@@ -1005,7 +1033,7 @@ def export_data(uid):
             return [dict(r) for r in con.execute(sql, (key,))]
         collections = rows("SELECT id, name, description, public, created FROM collections WHERE user_id = ? ORDER BY id")
         for c in collections:
-            c["works"] = rows("SELECT art_id, position, created FROM collection_items WHERE collection_id = ? ORDER BY position", c["id"])
+            c["works"] = rows("SELECT art_id, position, words, created FROM collection_items WHERE collection_id = ? ORDER BY position", c["id"])
             c["pictures"] = rows("SELECT filename, title, position, created FROM pics WHERE collection_id = ? ORDER BY position", c["id"])
         return {
             "account": rows("""SELECT username, created, last_login, last_ip, last_ua,
@@ -1023,15 +1051,18 @@ def export_data(uid):
             "collections_you_share": rows("""SELECT c.id, c.name, u.username AS owner, m.joined, m.added FROM members m JOIN collections c ON c.id = m.collection_id
                                              JOIN users u ON u.id = c.user_id WHERE m.user_id = ? ORDER BY m.rowid"""),
             "collections_you_said_no_to_or_left": rows("SELECT collection_id, said FROM refusals WHERE user_id = ? ORDER BY said"),
-            "works_you_saved_there": rows("SELECT collection_id, art_id, created FROM collection_items WHERE by_user = ? ORDER BY id"),
+            "works_you_saved_there": rows("SELECT collection_id, art_id, words, created FROM collection_items WHERE by_user = ? ORDER BY id"),
             "people_you_blocked": rows("""SELECT u.username, b.added FROM blocks b JOIN users u ON u.id = b.blocked
                                           WHERE b.blocker = ? ORDER BY b.rowid"""),
             "your_reports": rows("SELECT kind, thing, reason, created FROM reports WHERE user_id = ? ORDER BY id"),
             "comments": rows("SELECT id, body, poem_id, art_id, spot, answers, edited, created FROM comments WHERE user_id = ? ORDER BY id"),
-            "postcards_you_sent": rows("""SELECT u.username AS sent_to, m.art_id, m.body, m.created FROM postcards m JOIN users u ON u.id = m.to_user WHERE m.user_id = ? ORDER BY m.id"""),
-            "postcards_you_got": rows("""SELECT u.username AS sent_by, m.art_id, m.body, m.created FROM postcards m JOIN users u ON u.id = m.user_id WHERE m.to_user = ? AND m.gone = 0 ORDER BY m.id"""),
+            "postcards_you_sent": rows("""SELECT u.username AS sent_to, m.art_id, m.body, m.spot, m.created FROM postcards m JOIN users u ON u.id = m.to_user WHERE m.user_id = ? ORDER BY m.id"""),
+            "postcards_you_got": rows("""SELECT u.username AS sent_by, m.art_id, m.body, m.spot, m.created FROM postcards m JOIN users u ON u.id = m.user_id WHERE m.to_user = ? AND m.gone = 0 ORDER BY m.id"""),
             "hearts_you_gave_to_songs_books_and_recordings": rows("SELECT thing_id, added FROM thing_hearts WHERE user_id = ? ORDER BY added"),
             "games": rows("SELECT day, guesses, score FROM games WHERE user_id = ? ORDER BY day"),
+            "people_you_challenged": rows("SELECT u.username, c.day, c.created FROM challenges c JOIN users u ON u.id = c.to_user WHERE c.user_id = ? ORDER BY c.created"),
+            "people_who_challenged_you": rows("SELECT u.username, c.day, c.created, c.shown FROM challenges c JOIN users u ON u.id = c.user_id WHERE c.to_user = ? ORDER BY c.created"),
+            "hearts_you_gave_to_collections": rows("SELECT collection_id, added FROM collection_hearts WHERE user_id = ? ORDER BY added"),
             "hearts_you_gave_to_comments": rows("SELECT comment_id, added FROM comment_hearts WHERE user_id = ? ORDER BY added"),
             "people_you_follow": rows("""SELECT u.username, f.added FROM follows f JOIN users u ON u.id = f.followed
                                          WHERE f.follower = ? ORDER BY f.rowid"""),
@@ -1078,7 +1109,7 @@ def year_of(uid, year, zone=timezone.utc):
     with closing(connect()) as con:
         def made(table, columns="1", more=""):
             return con.execute(f"SELECT {columns}, created FROM {table} WHERE user_id = :me AND created >= :from AND created < :to {more}", during).fetchall()
-        poems, comments = made("poems", "id, title, body, kind"), made("comments")
+        poems, comments = made("poems", "id, title, body, kind, art_id"), made("comments", "art_id, body")
         things, turns = made("shelf", "kind"), made("turns", "body", "AND body <> ''")
         saved = con.execute("""SELECT i.art_id, i.created FROM collection_items i JOIN collections c ON c.id = i.collection_id
                                WHERE coalesce(i.by_user, c.user_id) = :me AND i.created >= :from AND i.created < :to""", during).fetchall()
@@ -1090,7 +1121,12 @@ def year_of(uid, year, zone=timezone.utc):
         joined = con.execute("SELECT created FROM users WHERE id = :me", during).fetchone()[0]
     months = Counter(here(r["created"], zone).month for r in (*poems, *comments, *things, *turns, *saved))
     kinds = Counter(r["kind"] for r in things)
-    return {"year": year, "since": here(joined, zone).year, "poems": len(poems), "words": sum(len(p["body"].split()) for p in (*poems, *turns)), "comments": len(comments),
+    walk = {}  # one work a month: with your poem, else your comment, else one you saved
+    for rows, words in ((poems, lambda r: r["body"].strip().split("\n")[0]), (comments, lambda r: r["body"]), (saved, lambda r: "")):
+        for r in rows:
+            if r["art_id"]:
+                walk.setdefault(here(r["created"], zone).month, {"art_id": r["art_id"], "text": words(r)[:200]})
+    return {"year": year, "walk": [{"month": month, **walk[month]} for month in sorted(walk)], "since": here(joined, zone).year, "poems": len(poems), "words": sum(len(p["body"].split()) for p in (*poems, *turns)), "comments": len(comments),
             "songs": kinds["song"], "books": kinds["book"], "recordings": kinds["recording"], "turns": len(turns), "hearts": hearts,
             "loved": dict(loved) if loved else None, "saved": len({r["art_id"] for r in saved}), "opened": len(opened),
             "month": min(months, key=lambda m: (-months[m], m)) if months else None,
@@ -1489,11 +1525,37 @@ def like_thing(uid, thing_id, on):
         return con.execute("SELECT count(*) FROM thing_hearts WHERE thing_id = ?", (thing_id,)).fetchone()[0]
 
 
+def like_collection(uid, cid, on):
+    """Like like_poem(), for a collection."""
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT user_id, public FROM collections WHERE id = ?", (cid,)).fetchone()
+        if not row or not (row["public"] or row["user_id"] == uid or shared_with(con, uid, cid) is not None):
+            raise Bad(404, "Collection not found")
+        if row["user_id"] == uid:
+            raise Bad(400, "You can’t like your own")
+        if on:
+            keep_apart(con, uid, row["user_id"])
+        give(con, "collection_hearts", ("user_id", "collection_id"), uid, cid, on)
+        return con.execute("SELECT count(*) FROM collection_hearts WHERE collection_id = ?", (cid,)).fetchone()[0]
+
+
+def hung_in(viewer, art_id):
+    """The public collections a work hangs in, the most loved first, 6 at most: [{id, name, display_name, words}]."""
+    with closing(connect()) as con:
+        apart = ",".join(map(str, apart_from(con, viewer)))
+        return [dict(r) for r in con.execute(f"""
+            SELECT c.id, c.name, p.display_name, CASE WHEN coalesce(i.by_user, 0) NOT IN ({apart}) THEN i.words ELSE '' END AS words
+            FROM collection_items i JOIN collections c ON c.id = i.collection_id JOIN profiles p ON p.user_id = c.user_id
+            WHERE i.art_id = ? AND c.public = 1 AND c.user_id NOT IN ({apart})
+            ORDER BY (SELECT count(*) FROM collection_hearts WHERE collection_id = c.id) DESC, i.words <> '' DESC, i.id DESC LIMIT 6""", (art_id,))]
+
+
 # ---------- Postcards ----------
 
-def send_postcard(uid, username, art_id, body):
+def send_postcard(uid, username, art_id, body, spot=None):
     """A work and a few words, for the two of them only."""
-    body = text(body, "A few words", 1, 200)
+    body, spot = text(body, "A few words", 1, 200), spot_text(spot)
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")
         row = con.execute("SELECT id FROM users WHERE username = ?", (str(username or "").strip().removeprefix("@"),)).fetchone()
@@ -1505,38 +1567,38 @@ def send_postcard(uid, username, art_id, body):
         every, theirs = con.execute("SELECT count(*), coalesce(sum(to_user = ?), 0) FROM postcards WHERE user_id = ? AND created > datetime('now', '-1 day')", (row["id"], uid)).fetchone()
         if every >= 20 or theirs >= 3:
             raise Bad(429, "Three postcards a day to the same person, 20 in all: try again tomorrow")
-        return con.execute("INSERT INTO postcards (user_id, to_user, art_id, body) VALUES (?, ?, ?, ?)", (uid, row["id"], art_id, body)).lastrowid
+        return con.execute("INSERT INTO postcards (user_id, to_user, art_id, body, spot) VALUES (?, ?, ?, ?, ?)", (uid, row["id"], art_id, body, spot)).lastrowid
 
 
-POSTCARD = """SELECT m.id, m.art_id, m.body, m.created, u.username, p.display_name, p.avatar, m.user_id = :me AS mine
+POSTCARD = """SELECT m.id, m.art_id, m.body, m.spot, m.created, u.username, p.display_name, p.avatar
               FROM postcards m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = m.user_id"""
 
 
 def postcard(uid, card_id):
-    """One you got, or sent. For anyone else it doesn't exist. Sent: thrown away or not isn't told."""
+    """One you got. For anyone else it doesn't exist, who wrote it too: it would tell them what became of it."""
     with closing(connect()) as con:
-        row = con.execute(f"{POSTCARD} WHERE m.id = :id AND (m.user_id = :me OR m.to_user = :me AND m.gone = 0 AND m.user_id NOT IN ({','.join(map(str, apart_from(con, uid)))}))",
+        row = con.execute(f"{POSTCARD} WHERE m.id = :id AND m.to_user = :me AND m.gone = 0 AND m.user_id NOT IN ({','.join(map(str, apart_from(con, uid)))})",
                           {"me": uid, "id": card_id}).fetchone()
         if not row:
             raise Bad(404, "No such postcard")
-        return dict(row)
+        return {**dict(row), "spot": row["spot"] and [int(n) for n in row["spot"].split(",")]}
 
 
-def postcards(con, uid):
-    """The last 50 you got."""
-    return [dict(r) for r in con.execute(f"{POSTCARD} WHERE m.to_user = :me AND m.gone = 0 AND m.user_id NOT IN ({','.join(map(str, apart_from(con, uid)))}) ORDER BY m.id DESC LIMIT 50", {"me": uid})]
+def postcards(con, uid, before=2**62):
+    """The ones you got, 50 at a time, the newest first."""
+    return [dict(r) for r in con.execute(f"{POSTCARD} WHERE m.to_user = :me AND m.gone = 0 AND m.id < :before AND m.user_id NOT IN ({','.join(map(str, apart_from(con, uid)))}) ORDER BY m.id DESC LIMIT 50", {"me": uid, "before": before})]
+
+
+def more_postcards(uid, before):
+    with closing(connect()) as con:
+        return postcards(con, uid, before)
 
 
 def throw_postcard(uid, card_id):
-    """One you got. Reported: gone for you, and kept until the report is settled."""
+    """One you got."""
     with closing(connect()) as con, con:
-        con.execute("BEGIN IMMEDIATE")
-        if not con.execute("SELECT 1 FROM postcards WHERE id = ? AND to_user = ? AND gone = 0", (card_id, uid)).fetchone():
+        if not con.execute("UPDATE postcards SET gone = 1 WHERE id = ? AND to_user = ? AND gone = 0", (card_id, uid)).rowcount:
             raise Bad(404, "No such postcard")
-        if con.execute("SELECT 1 FROM reports WHERE kind = 'postcard' AND thing = ?", (card_id,)).fetchone():
-            con.execute("UPDATE postcards SET gone = 1 WHERE id = ?", (card_id,))
-        else:
-            con.execute("DELETE FROM postcards WHERE id = ?", (card_id,))
 
 
 def in_common(con, uid, other):
@@ -1580,15 +1642,25 @@ def news(con, uid):
         SELECT 'hearts' AS what, max(l.added) AS created, l.poem_id, p.title, count(*) AS count FROM poems p JOIN poem_likes l ON l.poem_id = p.id
         WHERE p.user_id = ? GROUP BY p.id HAVING max(l.added) > datetime('now', '-30 days') ORDER BY 2 DESC LIMIT 21""", (uid,))]
     found += [dict(r) for r in con.execute(f"""
-        SELECT 'comment hearts' AS what, m.id AS comment, coalesce(m.answers, m.id) AS first, max(l.added) AS created, m.poem_id, m.art_id, substr(m.body, 1, 200) AS text, count(*) AS count
+        SELECT 'comment hearts' AS what, m.id AS comment, coalesce((SELECT t.id FROM comments t WHERE t.id = m.answers AND t.user_id NOT IN ({apart})
+                 AND {NOT_BLOCKED.replace("m.", "t.").replace(":viewer", ":me")}), m.id) AS first, max(l.added) AS created, m.poem_id, m.art_id, substr(m.body, 1, 200) AS text, count(*) AS count
         FROM comments m JOIN comment_hearts l ON l.comment_id = m.id LEFT JOIN poems p ON p.id = m.poem_id
         WHERE m.user_id = :me AND l.user_id NOT IN ({apart}) AND (p.id IS NULL OR p.public = 1 OR p.user_id = :me)
         GROUP BY m.id HAVING max(l.added) > datetime('now', '-30 days') ORDER BY 2 DESC LIMIT 21""", {"me": uid})]
     found += [dict(r) for r in con.execute(f"""
         SELECT s.kind || ' hearts' AS what, max(l.added) AS created, s.title, count(*) AS count FROM shelf s JOIN thing_hearts l ON l.thing_id = s.id
         WHERE s.user_id = ? AND l.user_id NOT IN ({apart}) GROUP BY s.id HAVING max(l.added) > datetime('now', '-30 days') ORDER BY 2 DESC LIMIT 21""", (uid,))]
+    found += [dict(r) for r in con.execute(f"""
+        SELECT 'collection hearts' AS what, max(l.added) AS created, c.id AS collection, c.name AS title, count(*) AS count FROM collections c JOIN collection_hearts l ON l.collection_id = c.id
+        WHERE c.user_id = ? AND l.user_id NOT IN ({apart}) GROUP BY c.id HAVING max(l.added) > datetime('now', '-30 days') ORDER BY 2 DESC LIMIT 21""", (uid,))]
     found += [{"what": "postcard", "postcard": c["id"], "text": c["body"], **{k: c[k] for k in ("created", "art_id", "username", "display_name", "avatar")}}
               for c in postcards(con, uid)[:21] if c["created"] > since]
+    who = f"JOIN users u ON u.id = c.%s JOIN profiles w ON w.user_id = u.id WHERE u.id NOT IN ({apart}) AND c.%s = :me"
+    found += [dict(r) for r in con.execute(f"""
+        SELECT 'challenge' AS what, c.created, u.username, w.display_name, w.avatar, NULL AS points, NULL AS yours, c.day FROM challenges c {who % ("user_id", "to_user")} AND c.day = date('now')
+        UNION ALL SELECT 'challenge answered', c.shown, u.username, w.display_name, w.avatar, g.score, m.score, c.day FROM challenges c JOIN games g ON g.user_id = c.to_user AND g.day = c.day
+          JOIN games m ON m.user_id = c.user_id AND m.day = c.day {who % ("to_user", "user_id")} AND c.shown > :since
+        ORDER BY 2 DESC LIMIT 21""", {"me": uid, "since": since})]
     found += [dict(r) for r in con.execute("""
         SELECT 'followers' AS what, max(added) AS created, count(*) AS count FROM follows WHERE followed = ?
         HAVING max(added) > datetime('now', '-30 days')""", (uid,))]
@@ -1667,6 +1739,20 @@ def work_of_day(day, choose):
         return row and row[0]
 
 
+def works_of_game(day, choose):
+    """Like work_of_day(), for the five of the game. choose(the works of the last 60 days)."""
+    with closing(connect()) as con, con:
+        row = con.execute("SELECT works FROM game_days WHERE day = ?", (day,)).fetchone()
+        if not row:
+            lately = {i for r in con.execute("SELECT works FROM game_days WHERE day < ? AND day >= date(?, '-60 days')", (day, day)) for i in json.loads(r["works"])}
+            chosen = choose(lately)
+            if not chosen:
+                return []
+            con.execute("INSERT OR IGNORE INTO game_days VALUES (?, ?)", (day, json.dumps(chosen)))
+            row = con.execute("SELECT works FROM game_days WHERE day = ?", (day,)).fetchone()
+        return json.loads(row["works"])
+
+
 def play(uid, day, guesses, score):
     """Your game of that day. The first one counts."""
     with closing(connect()) as con, con:
@@ -1681,6 +1767,71 @@ def played(uid, day):
             return None
         others, beaten = con.execute("SELECT count(*) - 1, coalesce(sum(score < ?), 0) FROM games WHERE day = ?", (row["score"], day)).fetchone()
         return {"guesses": json.loads(row["guesses"]), "score": row["score"], "others": others, "beaten": beaten}
+
+
+def days_played(uid, day):
+    """{row: how many days in a row you played, up to that day, best: your best score, games: how many}. Only for you."""
+    with closing(connect()) as con:
+        games = {r["day"]: r["score"] for r in con.execute("SELECT day, score FROM games WHERE user_id = ? AND day <= ?", (uid, day))}
+    row, at = 0, date.fromisoformat(day)
+    while str(at - timedelta(row)) in games:
+        row += 1
+    return {"row": row, "best": max(games.values(), default=0), "games": len(games)}
+
+
+def middle_guesses(uid, day):
+    """What the others said for each work of that day: the middle of their guesses, to the nearest 50 years. The middle is always someone's year:
+    never exact, never with fewer than five, nor with who you play against (you see their games: what's left would be one person's)."""
+    with closing(connect()) as con:
+        games = [json.loads(r["guesses"]) for r in con.execute(f"""
+            SELECT guesses FROM games WHERE day = :day AND user_id <> :me AND user_id NOT IN ({",".join(map(str, apart_from(con, uid)))})
+            AND user_id NOT IN (SELECT user_id FROM challenges WHERE to_user = :me AND day = :day UNION SELECT to_user FROM challenges WHERE user_id = :me AND day = :day)
+            LIMIT 5000""", {"day": day, "me": uid})]
+    return [round(median_low(years) / 50) * 50 for years in zip(*games)] if len(games) >= 5 else None
+
+
+def challenge(uid, username, day):
+    """Ask someone to play your game of that day. They see your guesses once they've played."""
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT id FROM users WHERE username = ?", (str(username or "").strip().removeprefix("@"),)).fetchone()
+        if not row:
+            raise Bad(404, "No such user")
+        if row["id"] == uid:
+            raise Bad(400, "Challenge someone else")
+        keep_apart(con, uid, row["id"])
+        if not con.execute("SELECT 1 FROM games WHERE user_id = ? AND day = ?", (uid, day)).fetchone():
+            raise Bad(400, "Play first")
+        between = (uid, row["id"], row["id"], uid, day)
+        if con.execute("SELECT 1 FROM challenges WHERE ((user_id = ? AND to_user = ?) OR (user_id = ? AND to_user = ?)) AND day = ?", between).fetchone():
+            raise Bad(409, "You two already play against each other today")
+        if con.execute("SELECT count(*) FROM challenges WHERE user_id = ? AND day = ?", (uid, day)).fetchone()[0] >= 5:
+            raise Bad(429, "Five challenges a day: try again tomorrow")
+        con.execute("INSERT INTO challenges (user_id, to_user, day) VALUES (?, ?, ?)", (uid, row["id"], day))
+
+
+def show_game(uid, username, day):
+    """Let who challenged you see your game too: nobody sees it before you say so."""
+    with closing(connect()) as con, con:
+        done = con.execute("""UPDATE challenges SET shown = coalesce(shown, CURRENT_TIMESTAMP) WHERE to_user = :me AND day = :day
+                              AND user_id = (SELECT id FROM users WHERE username = :name) AND EXISTS (SELECT 1 FROM games WHERE user_id = :me AND day = :day)""",
+                           {"me": uid, "day": day, "name": str(username or "")}).rowcount
+        if not done:
+            raise Bad(404, "No such challenge")
+
+
+def rivals(uid, day):
+    """Who you play against that day: [{username, display_name, asked: they challenged you, shown: you let them see your game, game: theirs or None}].
+    Theirs is there once you have played, and for someone you challenged, once they let you see it."""
+    with closing(connect()) as con:
+        return [{"username": r["username"], "display_name": r["display_name"], "asked": bool(r["asked"]), "shown": bool(r["shown"]),
+                 "game": {"guesses": json.loads(r["guesses"]), "score": r["score"]} if r["guesses"] and r["mine"] and (r["asked"] or r["shown"]) else None}
+                for r in con.execute(f"""
+                    SELECT u.username, p.display_name, c.to_user = :me AS asked, c.shown, g.guesses, g.score, EXISTS (SELECT 1 FROM games WHERE user_id = :me AND day = :day) AS mine
+                    FROM challenges c JOIN users u ON u.id = CASE c.to_user WHEN :me THEN c.user_id ELSE c.to_user END JOIN profiles p ON p.user_id = u.id
+                    LEFT JOIN games g ON g.user_id = u.id AND g.day = c.day
+                    WHERE c.day = :day AND (c.to_user = :me OR c.user_id = :me) AND u.id NOT IN ({",".join(map(str, apart_from(con, uid)))})
+                    ORDER BY c.created, u.id""", {"me": uid, "day": day})]
 
 
 def first_answer(art_id, day):
@@ -1779,7 +1930,6 @@ def settle(kind, thing, remove, owner=None):
                 else:
                     con.execute(f"DELETE FROM {table} WHERE id = ?", (thing,))
             con.execute("DELETE FROM reports WHERE kind = ? AND thing = ? AND owner = ?", (kind, thing, owner))
-            con.execute("DELETE FROM postcards WHERE gone = 1 AND id NOT IN (SELECT thing FROM reports WHERE kind = 'postcard')")
         for f in files:
             remove_file(f)
     audit("admin_removed" if remove else "admin_kept", None, "console", kind=kind, thing=thing)
@@ -1853,6 +2003,21 @@ def spots(viewer, art_id, limit=200):
             WHERE m.art_id = ? AND m.spot IS NOT NULL AND m.user_id NOT IN ({apart}) AND coalesce(t.user_id, 0) NOT IN ({apart}) ORDER BY m.id DESC LIMIT ?""", (art_id, limit))]
 
 
+def detail_of_the_day(viewer, day):
+    """One of the last 500 spots people pointed at before today: the same one until midnight, except for who blocked its writer. None: there's none."""
+    with closing(connect()) as con:
+        apart = ",".join(map(str, apart_from(con, viewer)))
+        found = con.execute(f"""
+            SELECT m.id AS comment, coalesce(m.answers, m.id) AS first, m.art_id, m.spot, substr(m.body, 1, 200) AS text, m.user_id, t.user_id AS above, p.display_name
+            FROM (SELECT * FROM comments WHERE spot IS NOT NULL AND created < ? ORDER BY id DESC LIMIT 500) m
+            JOIN profiles p ON p.user_id = m.user_id LEFT JOIN comments t ON t.id = m.answers
+            WHERE m.user_id NOT IN ({apart}) AND coalesce(t.user_id, 0) NOT IN ({apart})""", (day,)).fetchall()
+    if not found:
+        return None
+    one = min(found, key=lambda r: hashlib.sha256(f"detail {day} {r['comment']}".encode()).digest())
+    return {**{key: one[key] for key in ("comment", "first", "art_id", "text", "display_name")}, "spot": [int(n) for n in one["spot"].split(",")]}
+
+
 def woken(viewer, art_id):
     """Who answered a work first, and with what: the oldest public thing still there. None: nobody, or nobody you see."""
     with closing(connect()) as con:
@@ -1861,7 +2026,8 @@ def woken(viewer, art_id):
             SELECT m.*, u.username, p.display_name FROM (
               SELECT CASE kind WHEN 'story' THEN kind ELSE 'poem' END AS what, id, user_id, created, id AS first FROM poems WHERE public = 1 AND art_id = :id
               UNION ALL SELECT kind, id, user_id, created, id FROM shelf WHERE public = 1 AND art_id = :id
-              UNION ALL SELECT 'comment', id, user_id, created, coalesce(answers, id) FROM comments WHERE art_id = :id) m
+              UNION ALL SELECT 'comment', c.id, c.user_id, c.created, coalesce(c.answers, c.id) FROM comments c LEFT JOIN comments t ON t.id = c.answers
+                        WHERE c.art_id = :id AND coalesce(t.user_id, 0) NOT IN ({apart})) m
             JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = m.user_id
             WHERE m.user_id NOT IN ({apart}) ORDER BY m.created, m.what, m.id LIMIT 1""", {"id": art_id}).fetchone()
         return {key: row[key] for key in ("what", "id", "first", "created", "username", "display_name")} if row else None
@@ -1891,11 +2057,17 @@ def name_people(con, uid, comment, body):
     con.executemany("INSERT OR IGNORE INTO mentions (comment_id, user_id) VALUES (?, ?)", [(comment, who) for who in sorted(meant)])
 
 
+def spot_text(spot):
+    """[x, y] from the page, in thousandths of the picture, as it's kept: "x,y". None stays None."""
+    if spot is not None and not (isinstance(spot, list) and len(spot) == 2 and all(type(n) is int and 0 <= n <= 1000 for n in spot)):
+        raise Bad(400, "That spot isn’t on the picture")
+    return spot and "%d,%d" % tuple(spot)
+
+
 def add_comment(uid, body, poem_id=None, art_id=None, spot=None, answers=None):
     """answers = the comment it answers. An answer to an answer goes under the same one."""
     body = text(body, "Comment", 1, 1000)
-    if spot is not None and not (art_id and isinstance(spot, list) and len(spot) == 2 and all(type(n) is int and 0 <= n <= 1000 for n in spot)):
-        raise Bad(400, "That spot isn’t on the picture")
+    spot = spot_text(spot if art_id or spot is None else [])
     replied = None
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")  # like create_collection. And the poem can't go private in between
@@ -1917,7 +2089,7 @@ def add_comment(uid, body, poem_id=None, art_id=None, spot=None, answers=None):
         comment = con.execute("SELECT max(coalesce((SELECT max(id) FROM comments), 0), coalesce((SELECT id FROM last_comment), 0)) + 1").fetchone()[0]
         con.execute("INSERT OR REPLACE INTO last_comment VALUES (1, ?)", (comment,))
         con.execute("INSERT INTO comments (id, user_id, poem_id, art_id, body, spot, answers, replied) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                    (comment, uid, poem_id, art_id, body, spot and "%d,%d" % tuple(spot), answers, replied))
+                    (comment, uid, poem_id, art_id, body, spot, answers, replied))
         name_people(con, uid, comment, body)
         return comment
 
@@ -2383,6 +2555,7 @@ def collection(cid, viewer):
         out = dict(c)
         people = [dict(r) for r in con.execute("""SELECT u.username, p.display_name, p.avatar, m.joined FROM members m JOIN users u ON u.id = m.user_id
                                                   JOIN profiles p ON p.user_id = u.id WHERE m.collection_id = ? ORDER BY m.rowid""", (cid,))]
+        out["likes"], out["liked"] = con.execute("SELECT count(*), coalesce(max(user_id = ?), 0) FROM collection_hearts WHERE collection_id = ?", (viewer, cid)).fetchone()
         out["shared"] = {None: "", 0: "invited", 1: "joined"}[shared]
         out["with"] = sum(m["joined"] for m in people)  # everyone sees how many, only those in it see who
         inside = c["user_id"] == viewer or shared
@@ -2396,10 +2569,12 @@ def collection(cid, viewer):
             ORDER BY s.id""", {"cid": cid, "owner": c["user_id"], "inside": bool(inside)})}
         saved_by = dict(con.execute("""SELECT i.art_id, u.username FROM collection_items i JOIN users u ON u.id = i.by_user
                                        WHERE i.collection_id = ?""", (cid,)).fetchall()) if inside else {}
+        words = dict(con.execute(f"""SELECT art_id, words FROM collection_items WHERE collection_id = ? AND words <> ''
+                                     AND coalesce(by_user, 0) NOT IN ({','.join(map(str, apart_from(con, viewer)))})""", (cid,)).fetchall())
         pics = {r["id"]: dict(r) for r in con.execute(
             "SELECT id, filename, title FROM pics WHERE collection_id = ?", (cid,))}
         # one list in the owner's order: {"type": "art", "art_id", "position"} or {"type": "pic", ...picture}
-        out["items"] = [{"type": "art", "art_id": key, "position": place, "by": saved_by.get(key)} if kind == "art"
+        out["items"] = [{"type": "art", "art_id": key, "position": place, "by": saved_by.get(key), "words": words.get(key, "")} if kind == "art"
                         else {"type": "pic", **pics[key], "position": place}
                         for kind, key, place, *_ in ordered(con, cid)]
     out["mine"] = out.pop("user_id") == viewer
@@ -2429,6 +2604,19 @@ def add_art(uid, cid, art_id, position=None, by=None):
             theirs = row["id"] if row else uid
         con.execute("INSERT OR IGNORE INTO collection_items (collection_id, art_id, position, by_user) VALUES (?, ?, ?, ?)",
                     (cid, art_id, position, theirs if theirs != owner else None))
+
+
+def set_words(uid, cid, art_id, words):
+    """A few words under a work of a collection, by who saved it. The owner can empty someone else's."""
+    words = text(words or "", "A few words", 0, 200)
+    with closing(connect()) as con, con:
+        owner = owner_to_fill(con, uid, cid)
+        row = con.execute("SELECT coalesce(by_user, ?) AS who FROM collection_items WHERE collection_id = ? AND art_id = ?", (owner, cid, art_id)).fetchone()
+        if not row:
+            raise Bad(404, "No such work in it")
+        if row["who"] != uid and (words or owner != uid):
+            raise Bad(403, "Only who saved it writes under it")
+        con.execute("UPDATE collection_items SET words = ? WHERE collection_id = ? AND art_id = ?", (words, cid, art_id))
 
 
 def reorder(uid, cid, order):

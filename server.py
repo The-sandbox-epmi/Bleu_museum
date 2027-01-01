@@ -864,9 +864,11 @@ def theme_of_the_week(today=None):
 def todays_works(day):
     """The five works of "Guess the year", the same for everyone: highlights made in a few years, between 1400 and 1950."""
     with closing(connect()) as con:
-        years = {r["id"]: [r["y0"], r["y1"]] for r in con.execute("""SELECT id, y0, y1 FROM art WHERE highlight = 1 AND y1 BETWEEN y0 AND y0 + 5 AND y0 >= 1400 AND y1 <= 1950
-                                                                     AND id NOT IN (SELECT id FROM images WHERE coalesce(small, '') = '')""")}
-    chosen = sorted(years, key=lambda i: hashlib.sha256(f"guess {day} {i}".encode()).digest())[:5]
+        years = {r["id"]: [r["y0"], r["y1"]] for r in con.execute("""SELECT id, y0, y1 FROM art WHERE highlight = 1 AND y1 BETWEEN y0 AND y0 + 5 AND y0 >= 1400 AND y1 <= 1950""")}
+        bare = {r["id"] for r in con.execute("SELECT id FROM images WHERE coalesce(small, '') = ''")}
+    # not one from the last 60 days, unless there's nothing else
+    choose = lambda lately: sorted(years.keys() - bare, key=lambda i: (i in lately, hashlib.sha256(f"guess {day} {i}".encode()).digest()))[:5]
+    chosen = [i for i in users_db.works_of_game(day, choose) if i in years]  # no picture since this morning: still these five
     return [{**w, "years": years[w["id"]]} for w in arts(chosen)]
 
 
@@ -886,7 +888,19 @@ def guess_game(uid, f=None):
         if not isinstance(guesses, list) or len(guesses) != len(works) or not all(type(g) is int and 1400 <= g <= 1950 for g in guesses):
             raise users_db.Bad(400, "Five years, from 1400 to 1950")
         users_db.play(uid, day, guesses, sum(points(g, w["years"]) for g, w in zip(guesses, works)))
-    return {"day": day, "works": works, "played": users_db.played(uid, day) if uid else None}
+    out = {"day": day, "works": works, "played": users_db.played(uid, day) if uid else None, "rivals": users_db.rivals(uid, day) if uid else []}
+    if out["played"]:
+        out.update(days=users_db.days_played(uid, day), middles=users_db.middle_guesses(uid, day))
+    return out
+
+
+def challenge(uid, f, what):
+    """Ask someone to play your game of today, or show yours to who asked you. Returns who you play against."""
+    day = time.strftime("%Y-%m-%d", time.gmtime())
+    if f.get("day") != day:
+        raise users_db.Bad(409, "A new day began, with five other works")
+    (users_db.challenge if what == "challenge" else users_db.show_game)(uid, f.get("to"), day)
+    return {"rivals": users_db.rivals(uid, day)}
 
 
 def awake(uid):
@@ -906,7 +920,9 @@ def year_of(uid, year, zone=timezone.utc):
     for key in ("department", "artist"):
         best = Counter(name for r in rows for name in set((r[key] or "").split("|")) if name and not NOBODY.search(name)).most_common(1)
         out[key] = best[0][0] if best and best[0][1] > 1 else None  # once is no habit
-    return {**out, "top": arts(out["top"])}
+    found = {w["id"]: w for w in arts([stop["art_id"] for stop in out["walk"]])}
+    walk = [{**stop, "work": found[stop["art_id"]]} for stop in out["walk"] if stop["art_id"] in found]
+    return {**out, "top": arts(out["top"]), "walk": walk}
 
 
 exporting, exporting_lock = set(), threading.Lock()  # who is downloading their data now
@@ -1307,6 +1323,8 @@ class Handler(BaseHTTPRequestHandler):
                 if is_feed(p) or plain(param(p, "q")).strip() in (plain(theme["en"]), plain(theme["fr"])):
                     found["theme"] = theme
             if is_feed(p) and param(p, "sort") in ("", "best") and not num(p, "offset"):
+                if (detail := users_db.detail_of_the_day(uid, time.strftime("%Y-%m-%d", time.gmtime()))) and (work := arts([detail["art_id"]])):
+                    found["detail"] = {**detail, "work": work[0]}
                 if day := never_answered():  # once at the top is enough
                     found["day"] = day
                     found["items"] = [w for w in found["items"] if w["id"] != day["id"]]
@@ -1378,6 +1396,8 @@ class Handler(BaseHTTPRequestHandler):
             return users_db.poems_about([int(m[1])], 20, param(parse_qs(u.query), "kind"), uid, before=num(parse_qs(u.query), "before")).get(int(m[1]), {"poems": [], "count": 0})
         if m := re.fullmatch(r"/api/work/(\d{1,9})/spots", u.path):  # where people point
             return users_db.spots(uid, int(m[1]))
+        if m := re.fullmatch(r"/api/work/(\d{1,9})/collections", u.path):
+            return users_db.hung_in(uid, int(m[1]))
         if m := re.fullmatch(r"/api/work/(\d{1,9})/shelf", u.path):
             work = arts([int(m[1])])
             return users_db.things_about(int(m[1]), work[0]["makers"] if work else [], uid)
@@ -1391,6 +1411,10 @@ class Handler(BaseHTTPRequestHandler):
             if not uid:
                 raise users_db.Bad(401, "Log in first")
             return with_art([users_db.postcard(uid, int(m[1]))])[0]
+        if u.path == "/api/postcards":
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            return users_db.more_postcards(uid, num(parse_qs(u.query), "before"))
         if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
             return with_art([users_db.poem(int(m[1]), uid)])[0]
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
@@ -1577,9 +1601,11 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True}
         if u.path == "/api/postcards":
             f = form()
-            return {"id": users_db.send_postcard(uid, f.get("to"), art_id_of(f), f.get("text"))}
+            return {"id": users_db.send_postcard(uid, f.get("to"), art_id_of(f), f.get("text"), f.get("spot"))}
         if u.path == "/api/guess":
             return guess_game(uid, form())
+        if m := re.fullmatch(r"/api/guess/(challenge|show)", u.path):
+            return challenge(uid, form(), m[1])
         if u.path == "/api/seen":
             users_db.seen(uid, form().get("what"))
             return {"ok": True}
@@ -1651,6 +1677,8 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
             if m := re.fullmatch(r"/api/shelf/(\d{1,9})/(like|unlike)", u.path):
                 return {"likes": users_db.like_thing(uid, int(m[1]), m[2] == "like")}
+            if m := re.fullmatch(r"/api/collections/(\d{1,9})/(like|unlike)", u.path):
+                return {"likes": users_db.like_collection(uid, int(m[1]), m[2] == "like")}
             if m := re.fullmatch(r"/api/comments/(\d{1,9})/(like|unlike)", u.path):
                 return {"likes": users_db.like_comment(uid, int(m[1]), m[2] == "like")}
             if m := re.fullmatch(r"/api/comments/(\d{1,9})/edit", u.path):
@@ -1670,7 +1698,7 @@ class Handler(BaseHTTPRequestHandler):
                     return {"ok": True}
                 fields = poem_form(form(), public=False)
                 return waking(fields[3], lambda: users_db.edit_poem(uid, int(m[1]), *fields))
-            if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|order|invite|join|leave)", u.path):
+            if m := re.fullmatch(r"/api/collections/(\d{1,9})/(delete|edit|pics|art|unart|words|order|invite|join|leave)", u.path):
                 cid, action = int(m[1]), m[2]
                 if action == "delete":
                     users_db.delete_collection(uid, cid)
@@ -1695,6 +1723,11 @@ class Handler(BaseHTTPRequestHandler):
                     art_id = art_id_of(f)
                     if action == "art":
                         users_db.add_art(uid, cid, art_id, f.get("position"), f.get("by"))
+                        if f.get("words"):  # Undo: your words come back too, not someone else's
+                            with suppress(users_db.Bad):
+                                users_db.set_words(uid, cid, art_id, f["words"])
+                    elif action == "words":
+                        users_db.set_words(uid, cid, art_id, f.get("words"))
                     else:
                         users_db.remove_art(uid, cid, art_id)
                 return {"ok": True}

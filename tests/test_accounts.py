@@ -2194,7 +2194,7 @@ class LongTalks(TinyMuseum, Base):
         second = self.say(self.bob, "Two", first)
         self.say(self.carol, "Three", second)
         self.assertEqual(self.told(self.bob), [("Three", True, False, first)])
-        self.assertEqual(self.told(self.alice), [("Two", True, False, first), ("Three", False, False, first)])
+        self.assertCountEqual(self.told(self.alice), [("Two", True, False, first), ("Three", False, False, first)])  # in the order of their seconds
         self.assertEqual([c["to"] for c in users_db.comments(None, art_id=1)["comments"][0]["answers"]], [None, "bob"])
 
     def test_an_answer_to_someone_who_blocked_you(self):
@@ -2206,6 +2206,9 @@ class LongTalks(TinyMuseum, Base):
             seen = users_db.comments(self.alice, art_id=1)
             self.assertEqual([(c["body"], c["alone"]) for c in seen["comments"]], [("Mine", True)])
             self.assertEqual((seen["count"], seen["total"]), (1, 1))
+            users_db.like_comment(self.carol, mine, True)
+            with contextlib.closing(users_db.connect()) as con:
+                self.assertEqual([n["first"] for n in users_db.news(con, self.alice) if n["what"] == "comment hearts"], [mine])
             self.assertEqual(self.told(self.alice), [])  # she can't read what it's under
             self.assertRefused(403, self.say, self.alice, "Again", mine)
             self.assertEqual(len(users_db.comments(self.carol, art_id=1)["comments"][0]["answers"]), 2)
@@ -2262,6 +2265,37 @@ class InFrontOfThePicture(TinyMuseum, Base):
         users_db.block(self.carol, "bob", True)
         self.assertEqual(seen(self.carol), [])  # nor the answer to him
 
+    def test_a_detail_a_day(self):
+        today, tomorrow = (str(datetime.datetime.now(datetime.timezone.utc).date() + datetime.timedelta(n)) for n in (0, 1))
+        first = users_db.add_comment(self.bob, "Here", art_id=2, spot=[100, 200])
+        self.assertIsNone(users_db.detail_of_the_day(None, today))  # the one of today doesn't change because someone spoke
+        detail = users_db.detail_of_the_day(None, tomorrow)
+        self.assertEqual((detail["comment"], detail["spot"], detail["text"], detail["display_name"]), (first, [100, 200], "Here", "bob"))
+        self.assertNotIn("user_id", detail)
+        users_db.block(self.carol, "bob", True)
+        self.assertIsNone(users_db.detail_of_the_day(self.carol, tomorrow))
+        with contextlib.closing(users_db.connect()) as con, con:
+            con.execute("UPDATE comments SET created = '2026-01-01 10:00:00'")
+        wall = lambda q="": FakeRequest("/").get(server.urlparse("/api/search?" + q), None).get("detail")
+        self.assertEqual((wall()["work"]["id"], wall("q=work"), wall("offset=1")), (2, None, None))
+
+    def test_a_postcard_of_a_detail(self):
+        users_db.send_postcard(self.alice, "bob", 1, "This hand", [10, 990])
+        card = users_db.send_postcard(self.alice, "bob", 1, "All of it")
+        self.assertEqual([users_db.postcard(self.bob, n)["spot"] for n in (card - 1, card)], [[10, 990], None])
+        for wrong in ([1], [1, 1001], "1,5", {}, [True, 1]):
+            self.assertRefused(400, users_db.send_postcard, self.alice, "bob", 1, "x", wrong)
+
+    def test_walk_through_your_year(self):
+        for what, made, day in (("poems", users_db.add_poem(self.alice, "Hush", "my line\nmore", False, 1), "2025-03-02"), ("comments", users_db.add_comment(self.alice, "Ah", art_id=2), "2025-03-01"),
+                                ("comments", users_db.add_comment(self.alice, "Oh", art_id=2), "2025-07-31")):
+            with contextlib.closing(users_db.connect()) as con, con:
+                con.execute(f"UPDATE {what} SET created = ? WHERE id = ?", (day + " 22:30:00", made))
+        users_db.add_poem(self.alice, "About nothing", "x")
+        walk = lambda *zone: [(s["month"], s["work"]["id"], s["text"]) for s in server.year_of(self.alice, 2025, *zone)["walk"]]
+        self.assertEqual(walk(), [(3, 1, "my line"), (7, 2, "Oh")])
+        self.assertEqual(walk(PARIS), [(3, 1, "my line"), (8, 2, "Oh")])  # already August there
+
     def test_who_woke_it(self):
         who = lambda viewer=None: (by := users_db.woken(viewer, 1)) and (by["what"], by["id"], by["username"])
         self.assertIsNone(who())
@@ -2272,9 +2306,74 @@ class InFrontOfThePicture(TinyMuseum, Base):
         self.assertEqual((who()[0], who()[2]), ("story", "bob"))  # not the private one before
         users_db.block(self.alice, "bob", True)
         self.assertEqual((who(self.alice)[0], who(self.alice)[2]), ("comment", "carol"))
+        talk = users_db.add_comment(self.bob, "First", art_id=2)
+        users_db.add_comment(self.carol, "Second", art_id=2, answers=talk)
+        self.assertIsNone(users_db.woken(self.alice, 2))  # an answer to someone you don't see: it couldn't be opened
+        users_db.delete_comment(self.bob, talk)
         get = lambda n, more="": FakeRequest("/").get(server.urlparse(f"/api/work/{n}/comments?{more}"), None)
         self.assertEqual((get(1, "last=3")["woken"]["username"], get(2, "last=3")["woken"]), ("bob", None))
         self.assertNotIn("woken", get(1))
+
+
+class Exhibitions(Base):
+    def setUp(self):
+        super().setUp()
+        self.carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        self.cid = users_db.create_collection(self.alice, "Water", "")
+        users_db.add_art(self.alice, self.cid, 1)
+        users_db.invite(self.alice, self.cid, "bob")
+        users_db.join(self.bob, self.cid)
+        users_db.add_art(self.bob, self.cid, 2)
+
+    def words(self, viewer=None):
+        return {i["art_id"]: i["words"] for i in users_db.collection(self.cid, viewer)["items"]}
+
+    def test_words_on_the_wall(self):
+        users_db.set_words(self.alice, self.cid, 1, " The cold ")
+        users_db.set_words(self.bob, self.cid, 2, "My sea")
+        self.assertEqual(self.words(), {1: "The cold", 2: "My sea"})
+        self.assertRefused(403, users_db.set_words, self.alice, self.cid, 2, "Not mine")
+        self.assertRefused(403, users_db.set_words, self.bob, self.cid, 1, "")
+        self.assertRefused(404, users_db.set_words, self.carol, self.cid, 1, "x")
+        self.assertRefused(404, users_db.set_words, self.alice, self.cid, 9, "x")
+        self.assertRefused(400, users_db.set_words, self.alice, self.cid, 1, "x" * 201)
+        users_db.block(self.carol, "bob", True)
+        self.assertEqual(self.words(self.carol)[2], "")
+        self.assertEqual(users_db.export_data(self.bob)["works_you_saved_there"][0]["words"], "My sea")
+        users_db.set_words(self.alice, self.cid, 2, "")  # the owner takes them off
+        self.assertEqual(self.words()[2], "")
+        users_db.set_words(self.bob, self.cid, 2, "Again")
+        users_db.delete_account(self.bob, "bobpassword1")
+        self.assertEqual(self.words(), {1: "The cold", 2: ""})  # the work stays, not as if she had said it
+
+    def test_hearts_for_a_collection(self):
+        self.assertEqual(users_db.like_collection(self.carol, self.cid, True), 1)
+        self.assertRefused(400, users_db.like_collection, self.alice, self.cid, True)
+        seen = users_db.collection(self.cid, self.carol)
+        self.assertEqual((seen["likes"], seen["liked"]), (1, 1))
+        with contextlib.closing(users_db.connect()) as con:
+            told = [n for n in users_db.news(con, self.alice) if n["what"] == "collection hearts"]
+        self.assertEqual([(n["title"], n["count"], n["collection"]) for n in told], [("Water", 1, self.cid)])
+        self.assertNotIn("username", told[0])
+        users_db.update_collection(self.alice, self.cid, "Water", "", False)
+        self.assertRefused(404, users_db.like_collection, self.carol, self.cid, False)
+        self.assertEqual(users_db.like_collection(self.bob, self.cid, True), 2)  # he is in it
+        users_db.update_collection(self.alice, self.cid, "Water", "", True)
+        users_db.block(self.alice, "carol", True)
+        self.assertRefused(403, users_db.like_collection, self.carol, self.cid, True)
+
+    def test_hung_in(self):
+        users_db.set_words(self.alice, self.cid, 1, "The cold")
+        other = users_db.create_collection(self.bob, "Snow", "")
+        users_db.add_art(self.bob, other, 1)
+        secret = users_db.create_collection(self.bob, "Secret", "", False)
+        users_db.add_art(self.bob, secret, 1)
+        names = lambda viewer=None: [(c["name"], c["words"]) for c in users_db.hung_in(viewer, 1)]
+        self.assertEqual(names(), [("Water", "The cold"), ("Snow", "")])
+        users_db.like_collection(self.carol, other, True)
+        self.assertEqual(names(), [("Snow", ""), ("Water", "The cold")])
+        users_db.block(self.carol, "bob", True)
+        self.assertEqual(names(self.carol), [("Water", "The cold")])
 
 
 class TwoPeople(TinyMuseum, Base):
@@ -2295,8 +2394,8 @@ class TwoPeople(TinyMuseum, Base):
         card = users_db.send_postcard(self.alice, "@BOB", 1, " For you ")
         self.assertEqual((self.cards(self.bob), self.cards(self.alice), self.cards(self.carol)), (["For you"], [], []))
         self.assertEqual([(n["what"], n["postcard"], n["text"]) for n in self.news(self.bob)], [("postcard", card, "For you")])
-        self.assertEqual([users_db.postcard(who, card)["mine"] for who in (self.alice, self.bob)], [1, 0])
-        for call in ((users_db.postcard, self.carol, card), (users_db.throw_postcard, self.carol, card), (users_db.throw_postcard, self.alice, card),
+        self.assertEqual(users_db.postcard(self.bob, card)["body"], "For you")
+        for call in ((users_db.postcard, self.alice, card), (users_db.postcard, self.carol, card), (users_db.throw_postcard, self.carol, card), (users_db.throw_postcard, self.alice, card),
                      (users_db.report, self.carol, "postcard", card, "rude"), (users_db.send_postcard, self.alice, "nobody", 1, "x")):
             self.assertRefused(404, *call)
         self.assertRefused(400, users_db.send_postcard, self.alice, "alice", 1, "x")
@@ -2312,7 +2411,10 @@ class TwoPeople(TinyMuseum, Base):
         self.assertRefused(404, users_db.postcard, self.bob, card)
         self.assertEqual([(r["kind"], r["by"], r["words"]) for r in users_db.reports()], [("postcard", "alice", "For you")])  # still there to be read
         users_db.settle("postcard", card, False)
-        self.assertRefused(404, users_db.postcard, self.alice, card)
+        for c in users_db.more_postcards(self.bob, 2**31):
+            users_db.throw_postcard(self.bob, c["id"])
+        self.assertRefused(429, users_db.send_postcard, self.alice, "bob", 2, "A fourth")  # thrown away or not
+        self.assertEqual(len(users_db.export_data(self.alice)["postcards_you_sent"]), 3)  # nor is she told
         users_db.block(self.bob, "alice", True)
         self.assertEqual((self.cards(self.bob), self.news(self.bob)), ([], []))
         self.assertRefused(403, users_db.send_postcard, self.alice, "bob", 1, "x")
@@ -2362,6 +2464,67 @@ class ThisWeek(TinyMuseum, Base):
             self.assertRefused(400, play, self.alice, wrong)
         self.assertRefused(409, play, self.alice, right, "2020-01-01")
         self.assertEqual(users_db.export_data(self.bob)["games"][0]["score"], 495)
+        with contextlib.closing(server.connect()) as con, con:
+            con.execute("INSERT OR REPLACE INTO images (id, small) SELECT id, '' FROM art")
+        self.assertEqual(server.guess_game(self.bob)["works"], game["works"])  # the Met has no picture any more: the same five until tomorrow
+
+    def test_beat_me(self):
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        seen = lambda uid: [(r["username"], r["asked"], r["shown"], r["game"] and r["game"]["score"]) for r in users_db.rivals(uid, today)]
+        news = lambda uid: [(n["what"], n["username"], n["points"], n["yours"]) for n in self.news_of(uid) if n["what"].startswith("challenge")]
+        self.assertRefused(400, users_db.challenge, self.alice, "bob", today)  # not before you played
+        users_db.play(self.alice, today, [1500] * 5, 300)
+        for status, name in ((404, "nobody"), (400, "alice")):
+            self.assertRefused(status, users_db.challenge, self.alice, name, today)
+        users_db.challenge(self.alice, "@bob", today)
+        self.assertEqual(seen(self.bob), [("alice", True, False, None)])  # nothing before he played
+        self.assertEqual(news(self.bob), [("challenge", "alice", None, None)])
+        self.assertRefused(404, users_db.show_game, self.bob, "alice", today)
+        users_db.play(self.bob, today, [1600] * 5, 250)
+        self.assertEqual(seen(self.bob), [("alice", True, False, 300)])
+        self.assertEqual((seen(self.alice), news(self.alice)), ([("bob", False, False, None)], []))  # he didn't say yes
+        self.assertRefused(409, users_db.challenge, self.bob, "alice", today)
+        users_db.show_game(self.bob, "alice", today)
+        self.assertEqual(seen(self.alice), [("bob", False, True, 250)])
+        self.assertEqual(news(self.alice), [("challenge answered", "bob", 250, 300)])
+        self.assertRefused(404, users_db.show_game, self.alice, "bob", today)
+        self.assertEqual(users_db.export_data(self.bob)["people_who_challenged_you"][0]["username"], "alice")
+        users_db.block(self.bob, "alice", True)
+        self.assertEqual((seen(self.alice), seen(self.bob), news(self.alice), news(self.bob)), ([], [], [], []))
+        self.assertRefused(403, users_db.challenge, self.alice, "bob", today)
+
+    def news_of(self, uid):
+        with contextlib.closing(users_db.connect()) as con:
+            return users_db.news(con, uid)
+
+    def test_days_in_a_row_and_the_middle(self):
+        for day in ("2026-02-25", "2026-02-27", "2026-02-28", "2026-03-01"):
+            users_db.play(self.alice, day, [1500] * 5, 400 if day == "2026-02-25" else 100)
+        row = lambda day: users_db.days_played(self.alice, day)
+        self.assertEqual((row("2026-03-01"), row("2026-02-25")["row"], row("2026-03-02")["row"]), ({"row": 3, "best": 400, "games": 4}, 1, 0))
+        users_db.play(self.bob, "2026-03-01", [1600, 1400, 1700, 1700, 1700], 1)
+        carol = users_db.user_of(users_db.signup("carol", "carolpassword"))
+        users_db.play(carol, "2026-03-01", [1610, 1900, 1700, 1700, 1700], 1)
+        users_db.play(users_db.user_of(users_db.signup("dave", "davepassword1")), "2026-03-01", [1950, 1410, 1700, 1700, 1700], 1)
+        users_db.play(users_db.user_of(users_db.signup("erin", "erinpassword1")), "2026-03-01", [1660, 1410, 1700, 1700, 1700], 1)
+        middle = lambda: users_db.middle_guesses(self.alice, "2026-03-01")
+        self.assertIsNone(middle())  # four: you could tell who
+        frank = users_db.user_of(users_db.signup("frank", "frankpassword"))
+        users_db.play(frank, "2026-03-01", [1630, 1410, 1700, 1700, 1700], 1)
+        self.assertEqual(middle(), [1650, 1400, 1700, 1700, 1700])  # 1630, but not exactly
+        users_db.challenge(self.alice, "bob", "2026-03-01")
+        self.assertIsNone(middle())  # not with who you play against
+        users_db.play(users_db.user_of(users_db.signup("gina", "ginapassword1")), "2026-03-01", [1630] * 5, 1)
+        self.assertEqual(middle()[0], 1650)
+        users_db.block(self.alice, "frank", True)
+        self.assertIsNone(middle())
+
+    def test_no_work_twice_in_two_months(self):
+        self.build(*({"Object ID": n, "Title": f"Work {n}", "Is Highlight": "True", "Object Date": "1800", "Object Begin Date": "1800", "Object End Date": "1800"} for n in range(1, 311)))
+        days = [(datetime.date(2027, 1, 1) + datetime.timedelta(n)).isoformat() for n in range(63)]
+        works = [w["id"] for day in days[:61] for w in server.todays_works(day)]
+        self.assertEqual((len(works), len(set(works))), (305, 305))
+        self.assertEqual(len(server.todays_works(days[61])), 5)
 
     def test_the_theme_changes_on_monday(self):
         week = [server.theme_of_the_week(datetime.date(2027, 1, d)) for d in (4, 10, 11)]

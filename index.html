@@ -106,11 +106,13 @@
 
   <!-- 2. GRID: app.js fills it with art -->
   <div id="count" role="status"></div>
+  <button id="see-detail" class="quiet" hidden></button>  <!-- a detail a day -->
   <nav id="today" aria-label="Today" hidden>
     <button id="see-guess" class="quiet">Guess the year</button>
     <button id="see-theme" class="quiet"></button>
     <button id="see-awake" class="quiet">See the museum wake up</button>
   </nav>
+  <p id="theme-line" hidden></p>  <!-- the theme of the week, above its works -->
   <section id="people" aria-label="People" hidden></section>  <!-- a search for someone's name -->
   <p id="no-pictures" role="status"></p>
   <main id="grid" tabindex="-1"></main>
@@ -177,6 +179,7 @@
         <button id="woken" class="quiet" hidden></button>  <!-- who answered this masterpiece first -->
         <section id="work-poems" aria-label="Poems about it" hidden></section>
         <section id="work-shelf" aria-label="Music and books" hidden></section>
+        <section id="work-collections" aria-label="Hung in" hidden></section>
         <section id="work-comments" aria-label="Comments" hidden></section>
         <!-- folded: the art and what you can do with it come first. This browser remembers it open -->
         <details id="work-details">

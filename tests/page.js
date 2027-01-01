@@ -1124,19 +1124,34 @@ async function play() {
     const talk = () => $('work-comments');
     await until('the comments', () => !talk().hidden && talk().querySelector('form'));
     const url = `/api/work/${location.hash.split('/')[1]}/comments`;
-    for (const x of [200, 500, 800]) await post(url, { body: `Spot ${x} ${visit}`, spot: [x, 500] });
+    // three at one place are one light with its number, then come apart
+    await firstPicture();
+    const same = ['a', 'b', 'c'].map(word => ({ at: [500, 500], label: word, press: () => {} }));
+    resetZoom();
+    showLights([...same, { at: [900, 100], label: 'far', press: () => {} }], true);
+    const seen = () => [...document.querySelectorAll('#stage .light:not([hidden])')];
+    check('one light for three', seen().length === 2 && seen().some(light => light.textContent === '3'));
+    seen().find(light => light.textContent === '3').click();
+    check('the keyboard starts on one you see', !$('spot').nextElementSibling.hidden);
+    check('apart', seen().length === 4 && seen().every(light => !light.textContent));
+    startSlideshow();
+    check('no dark picture in the slideshow', !$('stage').classList.contains('dark') && !seen().length);
+    stopSlideshow();
+    const y = innerWidth > 1000 ? 200 : 800;  // the other visit points here too
+    for (const x of [200, 500, 800]) await post(url, { body: `Spot ${x} ${visit}`, spot: [x, y] });
     await showWorkComments(shown()[current]);
     talk().querySelector('.see-spots').click();
     await until('a light each', () => document.querySelectorAll('#stage .light').length >= 3);
     const lights = [...document.querySelectorAll('#stage .light')];
     check('the keyboard is on the first', document.activeElement === lights[0]);
     lights.find(light => light.title.endsWith('Spot 800 ' + visit)).click();
-    await until('its words', () => document.activeElement.closest('li')?.querySelector('p').textContent === 'Spot 800 ' + visit && String(spot) === '800,500');
+    await until('its words', () => document.activeElement.closest('li')?.querySelector('p').textContent === 'Spot 800 ' + visit && String(spot) === '800,' + y);
     check('the lights are out', !document.querySelector('#stage .light') && !$('stage').classList.contains('dark'));
     const row = document.activeElement.closest('li');
     row.querySelector('.answer').click();
     row.querySelector('.small .point:not([hidden])').click();
     await until('the ring to place', () => document.activeElement === $('spot') && spotMoved);
+    check('the spot above stays', document.querySelectorAll('#stage .light.ring').length === 1);
     moveSpot(300, 500);
     $('spot').click();
     check('back to the words', document.activeElement === row.querySelector('.small textarea'));
@@ -1147,9 +1162,38 @@ async function play() {
     check('the ring is gone', $('spot').hidden);
     mine().querySelector('.see-spot').click();
     await until('two rings', () => String(spot) === '300,500' && document.querySelectorAll('#stage .light.ring').length === 1);
+    // the button follows
+    await until('the button counts', () => +talk().querySelector('.see-spots').label.match(/\d+/)[0] >= 4);
     await until('both in sight', () => [$('spot'), document.querySelector('#stage .light')].every(ring => { const [a, b] = [ring, $('stage')].map(part => part.getBoundingClientRect()); return a.left >= b.left - 1 && a.right <= b.right + 1; }));
     closeViewer();
     await until('closed after the spots', () => !$('viewer').open && document.title === 'Bleu Museum' && location.hash === '');
+  }
+
+  // a postcard you began waits for you
+  {
+    await showSending(1);
+    const words = () => $('account-body').querySelector('textarea');
+    const frame = $('account-body').querySelector('button.window');
+    frame.click();  // like Enter: the middle
+    frame.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    check('a detail, moved to the right', frame.querySelector('img').style.transform.startsWith('translate(-115%, -100%)'));
+    words().value = 'Wait for me';
+    words().dispatchEvent(new Event('input'));
+    $('account-close').click();
+    await until('a way back to it', () => document.querySelector('.toast button')?.textContent === 'Go back');
+    await until('closed with a postcard begun', () => !$('account').open && location.hash === '' && document.title === 'Bleu Museum');
+    await showSending(1, 'someone');
+    check('not for someone else', words().value === '');
+    await showSending(1);
+    check('your words are there', words().value === 'Wait for me' && halfSaid.get('#send/1').spot.join() === '550,500');
+    words().value = '';
+    words().dispatchEvent(new Event('input'));
+    $('account-close').click();
+    await until('closed, nothing begun', () => !$('account').open && location.hash === '' && document.title === 'Bleu Museum');
+    for (const [lang, lines] of Object.entries(FIVE_SYLLABLES)) {
+      const counts = lines.map(line => versesCount(line, lang === 'fr' ? 'fr-FR' : 'en-GB'));
+      check(`five syllables (${lang}): ${counts}`, counts.every(count => String(count).split('–').includes('5')));
+    }
   }
 
   // a postcard to someone, whose name comes as you type
@@ -1166,10 +1210,12 @@ async function play() {
     words.value = 'For you';
     form.requestSubmit();
     await until('sent', () => document.querySelector('.toast')?.textContent === 'Your postcard is on its way');
+    check('nothing waits any more', !halfSaid.has('#send/1'));
     await until('back at the wall', () => !$('account').open && location.hash === '' && document.title === 'Bleu Museum');
   }
 
-  // guess the year: five works, or what there is
+  // guess the year: five works, or what there is. Not the game of the person before
+  keep('guess', { day: new Date().toISOString().slice(0, 10), by: 'someone else', guesses: [1500] });
   $('see-guess').click();
   await until('a work to guess', () => location.hash === '#guess' && $('account-body').querySelector('.guess'));
   const game = await getJSON('/api/guess');
@@ -1183,6 +1229,14 @@ async function play() {
     $('account-body').querySelector('.guess .main').click();
   }
   await until('the score', () => $('account-body').querySelector('.score')?.textContent === `${90 * game.works.length} / 500`);
+  if (game.works.length) {
+    await until('a way to challenge', () => [...$('account-body').querySelectorAll('.guess .poem-tools button')].some(button => button.textContent === 'Challenge someone' && !button.hidden));
+    [...$('account-body').querySelectorAll('.guess .poem-tools button')].find(button => button.textContent === 'Challenge someone').click();
+    const dare = $('account-body').querySelector('.guess form');
+    dare.querySelector('input').value = visit;
+    dare.requestSubmit();
+    await until('you wait for their game', () => [...$('account-body').querySelectorAll('.guess .card div.fact')].some(row => row.textContent.includes('You see their game when')));
+  }
   if (game.works.length) await until('kept', async () => (await getJSON('/api/guess')).played?.score === 90 * game.works.length);
   $('account-close').click();
   await until('closed after the game', () => !$('account').open && location.hash === '');
@@ -1202,6 +1256,20 @@ async function play() {
   await fetch('/api/logout', { method: 'POST' });
   await post('/api/login', { username: visit, password: 'another pass phrase' });
   await refreshMe();
+  // challenged: you play, see theirs, then show yours
+  if (game.works.length) {
+    await showGuess();
+    check('who asked', $('account-body').querySelector('.guess').textContent.includes(fan + ' challenged you'));
+    await post('/api/guess', { day: game.day, guesses: game.works.map(({ years }) => years[0]) });
+    await showGuess();
+    const row = () => $('account-body').querySelector('.guess div.fact');
+    await until('their score', () => row()?.textContent.includes('less than you'));
+    check('their guesses', $('account-body').querySelector('.guess .said').textContent.includes(`${fan} said ${game.works[0].years[0] - 20}`));
+    row().querySelector('button').click();
+    await until('yours is shown', () => !row().querySelector('button') && document.querySelector('.toast')?.textContent === fan + ' can see your game');
+    $('account-close').click();
+    await until('closed after the challenge', () => !$('account').open && location.hash === '');
+  }
   const pond = (await post('/api/poems', { title: 'Pond', body: 'An old pond\nA frog\nSplash', kind: 'haiku', public: true })).id;
   await showPoem(pond);
   [...$('account-body').querySelectorAll('.poem-tools button')].find(button => button.textContent === 'Hang it').click();
@@ -1249,6 +1317,15 @@ async function play() {
   await until('they are in', () => !$('account-body').querySelector('.invitation') && me.collections.some(({ id }) => id === both));
   await post(`/api/collections/${both}/art`, { art_id: 7 });
   await showCollection(both);
+  {
+    const box = $('account-body').querySelector('textarea.caption');
+    box.value = 'For you two';
+    box.dispatchEvent(new Event('change'));
+    await until('their words are kept', async () => (await getJSON('/api/collections/' + both)).items.some(({ words }) => words === 'For you two'));
+    const heart = $('account-body').querySelector('.collection-actions .like');
+    heart.click();
+    await until('a heart for it', () => heart.ariaPressed === 'true' && heart.textContent === '1');
+  }
   check('what they saved says so', $('account-body').querySelector('.saved-by')?.textContent === 'saved by @' + fan && $('account-body').querySelector('.mini-tools .danger'));
   window.confirm = () => true;
   $('account-body').querySelector('.profile-foot .danger').click();

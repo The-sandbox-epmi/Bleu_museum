@@ -3101,6 +3101,7 @@ main:has(~ #now-playing) {
   justify-content: center;
 }
 
+.year .poem-tools button,
 .hung .poem-tools button {
   display: inline-flex;
   align-items: center;
@@ -3114,7 +3115,7 @@ main:has(~ #now-playing) {
 .hung .hung-picture {
   display: block;
   width: 100%;
-  min-height: 12rem;
+  height: min(60vh, 92vw);  /* the same for each work: "Another one" stays under your finger */
   padding: 0;
   background: none;
 }
@@ -3125,13 +3126,20 @@ main:has(~ #now-playing) {
 
 .hung .hung-picture img {
   max-width: 100%;
-  max-height: 70vh;
+  max-height: 100%;
   border-radius: 2px;
   box-shadow: 0 6px 20px #1d1d1f26;
 }
 
 .hung .hung-picture img:not([src]) {
   visibility: hidden;
+}
+
+.hung figcaption > .soft {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .hung figcaption {
@@ -3366,6 +3374,22 @@ main:has(~ #now-playing) {
 
 #stage.dark #big-image {
   filter: brightness(.55);
+}
+
+/* several at one place: their number */
+.light:not(:empty) {
+  color: #1d1d1f;
+  font-weight: 600;
+  font-size: .9375rem;
+}
+
+.light:not(:empty)::before {
+  inset: 6px;
+  z-index: -1;
+}
+
+#stage.pointing .light {
+  pointer-events: none;  /* you're placing yours */
 }
 
 .slideshow .light,
@@ -3659,6 +3683,27 @@ section:not(:has(details.poem, .poem-form, .draft)) .no-poems + .adds {
   height: 100%;
   object-fit: cover;
   transition: transform .3s var(--ease);
+}
+
+.recent-work.from {
+  height: auto;
+  border-radius: 0;
+  background: none;
+}
+
+.recent-work.from img {
+  height: 96px;
+  border-radius: 10px;
+}
+
+.recent-work.from span {
+  display: block;
+  padding-top: 4px;
+  overflow: hidden;
+  color: var(--text);
+  font-size: .8125rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .recent-work:hover img {
@@ -4436,6 +4481,19 @@ details.poem {
   background: #ffffff40;
 }
 
+/* its heart: like its neighbors, full once it's yours */
+.collection-actions .like[aria-pressed] {
+  flex: none;
+  gap: 8px;
+  padding-inline: 16px;
+  color: #fff;
+  background: #ffffff26;
+}
+
+.collection-actions .like span:empty {
+  display: none;
+}
+
 /* your own picture: its caption box, quiet until you use it */
 .mini .caption {
   width: 100%;
@@ -4450,6 +4508,43 @@ details.poem {
 .mini .caption:hover,
 .mini .caption:focus {
   background: var(--card);
+}
+
+/* a few words under a work, by who hung it there */
+.mini textarea.caption, .wall-words {
+  margin: 6px 0 0;
+  font: 400 .9375rem/1.4 var(--serif);
+  font-size: 1.0625rem;
+  font-style: italic;
+  overflow-wrap: anywhere;
+}
+
+.mini textarea.caption {
+  min-height: 44px;
+  border: 0;
+  box-shadow: inset 0 0 0 .5px var(--hair);
+  field-sizing: content;
+  resize: none;
+}
+
+#work-collections h3 {
+  margin: 0 0 4px;
+  font-size: .9375rem;
+}
+
+#work-collections button {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 0;
+  text-align: start;
+}
+
+#work-collections .said {
+  color: var(--text);
+  font: italic 400 1.0625rem/1.4 var(--serif);
+  overflow-wrap: anywhere;
 }
 
 /* drop pictures: a dashed card that lights up when a file is over it */
@@ -4583,6 +4678,66 @@ body:has(#now-playing) .toast {
 }
 
 /* above the wall: what there is to do today */
+/* the detail of the day: a round piece of a picture, and what someone said */
+#see-detail:not([hidden]) {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  width: fit-content;
+  max-width: calc(100% - 32px);
+  margin: 12px auto 4px;
+  padding: 0;
+  text-align: start;
+}
+
+#see-detail > span:last-child {
+  display: grid;
+  min-width: 0;
+}
+
+#see-detail b {
+  color: var(--title);
+  font: 600 1.375rem/1.25 var(--serif);
+  overflow-wrap: anywhere;
+}
+
+#see-detail .soft {
+  overflow-wrap: anywhere;
+  font-size: .8125rem;
+}
+
+.piece {
+  flex: none;
+  width: 88px;
+  height: 88px;
+  overflow: hidden;
+  background: var(--plate);
+  border-radius: 50%;
+}
+
+.piece img {
+  display: block;
+  max-width: none;
+}
+
+.piece img:not([src]) {
+  visibility: hidden;
+}
+
+#theme-line:not([hidden]) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0 12px;
+  margin: 8px 16px 16px;
+}
+
+#theme-line b {
+  color: var(--title);
+  font: 600 1.75rem/1.2 var(--serif);
+}
+
 #today:not([hidden]) {
   display: flex;
   flex-wrap: wrap;
@@ -4600,15 +4755,45 @@ body:has(#now-playing) .toast {
   text-align: center;
 }
 
-.postcard img {
+.postcard .front {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: min(40vh, 400px);
+}
+
+.postcard .window {
+  display: block;
   max-width: 100%;
-  max-height: min(40vh, 400px);
-  min-height: 120px;
-  padding: 10px;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
   background: #fff;
+  border: 10px solid #fff;
   border-radius: 4px;
-  object-fit: contain;
   box-shadow: 0 0 0 .5px var(--hair), 0 12px 32px -12px #1d1d1f59;
+}
+
+.postcard button.window {
+  cursor: zoom-in;
+}
+
+.postcard .window:has(img:not([src])) {
+  visibility: hidden;
+}
+
+.postcard img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(min(40vh, 400px) - 20px);
+  transform-origin: 0 0;
+  transition: transform .8s var(--ease);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .postcard img {
+    transition: none;
+  }
 }
 
 .postcard figcaption {
@@ -4618,6 +4803,7 @@ body:has(#now-playing) .toast {
 
 .thing-links > .like {
   flex: none;
+  min-width: 44px;
   color: var(--text-soft);
 }
 
@@ -4673,6 +4859,26 @@ body:has(#now-playing) .toast {
 .guess .main, .guess .poem-tools button {
   flex: none;
   padding-inline: 22px;
+}
+
+.guess .poem-tools {
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+}
+
+.guess .streak {
+  color: var(--title);
+  font-size: 1rem;
+}
+
+.guess form {
+  width: min(100%, 26rem);
+  text-align: start;
+}
+
+.guess .card .said:empty {
+  display: none;
 }
 
 .guess .told {
@@ -4888,7 +5094,7 @@ body:has(#now-playing) .toast {
   #account-home, #account::after,
   header, #skip, #message, #zoom-buttons, #work-actions, #work-details summary, #work-poems > button, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, #add-menu, .star, .player,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
-  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, .profile-foot, .comment-form, .comments .soft .quiet, .comments .soft button.like, .comments + .more, .turns button, .hung button.quiet, .people-card button, .people-card form, #now-playing, #today, .guess .poem-tools, .first-line, #account .back, .hint, #account-close {
+  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, .profile-foot, .comment-form, .comments .soft .quiet, .comments .soft button.like, .comments + .more, .turns button, .hung button.quiet, .people-card button, .people-card form, #now-playing, #today, #see-detail, .guess .poem-tools, .first-line, #account .back, .hint, #account-close {
     display: none !important;
   }
 

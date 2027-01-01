@@ -472,6 +472,37 @@ def artist_card(name):
     return {"name": name, "works": works, "cover": cover and cover[0]}
 
 
+def artist_room(name, uid):
+    """The page of an artist: their best known works, and what people here made of them."""
+    name = museum_spelling(name.replace("\0", " ").strip()[:500])  # the longest: 131 letters
+    match = (f"artist : {phrase(name)}",)
+    if not words_of(name) or NOBODY.match(name):
+        raise users_db.Bad(404, "No such artist")
+    with closing(connect()) as con:
+        ids = [r[0] for r in con.execute("SELECT rowid FROM fts WHERE fts MATCH ?", match)]
+        best = [r[0] for r in con.execute("""SELECT a.id FROM fts JOIN art a ON a.id = fts.rowid LEFT JOIN images i ON i.id = a.id WHERE fts MATCH ? AND coalesce(i.small, 'not asked') <> ''
+                                             ORDER BY a.highlight DESC, length(a.artist), a.id LIMIT 12""", match)]
+    if not ids:
+        raise users_db.Bad(404, "No such artist")
+    return {"name": name, "count": len(ids), "works": arts(best), **users_db.artist_here(name, ids, uid)}
+
+
+def elsewhere(art_id):
+    """Up to 4 masterpieces made in the same years, each in another room of the museum. Always the same ones for a work. [] when its date is vague."""
+    with closing(connect()) as con:
+        work = con.execute("SELECT y0, y1, department FROM art WHERE id = ?", (art_id,)).fetchone()
+        if not work or not work["y0"] or not work["y1"] or not 0 <= work["y1"] - work["y0"] <= 50:
+            return []
+        near = 10 if work["y0"] > 1400 else 50  # older dates are rounder
+        found = con.execute("""SELECT a.id, a.department FROM art a LEFT JOIN images i ON i.id = a.id
+                               WHERE a.highlight = 1 AND a.department <> ? AND a.y0 <> 0 AND a.y1 BETWEEN a.y0 AND a.y0 + 50 AND a.y0 <= ? AND a.y1 >= ?
+                               AND coalesce(i.small, 'not asked') <> ''""", (work["department"], work["y1"] + near, work["y0"] - near)).fetchall()
+    rooms = {}
+    for r in sorted(found, key=lambda r: hashlib.sha256(f"{art_id} {r['id']}".encode()).digest()):
+        rooms.setdefault(r["department"], r["id"])
+    return arts(list(rooms.values())[:4]) if len(rooms) > 1 else []
+
+
 def with_art(poems):
     """Each poem with the work it's about: {"id", "title"}, or None."""
     found = {w["id"]: {"id": w["id"], "title": w["title"]} for w in arts([p["art_id"] for p in poems if p["art_id"]])}
@@ -1396,6 +1427,10 @@ class Handler(BaseHTTPRequestHandler):
             return users_db.poems_about([int(m[1])], 20, param(parse_qs(u.query), "kind"), uid, before=num(parse_qs(u.query), "before")).get(int(m[1]), {"poems": [], "count": 0})
         if m := re.fullmatch(r"/api/work/(\d{1,9})/spots", u.path):  # where people point
             return users_db.spots(uid, int(m[1]))
+        if u.path == "/api/artist":
+            return artist_room(param(parse_qs(u.query), "name"), uid)
+        if m := re.fullmatch(r"/api/work/(\d{1,9})/elsewhere", u.path):
+            return elsewhere(int(m[1]))
         if m := re.fullmatch(r"/api/work/(\d{1,9})/collections", u.path):
             return users_db.hung_in(uid, int(m[1]))
         if m := re.fullmatch(r"/api/work/(\d{1,9})/shelf", u.path):
@@ -1411,6 +1446,10 @@ class Handler(BaseHTTPRequestHandler):
             if not uid:
                 raise users_db.Bad(401, "Log in first")
             return with_art([users_db.postcard(uid, int(m[1]))])[0]
+        if u.path == "/api/postcards/sent":
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            return with_art(users_db.sent_postcards(uid, num(parse_qs(u.query), "before")))
         if u.path == "/api/postcards":
             if not uid:
                 raise users_db.Bad(401, "Log in first")
@@ -1601,7 +1640,7 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True}
         if u.path == "/api/postcards":
             f = form()
-            return {"id": users_db.send_postcard(uid, f.get("to"), art_id_of(f), f.get("text"), f.get("spot"))}
+            return {"id": users_db.send_postcard(uid, f.get("to"), art_id_of(f), f.get("text"), f.get("spot"), f.get("hunt"), f.get("day"), zone_of(f.get("zone")))}
         if u.path == "/api/guess":
             return guess_game(uid, form())
         if m := re.fullmatch(r"/api/guess/(challenge|show)", u.path):
@@ -1672,8 +1711,8 @@ class Handler(BaseHTTPRequestHandler):
             if m := re.fullmatch(r"/api/turns/(\d{1,9})/delete", u.path):
                 users_db.delete_turn(uid, int(m[1]))
                 return {"ok": True}
-            if m := re.fullmatch(r"/api/postcards/(\d{1,9})/delete", u.path):
-                users_db.throw_postcard(uid, int(m[1]))
+            if m := re.fullmatch(r"/api/postcards/(\d{1,9})/(delete|found|back)", u.path):
+                {"delete": users_db.throw_postcard, "found": users_db.found_postcard, "back": users_db.take_back}[m[2]](uid, int(m[1]))
                 return {"ok": True}
             if m := re.fullmatch(r"/api/shelf/(\d{1,9})/(like|unlike)", u.path):
                 return {"likes": users_db.like_thing(uid, int(m[1]), m[2] == "like")}
@@ -1689,6 +1728,10 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(like|unlike)", u.path):
                 return {"likes": users_db.like_poem(uid, int(m[1]), m[2] == "like")}
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/(answer|for|line)", u.path):
+                {"answer": lambda f: users_db.answer_poem(uid, int(m[1]), f.get("poem")), "for": lambda f: users_db.dedicate(uid, int(m[1]), f.get("to")),
+                 "line": lambda f: users_db.love_line(uid, int(m[1]), f.get("line"))}[m[2]](form())
+                return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/(pin|unpin)", u.path):
                 users_db.pin_poem(uid, int(m[1]), m[2] == "pin")
                 return {"ok": True}
@@ -1722,8 +1765,8 @@ class Handler(BaseHTTPRequestHandler):
                     f = form()
                     art_id = art_id_of(f)
                     if action == "art":
-                        users_db.add_art(uid, cid, art_id, f.get("position"), f.get("by"))
-                        if f.get("words"):  # Undo: your words come back too, not someone else's
+                        same_person = users_db.add_art(uid, cid, art_id, f.get("position"), f.get("by"))
+                        if f.get("words") and same_person:  # Undo: your words come back too, not someone else's
                             with suppress(users_db.Bad):
                                 users_db.set_words(uid, cid, art_id, f["words"])
                     elif action == "words":

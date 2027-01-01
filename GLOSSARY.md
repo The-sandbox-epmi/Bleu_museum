@@ -98,6 +98,12 @@ The words of Bleu Museum: what each one means here, in French and English, and i
 | Postcard | Carte postale | A work and a few words, for one person. | table `postcards`, `send_postcard()`, `showPostcard()` |
 | You both love | Vos goûts en commun | Artists and works two people share, from what is public. | `in_common()`, `commonSection()` |
 | Words on the wall | Mots au mur | A few words under a work in a collection, by who saved it there. | `collection_items.words`, `set_words()`, `wordsUnder()` |
+| Find this | Trouvez ceci | A postcard whose detail you find before you read it. | `postcards.hunt`, `found_postcard()` |
+| Postcards you sent | Vos cartes envoyées | Also the ones on their way to a chosen day: those can be taken back. | `#sent`, `sent_postcards()`, `take_back()` |
+| The loved line | Le vers aimé | The line with the most hearts in a poem, one heart per person. | table `line_hearts`, `love_line()`, `lovedLines()` |
+| A poem for a poem | Un poème pour un poème | A poem that answers another one. | `poems.answers`, `answer_poem()`, `#reply/N` |
+| An artist's room | La salle d’un artiste | The page of an artist: works, poems, music and books. | `#artist/NAME`, `artist_room()`, `showArtist()` |
+| The hunt | La recherche du détail | Finding the detail of the day in the whole picture. | `#hunt`, `startHunt()` |
 | Hung in | Accrochée dans | The public collections a work is in. | `hung_in()`, `showHungIn()` |
 | Challenge | Défi | You ask someone to play your five works of today. They see your guesses after playing; you see theirs when they show them. | table `challenges`, `challenge()`, `show_game()`, `rivals()` |
 | Guess the year | Devinez l’année | Five works a day, played once. | table `games`, `guess_game()`, `showGuess()` |

@@ -1118,6 +1118,54 @@ async function play() {
   exportButton().click();
   await until('"Download my data" is a download', () => packed === '/api/export true');
   delete HTMLAnchorElement.prototype.click;
+  // an artist's room, from a work and back; and the detail of the day, to find
+  {
+    await openLinkedWork(1);
+    await until('its maker', () => $('work-maker').querySelector('button'));
+    $('work-maker').querySelector('button').click();
+    await until('their room', () => location.hash === '#artist/Utagawa%20Kuniyoshi' && $('account-body').querySelector('.artist-wall button'));
+    check('the same name', $('account-body').querySelector('.artist-room h2').textContent === 'Utagawa Kuniyoshi');
+    const { works } = await getJSON('/api/artist?name=Utagawa%20Kuniyoshi');
+    $('account-close').click();
+    await until('out of the room', () => !$('account').open);
+    if ($('viewer').open) closeViewer();
+    await until('the wall again', () => !$('viewer').open && !$('account').open);
+    showDetail({ art_id: works[0].id, work: works[0], spot: [300, 600], text: 'There', display_name: visit, comment: 0, first: 0 });
+    $('see-detail').click();
+    await until('the hunt', () => !$('hunt').hidden && document.activeElement === $('spot'));
+    moveSpot(500, 20);
+    check('the bar makes room', $('hunt').classList.contains('low'));
+    moveSpot(310, 590);
+    $('spot').click();
+    check('the keyboard is still there', document.activeElement === $('work-title'));
+    check('found', $('hunt').textContent.includes('You found it!') && String(spot) === '300,600');
+    closeViewer();
+    await until('the hunt is over', () => !$('viewer').open && location.hash === '');
+    $('see-detail').click();
+    await until('again', () => !$('hunt').hidden);
+    $('hunt').querySelector('button:last-child').click();
+    await until('shown', () => $('hunt').textContent.includes('Here it is'));
+    closeViewer();
+    await until('closed after the hunt', () => !$('viewer').open && document.title === 'Bleu Museum' && location.hash === '');
+    showDetail(null);
+  }
+  // from a work to others, Back one at a time, and out in one go
+  {
+    await showProfile(visit);
+    const under = location.hash;
+    leavePage();
+    await openLinkedWork(1);
+    await onToWork(2);
+    await onToWork(7);
+    check('the keyboard is at its name', document.activeElement === $('work-title') && location.hash === '#work/7');
+    history.back();
+    await until('the work before', () => location.hash === '#work/2' && shown()[current]?.id === 2);
+    await onToWork(7);
+    closeViewer();
+    await until('the page under them', () => !$('viewer').open && location.hash === under);
+    $('account').close();
+    await until('closed after the works', () => !$('account').open && location.hash === '');
+  }
   // three spots: all of them at once, then one, and an answer that points too
   {
     openWork(0);
@@ -1179,6 +1227,7 @@ async function play() {
     check('a detail, moved to the right', frame.querySelector('img').style.transform.startsWith('translate(-115%, -100%)'));
     words().value = 'Wait for me';
     words().dispatchEvent(new Event('input'));
+    check('still on the postcard', $('account').open && location.hash === '#send/1' && unsavedBox() === words());
     $('account-close').click();
     await until('a way back to it', () => document.querySelector('.toast button')?.textContent === 'Go back');
     await until('closed with a postcard begun', () => !$('account').open && location.hash === '' && document.title === 'Bleu Museum');
@@ -1212,6 +1261,19 @@ async function play() {
     await until('sent', () => document.querySelector('.toast')?.textContent === 'Your postcard is on its way');
     check('nothing waits any more', !halfSaid.has('#send/1'));
     await until('back at the wall', () => !$('account').open && location.hash === '' && document.title === 'Bleu Museum');
+    // one to find, and one for next week that you take back
+    await post('/api/postcards', { to: visit, art_id: 1, text: 'You found me', spot: [300, 600], hunt: true });
+    await post('/api/postcards', { to: visit, art_id: 1, text: 'Too soon', day: new Date(Date.now() + 7 * 86400e3).toISOString().slice(0, 10), zone: ZONE });
+    await showSent();
+    const list = () => [...$('account-body').querySelectorAll('.sent-cards article')];
+    check('the ones you sent', list().length === 3 && list()[0].textContent.includes('arrives on') && !list()[1].textContent.includes('arrives on'));
+    const ask = window.confirm;
+    window.confirm = () => true;
+    list()[0].querySelector('.danger').click();
+    await until('taken back', () => list().length === 2);
+    window.confirm = ask;
+    $('account').close();
+    await until('closed after the postcards', () => !$('account').open && location.hash === '');
   }
 
   // guess the year: five works, or what there is. Not the game of the person before
@@ -1295,10 +1357,45 @@ async function play() {
   $('account-body').querySelector('.turns textarea').value = 'Rings\nReeds';
   $('account-body').querySelector('.turns form').requestSubmit();
   await until('their lines are in the poem', () => $('account-body').querySelector('.turns .verses')?.textContent === 'Rings\nReeds' && !$('account-body').querySelector('.turns > button') && document.activeElement.matches('.turns .verses'));
+  // the line they love, and a poem that answers it
+  {
+    const tool = name => [...$('account-body').querySelectorAll('.poem-page button')].find(button => button.textContent === name);
+    await until('a line to love', () => tool('Love a line'));
+    tool('Love a line').click();
+    check('the first line has the keyboard', document.activeElement.matches('.verses .verse') && document.activeElement.textContent.startsWith('An old pond'));
+    document.activeElement.nextElementSibling.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await until('their heart is on it', () => $('account-body').querySelector('.loved-line p')?.textContent === '1 heart on the line “A frog”' && $('account-body').querySelector('.verse.loved').textContent === 'A frog\n');
+    check('back on the button', document.activeElement === tool('Your line') && !$('account-body').querySelector('.verse[role]'));
+    tool('Answer with a poem').click();
+    await until('the form', () => location.hash === '#reply/' + pond && $('account-body').querySelector('.poem-form'));
+    check('with the poem above', $('account-body').querySelector('.answered-poem').textContent.includes('An old pond'));
+    $('account-body').querySelector('.poem-form .field input').value = 'The frog’s side';
+    $('account-body').querySelector('.poem-form textarea').value = 'I only wanted a bath';
+    $('account-body').querySelector('.poem-form').requestSubmit();
+    await until('it says what it answers', () => $('account-body').querySelector('.poem-page h2')?.textContent === 'The frog’s side' && $('account-body').querySelector('.for-someone')?.textContent.includes('Pond'));
+    tool('For someone').click();
+    $('account-body').querySelector('.can-close input').value = visit;
+    $('account-body').querySelector('.can-close').requestSubmit();
+    await until('it is for the writer', () => [...$('account-body').querySelectorAll('.for-someone button')].some(button => button.textContent === 'Remove'));
+    $('account-body').querySelector('.for-someone button.danger').click();
+    await until('for nobody', () => $('account-body').querySelectorAll('.for-someone').length === 1 && tool('For someone'));
+    await showPoem(pond);
+    check('the haiku shows its answer', $('account-body').querySelector('.poem-replies .row')?.textContent.startsWith('The frog’s side'));
+  }
   // the writer asks them to fill a collection together
   await fetch('/api/logout', { method: 'POST' });
   await post('/api/login', { username: visit, password: 'another pass phrase' });
   await refreshMe();
+  {
+    const [card] = (await getJSON('/api/postcards')).filter(card => card.to_find);
+    check('not its words', card.body === '');
+    await showPostcard(card.id);
+    $('account-body').querySelector('.to-find').click();
+    await until('the hunt of the postcard', () => !$('hunt').hidden && document.activeElement === $('spot'));
+    moveSpot(300, 600);
+    $('spot').click();
+    await until('back to read it', () => !$('viewer').open && location.hash === '#postcard/' + card.id && $('account-body').querySelector('.written')?.textContent === 'You found me');
+  }
   await post('/api/collections', { name: 'Together', description: '', public: false });
   await refreshMe();
   const both = me.collections.find(({ name }) => name === 'Together').id;
@@ -1311,7 +1408,7 @@ async function play() {
   await post('/api/login', { username: fan, password: 'a long pass phrase' });
   await refreshMe();
   await showProfile(fan);
-  $('account-body').querySelector('.news-row').click();
+  [...$('account-body').querySelectorAll('.news-row')].find(row => row.textContent.includes('Together')).click();  // someone else's news may be above
   await until('the invitation', () => $('account-body').querySelector('.invitation button'));
   $('account-body').querySelector('.invitation button').click();
   await until('they are in', () => !$('account-body').querySelector('.invitation') && me.collections.some(({ id }) => id === both));

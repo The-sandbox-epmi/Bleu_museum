@@ -884,6 +884,7 @@ async function openWork(position, thumbnail) {
   showText(work);
   $('other-views').replaceChildren();
   mySpot = () => {};
+  endHunt();
   showSpot(null);
   $('big-image').classList.add('changing');  // the old picture fades back until the new one is ready
   $('detail-status').textContent = '';
@@ -957,8 +958,8 @@ function showText(work) {
   $('work-original').textContent = work.original || '';  // its title in its own language
   // several makers, or "French, Paris": a link each
   const names = work.makers?.length ? work.makers : makerOf(work).split(NEXT_PLACE).filter(Boolean);
-  const makers = work.isPicture ? [makerOf(work)] : names.map(name => searchLink(name));
-  const starred = me && !work.isPicture ? (work.makers || []).map(name => !/^(anonym|unknown|unidentified|various|artist unknown|unrecorded)/i.test(name) && starOf(name)) : [];  // NOBODY in explain.py
+  const makers = work.isPicture ? [makerOf(work)] : names.map(name => work.makers?.length && !NOBODY.test(name) ? artistLink(name) : searchLink(name));
+  const starred = me && !work.isPicture ? (work.makers || []).map(name => !NOBODY.test(name) && starOf(name)) : [];
   $('work-maker').replaceChildren();
   const date = dateText(work.date);
   for (const [i, part] of [...makers, date].filter(Boolean).entries()) {
@@ -982,6 +983,7 @@ function showText(work) {
   showWorkPoems(work);
   showWorkShelf(work);
   showHungIn(work);
+  showElsewhere(work);
   showWorkComments(work);
   $('met-link').href = 'https://www.metmuseum.org/art/collection/search/' + work.id;
 
@@ -1231,6 +1233,7 @@ function readWork() {
   readAloud($('listen'), [...text.data.matchAll(/\S.*?(?:(?!St|\b(?:ca|Dr)\.)[^\s.]{2}[.?!](?= )|$)/g)].map(({ 0: words, index }) => ({ text, index, words })));
 }
 $('viewer').addEventListener('close', () => {
+  endHunt();
   hush();
   stopTelling();
 });
@@ -1243,6 +1246,71 @@ const tidySize = (size = '') => size.replace(/\);\s*/g, ')\n')
   .replace(/\([\d.x× \u00a0]{1,30}(?:cm|mm|m|kg|g)\)/g, metric => metric.replaceAll(' ', '\u00a0'));
 
 // an artist or a subject: click it to see more of the same
+const NOBODY = /^(anonym|unknown|unidentified|various|artist unknown|unrecorded)/i;  // like in explain.py
+
+function artistLink(maker) {
+  const name = plainName(maker);
+  const link = make('button', 'quiet', maker);
+  link.title = t('See more: ') + maker;
+  link.onclick = () => $('viewer').open ? leaveViewer('#artist/' + encodeURIComponent(name)) : showArtist(name);
+  return link;
+}
+
+// An artist's room: what they made, and what people here made of it
+async function showArtist(name) {
+  const hash = '#artist/' + encodeURIComponent(name);
+  const room = await fetchPage('/api/artist?name=' + encodeURIComponent(name), hash, () => showArtist(name), [t('No such artist here'), t('The museum has no work of theirs it can show.')]);
+  if (!room) return;
+  const page = make('article', 'artist-room');
+  const title = make('h2', '', room.name);
+  title.dir = 'auto';
+  const tools = make('div', 'poem-tools');
+  const all = make('button', '', t('See all their works'));
+  all.onclick = () => searchFor(room.name);
+  tools.append(all, shareButton(location.origin + '/' + hash));
+  const wall = make('div', 'artist-wall');
+  wall.append(...room.works.map((work, i) => {
+    const card = make('button', 'quiet');
+    const image = make('img');
+    image.alt = '';
+    const shape = shapeOf(work);
+    if (shape) image.style.aspectRatio = 1 / shape;
+    getImages(work).then(({ small }) => small ? image.src = small : card.remove()).catch(() => {});
+    const words = make('b', '', work.title);
+    words.dir = 'auto';
+    card.append(image, words, make('span', 'soft', dateText(work.date)));
+    card.onclick = () => {
+      viewing = room.works;
+      openWork(i, image);
+    };
+    return card;
+  }));
+  const head = make('div', 'artist-head');
+  const loved = make('p', 'soft');
+  const say = () => { loved.textContent = room.loved ? t`${plural(room.loved, 'person')} here ${room.loved > 1 ? t('love') : t('loves')} them` : t('Nobody here has them in their favorites yet'); };
+  say();
+  head.append(title, ...(me && room.name.length <= 100 ? [starOf(room.name, on => {  // the server's limit
+    room.loved += on ? 1 : -1;
+    say();
+  })] : []));
+  page.append(head, loved, tools, wall);
+  if (room.poems.length) page.append(sectionOf(t('Written about their works'), cardWith(...room.poems.map(poem => {
+    const row = make('button', 'quiet row news-row');
+    const words = make('span', '', poem.title);
+    words.dir = 'auto';
+    words.append(make('span', 'soft', t`${kindName(poem)} by ${poem.display_name}`));
+    row.append(words);
+    row.onclick = () => showPoem(poem.id);
+    return row;
+  }))));
+  if (room.things.length) {
+    const list = make('ul', 'shelf');
+    list.append(...room.things.map(thing => thingRow(thing)));
+    page.append(sectionOf(t('Music and books'), list));
+  }
+  showPage(hash, room.name, page);
+}
+
 function searchLink(text, className = 'quiet') {
   const link = make('button', className, text);
   link.title = t('See more: ') + text;
@@ -1421,6 +1489,7 @@ async function closeViewer() {
 }
 
 async function showView(button, link) {
+  endHunt();
   showSpot(null);  // it's on the first picture
   if (!button.previousSibling) mySpot();
   for (const other of $('other-views').children) other.setAttribute('aria-current', String(other === button));
@@ -1500,6 +1569,7 @@ function startSlideshow() {
   if (speaking && !speaking.round) readOn();  // it was paused, and that button isn't in the slideshow
   if (isZoomed()) resetZoom();  // zoomed in, it would wait and never start
   showLights([]);
+  endHunt();
   nextSlideIn($('big-image').classList.contains('changing') ? SLOW_SLIDE : SLIDE_TIME);  // changing = still on its way
   $('play').ariaPressed = 'true';
   const here = shown()[current];
@@ -1710,7 +1780,7 @@ $('viewer').onclose = () => {
   if (saveCount !== savesBefore && !unsavedBox()) pageHash = '';
   if (location.hash.startsWith('#work/')) {
     // Back, not one more entry: else every work you opened leaves a Back press that does nothing
-    if (history.state?.inside && !stayHere) history.back();
+    if (history.state?.inside && !stayHere) history.go(-(history.state.steps || 1));
     else history.replaceState(null, '', location.pathname + location.search);
   }
   stayHere = false;
@@ -2179,14 +2249,19 @@ function route(back = false) {
   }
   const add = location.hash.match(/^#add\/(song|book|recording)\/(\d+)$/);
   if (add) return showAdding(add[1], Number(add[2]));
+  const reply = location.hash.match(/^#reply\/(\d+)$/);
+  if (reply) return showReplying(Number(reply[1]));
   const send = location.hash.match(/^#send\/(\d+)(?:\/(\w+))?$/);
   if (send) return showSending(Number(send[1]), send[2]);
+  const artist = location.hash.match(/^#artist\/(.+)$/);
+  if (artist) return showArtist(new URLSearchParams('name=' + artist[1].replaceAll('+', '%2B').replaceAll('&', '%26')).get('name'));  // decodes, and never throws
   const match = location.hash.match(/^#(user|collection|poem|hang|postcard)\/(\w+)$/);
   if (match?.[1] === 'user') showProfile(match[2]);
   else if (match?.[1] === 'collection') showCollection(Number(match[2]));
   else if (match?.[1] === 'poem') showPoem(Number(match[2]));
   else if (match?.[1] === 'postcard') showPostcard(Number(match[2]));
   else if (match?.[1] === 'hang') showHung(Number(match[2]));
+  else if (location.hash === '#sent') showSent();
   else if (location.hash === '#awake') showAwake();
   else if (location.hash === '#guess') showGuess();
   else if (/^#year\/20\d\d$/.test(location.hash)) showYear(Number(location.hash.slice(6)));
@@ -2549,7 +2624,7 @@ async function showProfile(username) {
 
   const parts = [head];
   if (profile.mine && profile.news.length) parts.push(newsSection(profile.news));
-  if (profile.postcards?.length) parts.push(postcardSection(profile.postcards));
+  if (profile.postcards?.length || profile.sent_some) parts.push(postcardSection(profile.postcards, profile.sent_some));
   if (profile.common.artists.length || profile.common.works.length) parts.push(commonSection(profile));
   const winter = [0, 11].includes(new Date().getMonth());  // when people look back
   if (profile.memories?.length || profile.mine && winter) parts.push(memorySection(profile, winter));
@@ -2891,6 +2966,9 @@ function newsSection(news) {
     const words = make('span', '', what === 'invite' ? t`${display_name} asks you to fill “${about}” together` : what === 'turn' ? item.yours ? t`${display_name} went on from your haiku “${about}”` : t`${display_name} also went on from “${about}”`
       : what === 'comment' && item.answered ? t`${display_name} answered you about “${about}”`
       : what === 'postcard' ? t`${display_name} sent you a postcard`
+      : what === 'poem for you' ? t`${display_name} wrote “${about}” for you`
+      : what === 'poem answer' ? t`${display_name} answered your poem with “${about}”`
+      : what === 'line hearts' ? t`${plural(count, 'heart')} on a line of “${about}”`
       : what === 'challenge' ? t`${display_name} challenged you: guess the year`
       : what === 'challenge answered' ? t`${display_name} got ${item.points}, and you ${item.yours}`
       : what === 'comment hearts' ? t`${plural(count, 'heart')} on your comment about “${about}”`
@@ -3296,7 +3374,7 @@ function artistTile({ name, works, cover }) {
     }).catch(() => {});  // the initial stays
   }
   tile.append(face, make('b', /[^\s-]{13}/.test(name) ? 'long-word' : '', name), make('span', 'soft', works ? plural(works, 'work') : t('Not in the museum')));
-  if (works) tile.onclick = () => searchFor(name);
+  if (works) tile.onclick = () => showArtist(name);
   return tile;
 }
 
@@ -3313,7 +3391,7 @@ async function setFavorite(name, on) {
 }
 
 // The star next to a maker's name in the viewer
-function starOf(maker) {
+function starOf(maker, done = () => {}) {
   const name = plainName(maker);
   const star = make('button', 'star');
   star.append(iconOf('star'));
@@ -3326,6 +3404,7 @@ function starOf(maker) {
     try {
       await setFavorite(name, on);
       star.ariaPressed = String(on);
+      done(on);
       toast(on ? t`“${short(name)}” is on your profile` : t`Removed “${short(name)}”`);
     } catch (problem) {
       toast(problem.message);
@@ -4245,6 +4324,44 @@ async function showWorkShelf(work) {
     };
     box.append(more);
   }
+  box.hidden = false;
+}
+
+// From a work to another one: Back returns to the first, and closing goes back to the page under them both
+async function onToWork(id) {
+  const { inside, steps = 1 } = history.state || {};
+  stopSlideshow();
+  hush();
+  history.pushState(inside ? { inside, steps: steps + 1 } : {}, '', '#work/' + id);
+  await openLinkedWork(id);
+  $('work-title').focus();
+}
+
+// What others made in the same years, in other rooms of the museum
+async function showElsewhere(work) {
+  const box = $('work-elsewhere');
+  box.hidden = true;
+  box.replaceChildren();
+  if (work.isPicture) return;
+  const found = await getJSON(`/api/work/${work.id}/elsewhere`).catch(() => []);
+  if (shown()[current] !== work || !found.length) return;
+  box.append(make('h3', '', t('At the same time, elsewhere')), ...found.map(other => {
+    const row = make('button', 'quiet');
+    const image = make('img');
+    image.alt = '';
+    getImages(other).then(({ small }) => {
+      if (small) return image.src = small;
+      row.remove();
+      if (!box.querySelector('button')) box.hidden = true;
+    }).catch(() => {});
+    const words = make('span');
+    const title = make('b', '', other.title);
+    title.dir = 'auto';
+    words.append(title, make('span', 'soft', [dateText(other.date), t(other.department)].filter(Boolean).join(' · ')));
+    row.append(image, words);
+    row.onclick = () => onToWork(other.id);
+    return row;
+  }));
   box.hidden = false;
 }
 
@@ -5267,16 +5384,22 @@ async function showSending(id, to = '') {
   Object.assign(who.input, { required: true, maxLength: 60, placeholder: t('A name') });
   const words = field(t('A few words'), 'textarea', began?.text);
   words.input.saved = '';
-  words.input.oninput = () => words.input.value.trim() || spot ? halfSaid.set(key, { by: me?.username || owner, text: words.input.value, to: who.input.value, spot }) : halfSaid.delete(key);
+  words.input.oninput = () => words.input.value.trim() || spot ? halfSaid.set(key, { by: me?.username || owner, text: words.input.value, to: who.input.value, spot, hunt: hunt.input.checked, day: arrives.input.value }) : halfSaid.delete(key);
   who.input.addEventListener('change', words.input.oninput);
   const owner = me.username;
   Object.assign(words.input, { required: true, maxLength: 200, rows: 3, dir: 'auto' });
   addRule(words, t('200 letters at most. Only the two of you can read it.'));
-  const form = makeForm('', [who, words], t('Send'), async () => {
-    await post('/api/postcards', { to: who.input.value, art_id: work.id, text: words.input.value, spot });
+  const hunt = publicField(Boolean(began?.hunt), t('They find the detail before they can read it'));
+  hunt.label.hidden = !spot;
+  const arrives = field(t('It arrives on (optional: now)'), 'date');
+  const dayFromNow = days => new Date(new Date().getFullYear(), new Date().getMonth(), new Date().getDate() + days, 12).toISOString().slice(0, 10);
+  Object.assign(arrives.input, { min: dayFromNow(1), max: dayFromNow(365), value: began?.day || '' });
+  for (const { input } of [hunt, arrives]) input.addEventListener('change', () => words.input.oninput());
+  const form = makeForm('', [who, words, hunt, arrives], t('Send'), async () => {
+    await post('/api/postcards', { to: who.input.value, art_id: work.id, text: words.input.value, spot, hunt: Boolean(spot) && hunt.input.checked, day: arrives.input.value, zone: ZONE });
     halfSaid.delete(key);
     leave();
-    toast(t('Your postcard is on its way'));
+    toast(arrives.input.value ? t('Your postcard will arrive that morning') : t('Your postcard is on its way'));
   });
   who.label.after(suggestNames(who.input, true));
   canClose(form, () => {
@@ -5285,6 +5408,7 @@ async function showSending(id, to = '') {
   });
   showPage(hash, t('A postcard'), make('h2', '', t('A postcard')), postcardOf(work, spot, at => {
     spot = at;
+    hunt.label.hidden = !spot;
     words.input.oninput();
   }), form);
   (to ? words : who).input.focus();
@@ -5361,6 +5485,7 @@ async function showPostcard(id) {
   const card = await fetchPage('/api/postcards/' + id, '#postcard/' + id, () => showPostcard(id), [t('This postcard isn’t here'), t('It was thrown away, or it isn’t for you.')]);
   if (!card) return;
   const back = make('button', 'quiet back', t('Your profile'));
+  back.prepend(iconOf('previous'));
   back.onclick = () => showProfile(me.username);
   const words = make('p', 'written', card.body);
   words.dir = 'auto';
@@ -5378,14 +5503,29 @@ async function showPostcard(id) {
   };
   tools.append(answer, out, reportButton('postcard', id, t`the postcard by ${card.display_name}`));
   const page = make('article', 'postcard-page');
-  page.append(...(card.art ? [postcardOf(card.art, card.spot)] : []), words, from, tools);
+  if (card.to_find) {
+    answer.remove();  // read it first
+    const find = make('button', 'to-find');
+    const read = async () => {
+      if (await postOrToast(`/api/postcards/${id}/found`)) showPostcard(id);
+    };
+    find.append(pieceOf({ id: card.art_id }, card.spot, () => find.remove()), make('b', '', t('Find this')), make('span', 'soft', t('Where is it in the picture? Then you can read the words.')));
+    find.onclick = async () => {
+      await openLinkedWork(card.art_id);
+      if (shown()[current]?.id === card.art_id) startHunt({ ...card, found: () => post(`/api/postcards/${id}/found`).then(() => { saveCount++; }, () => {}) }, find.querySelector('.piece').cloneNode(true));
+    };
+    const skip = make('button', 'quiet', t('Just read it'));
+    skip.onclick = read;
+    page.append(...(card.art ? [find] : []), from, skip, tools);
+  } else page.append(...(card.art ? [postcardOf(card.art, card.spot)] : []), words, from, tools);
   showPage('#postcard/' + id, t`A postcard from ${card.display_name}`, back, page);
 }
 
 // On your profile, only for you
-function postcardSection(cards) {
+function postcardSection(cards, sentSome) {
   const row = make('div', 'recent-row');
-  const miniOf = ({ id, art_id, display_name, body }) => {
+  const miniOf = ({ id, art_id, display_name, body, to_find }) => {
+    if (to_find) body = t('Find this');
     const open = make('button', 'recent-work from');
     open.title = body;
     open.setAttribute('aria-label', t`A postcard from ${display_name}` + ': ' + body);
@@ -5411,10 +5551,18 @@ function postcardSection(cards) {
     };
     row.append(more);
   };
-  add(cards, cards.at(-1).id);
-  const card = make('div', 'taste');
-  card.append(row);
-  return sectionOf(t('Postcards'), card);
+  const parts = [];
+  if (cards.length) {
+    add(cards, cards.at(-1).id);
+    parts.push(make('div', 'taste'));
+    parts[0].append(row);
+  }
+  if (sentSome) {
+    const sent = make('button', 'quiet', t('The ones you sent'));
+    sent.onclick = () => showSent();
+    parts.push(sent);
+  }
+  return sectionOf(t('Postcards'), ...parts);
 }
 
 // On someone's profile: what you both love
@@ -5428,39 +5576,156 @@ function commonSection({ common: { artists, works } }) {
   return section;
 }
 
+// The postcards you sent. Not what became of them: only the ones still on their way say so
+async function showSent() {
+  if (!me) await refreshMe().catch(() => {});
+  if (!me) return showLogin(() => showSent());
+  const cards = await fetchPage('/api/postcards/sent', '#sent', () => showSent());
+  if (!cards) return;
+  const back = make('button', 'quiet back', t('Your profile'));
+  back.prepend(iconOf('previous'));
+  back.onclick = () => showProfile(me.username);
+  const list = make('div', 'sent-cards');
+  const cardOf = card => {
+    const box = make('article');
+    const open = make('button', 'quiet');
+    open.title = card.art?.title || '';
+    open.setAttribute('aria-label', open.title);
+    const image = make('img');
+    image.alt = '';
+    getImages({ id: card.art_id }).then(({ small, large }) => small || large ? image.src = small || large : open.remove()).catch(() => open.remove());
+    open.append(image);
+    open.onclick = () => openLinkedWork(card.art_id);
+    const side = make('div');
+    const to = make('button', 'quiet', card.display_name);
+    to.onclick = () => showProfile(card.username);
+    const line = make('p', 'soft', t('To') + ' ');
+    const day = fromSqlite(card.created).toLocaleDateString(LOCALE, { day: 'numeric', month: 'long', year: 'numeric' });
+    line.append(to, ' · ', card.on_its_way ? t`arrives on ${day}` : day);
+    const words = make('p', 'said', card.body);
+    words.dir = 'auto';
+    side.append(line, words);
+    if (card.on_its_way) {
+      const stop = make('button', 'quiet danger', t('Take it back'));
+      stop.onclick = async () => {
+        if (!confirm(t('Take this postcard back? It will not arrive.'))) return;
+        if (!await postOrToast(`/api/postcards/${card.id}/back`)) return;
+        await showSent();
+        focusable('#account-body h2')?.focus({ preventScroll: true });
+      };
+      side.append(stop);
+    }
+    box.append(...(card.art ? [open] : []), side);
+    return box;
+  };
+  const add = found => {
+    list.append(...found.map(cardOf));
+    if (found.length < 50) return;
+    const more = make('button', 'quiet', t('Show more'));
+    more.onclick = async () => {
+      const older = await getJSON('/api/postcards/sent?before=' + found.at(-1).id).catch(() => null);
+      if (!older) return toast(SERVER_DOWN);
+      const first = list.children.length - 1;
+      more.remove();
+      add(older);
+      list.children[first]?.querySelector('button')?.focus();
+    };
+    list.append(more);
+  };
+  if (cards.length) add(cards);
+  else list.append(make('p', 'soft', t('None yet. Open a work, then Add…, Send as a postcard.')));
+  showPage('#sent', t('Postcards you sent'), back, make('h2', '', t('Postcards you sent')), list);
+}
+
 const PIECE = 88;  // pixels, as in style.css
 
-// A piece of a picture, very close, and what someone said about it. Press it: the work opens there, then you see all of it
-function showDetail(detail) {
-  const open = $('see-detail');
-  open.hidden = !detail;
-  if (!detail) return open.replaceChildren();
+// A round piece of a picture, three times bigger than what fills it, the spot in its middle
+function pieceOf(work, spot, noPicture) {
   const piece = make('span', 'piece');
   const image = make('img');
   image.alt = '';
-  const noPicture = () => { open.hidden = true; };  // nothing to look at
   image.onerror = noPicture;
-  image.onload = () => {  // three times bigger than what fills the circle, the spot in its middle
+  image.onload = () => {
     const { naturalWidth: width, naturalHeight: height } = image;
     const scale = 3 * PIECE / Math.min(width, height);
     image.style.width = width * scale + 'px';
     image.style.height = height * scale + 'px';
-    image.style.transform = `translate(${[width, height].map((side, n) => Math.min(Math.max(PIECE / 2 - detail.spot[n] / 1000 * side * scale, PIECE - side * scale), 0) + 'px')})`;
+    image.style.transform = `translate(${[width, height].map((side, n) => Math.min(Math.max(PIECE / 2 - spot[n] / 1000 * side * scale, PIECE - side * scale), 0) + 'px')})`;
   };
-  getImages(detail.work).then(({ small, large }) => small || large ? image.src = small || large : noPicture()).catch(noPicture);
+  getImages(work).then(({ small, large }) => small || large ? image.src = small || large : noPicture()).catch(noPicture);
   piece.append(image);
+  return piece;
+}
+
+// A piece of a picture, very close, and what someone said about it. Press it: where is it in the whole picture?
+function showDetail(detail) {
+  const open = $('see-detail');
+  open.hidden = !detail;
+  if (!detail) return open.replaceChildren();
+  const piece = pieceOf(detail.work, detail.spot, () => { open.hidden = true; });  // no picture: nothing to look at
   const words = make('span');
   words.append(make('span', 'soft', t('The detail of the day')), make('b', '', t`“${short(detail.text, 80)}”`), make('span', 'soft', detail.display_name));
   words.dir = 'auto';
   open.replaceChildren(piece, words);
   open.onclick = async () => {
-    await openTold(detail);
-    if (shown()[current]?.id !== detail.art_id) return;
+    await openLinkedWork(detail.art_id);
+    if (shown()[current]?.id === detail.art_id) startHunt(detail, piece.cloneNode(true));
+  };
+}
+
+// The hunt: put the ring where you think the piece is, press it, and see
+function startHunt(detail, piece) {
+  const bar = $('hunt');
+  const say = make('span', '', t('Where is it? Press it, then the ring'));
+  say.setAttribute('role', 'status');
+  const giveUp = make('button', '', t('Show me'));
+  const reveal = words => {
+    if (!artSize()[0]) {  // a slow picture: nothing to show yet
+      giveUp.disabled = true;
+      return $('big-image').addEventListener('load', () => bar.contains(say) && setTimeout(() => reveal(words)), { once: true });
+    }
+    hunting = null;
+    if (bar.contains(document.activeElement) || document.activeElement === $('spot')) $('work-title').focus({ preventScroll: true });  // what you were on goes away
+    say.textContent = words;
+    giveUp.remove();
     lookAt(detail.spot);
+    detail.found?.();
     const now = () => [zoom, moveX, moveY].join();
     const close = now();
-    setTimeout(() => $('viewer').open && shown()[current]?.id === detail.art_id && !spotMoved && isSpot(detail.spot) && now() === close && hideSpot(1600), 2600);  // not if you look around by yourself
+    setTimeout(() => {
+      if (!bar.contains(say)) return;  // you moved on
+      endHunt();
+      if (detail.found) return closeViewer();  // back to the postcard, to read it
+      if (isSpot(detail.spot) && !spotMoved && now() === close) hideSpot(1600);  // not if you look around by yourself
+    }, 3500);
+    if (detail.found) return;
+    newsOf = { url: `/api/work/${detail.art_id}/comments`, comment: detail.comment, first: detail.first };
+    showWorkComments(shown()[current]);
   };
+  giveUp.onclick = () => reveal(t('Here it is'));
+  bar.replaceChildren(piece, say, giveUp);
+  bar.classList.remove('low');
+  bar.hidden = false;
+  showSpot([500, 500], hunting = at => {
+    if (at) {  // the bar makes room for the ring
+      const top = (at[1] / 1000 - .5) * artSize()[1] * zoom + moveY;  // from the middle of the stage. Not where the ring is: it's still on its way
+      return bar.classList.toggle('low', top < -.1 * $('stage').clientHeight);
+    }
+    const [width, height] = artSize();
+    const away = Math.hypot((spot[0] - detail.spot[0]) * width, (spot[1] - detail.spot[1]) * height) / 1000 / Math.hypot(width, height);
+    reveal(away < .06 ? t('You found it!') : away < .18 ? t('Very close! It’s here') : t('It was here'));
+  });
+  const start = () => bar.contains(say) && $('spot').focus({ preventScroll: true });
+  if (artSize()[0]) start();
+  else $('big-image').addEventListener('load', () => setTimeout(start), { once: true });  // no ring before the picture
+}
+
+let hunting = null;            // what the ring calls during the hunt
+
+function endHunt() {
+  hunting = null;
+  $('hunt').hidden = true;
+  $('hunt').replaceChildren();
 }
 
 // The theme of the week: a search like any other, the same for everyone. Its wall says so, and how long it lasts
@@ -5801,6 +6066,133 @@ async function showHung(id) {
   showPage(hash, poem.title, back, page);
 }
 
+// "Answer with a poem": yours says which one it answers
+async function showReplying(id) {
+  const hash = '#reply/' + id;
+  await refreshMe().catch(() => {});
+  const poem = await fetchPage('/api/poems/' + id, hash, () => showReplying(id), [t('This poem isn’t here'), t('It was deleted, or it’s private.')]);
+  if (!poem) return;
+  if (!me) return showLogin(() => showReplying(id), t`To answer the poem “${short(poem.title)}”`);
+  const form = poemForm({ art: poem.art }, t('Add poem'), async saved => {
+    form.remove();  // saved: nothing for offerUnsaved()
+    const linked = await postOrToast(`/api/poems/${saved.id}/answer`, { poem: id });
+    history.replaceState(history.state, '', '#poem/' + saved.id);
+    showPoem(saved.id);
+    if (linked) toast(t`Your poem answers “${short(poem.title)}”`);
+  }, () => {
+    $('account-body').replaceChildren();
+    pageHash = '';
+    if (history.state?.inside) history.back();
+    else showPoem(id);
+  });
+  const theirs = make('blockquote', 'answered-poem');
+  theirs.dir = 'auto';
+  theirs.append(make('b', '', poem.title), make('span', 'soft', t(' by ') + poem.display_name), make('p', '', poem.body.split('\n').slice(0, 8).join('\n')));
+  showPage(hash, t('Answer with a poem'), make('h2', '', t('Answer with a poem')), theirs, form);
+  form.querySelector('.field input').focus();
+}
+
+// The line people love most in a poem, and a way to choose yours
+function lovedLines(poem, verses, tools) {
+  const box = make('div', 'loved-line');
+  const lines = () => [...verses.querySelectorAll('.verse')];
+  const words = poem.body.split('\n').map(line => line.trim()).filter(Boolean);  // as they were written: the page puts other spaces
+  const show = () => {
+    const { loved_line: best } = poem;
+    lines().forEach((line, i) => line.classList.toggle('loved', words[i] === best?.line));
+    const said = make('p', 'soft', best ? t`${plural(best.count, 'heart')} on the line “${best.line}”` : '');
+    said.dir = 'auto';
+    box.replaceChildren(...(best ? [said] : []));
+  };
+  show();
+  if (poem.mine || poem.public === 0) return box;
+  const choose = make('button', '', poem.my_line ? t('Your line') : t('Love a line'));
+  const stop = () => {
+    verses.classList.remove('choosing');
+    for (const line of lines()) {
+      for (const name of ['role', 'tabindex', 'aria-pressed']) line.removeAttribute(name);
+      line.onclick = line.onkeydown = null;
+    }
+    choose.textContent = poem.my_line ? t('Your line') : t('Love a line');
+  };
+  choose.onclick = () => {
+    if (verses.classList.contains('choosing')) return stop();
+    if (!me) return showLogin(() => showPoem(poem.id), t`To like “${short(poem.title)}”`);
+    verses.classList.add('choosing');
+    choose.textContent = t('Cancel');
+    for (const [i, line] of lines().entries()) {
+      const isMine = words[i] === poem.my_line;
+      line.role = 'button';
+      line.tabIndex = 0;
+      line.ariaPressed = String(isMine);
+      line.onclick = async () => {
+        if (!await postOrToast(`/api/poems/${poem.id}/line`, { line: isMine ? null : words[i] })) return;
+        const now = await getJSON('/api/poems/' + poem.id).catch(() => null);
+        if (now) Object.assign(poem, { loved_line: now.loved_line, my_line: now.my_line });
+        stop();
+        show();
+        choose.focus({ preventScroll: true });
+        toast(isMine ? t('You took your heart back') : t('Your heart is on this line'));
+      };
+      line.onkeydown = event => {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          stop();
+          return choose.focus();
+        }
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        event.preventDefault();
+        line.onclick();
+      };
+    }
+    (lines().find(line => line.ariaPressed === 'true') || lines()[0])?.focus({ preventScroll: true });
+  };
+  tools.insertBefore(choose, tools.querySelector('.quiet'));  // before Report
+  return box;
+}
+
+// "For Inès", under the title. Its writer chooses; who it's for can take their name off
+function forSomeone(poem, tools) {
+  const line = make('p', 'soft for-someone');
+  const reload = () => showPoem(poem.id);
+  if (poem.for) {
+    const name = make('button', 'quiet', poem.for.display_name);
+    name.onclick = () => showProfile(poem.for.username);
+    line.append(t('For') + ' ', name);
+    const isMe = poem.for.username === me?.username;
+    if (poem.mine || isMe) {
+      const off = make('button', 'quiet danger', isMe ? t('Take my name off') : t('Remove'));
+      if (!isMe) off.setAttribute('aria-label', t`Not for ${poem.for.display_name} any more`);
+      off.onclick = async () => await postOrToast(`/api/poems/${poem.id}/for`, { to: '' }) && reload();
+      line.append(' ', off);
+    }
+  } else if (poem.mine) {
+    const choose = make('button', '', t('For someone'));
+    choose.onclick = () => {
+      const who = field(t('For'), 'text');
+      Object.assign(who.input, { required: true, maxLength: 60, placeholder: t('A name') });
+      asTyped(who.input);
+      const form = makeForm('', [who], t('Save'), async () => {
+        await post(`/api/poems/${poem.id}/for`, { to: who.input.value });
+        form.remove();
+        await reload();
+        toast(poem.public ? t('They will hear about it') : t('They will hear about it once it’s public'));
+      });
+      who.label.after(suggestNames(who.input, true));
+      canClose(form, () => {
+        form.remove();
+        choose.hidden = false;
+        choose.focus({ preventScroll: true });
+      });
+      choose.hidden = true;
+      tools.after(form);
+      who.input.focus();
+    };
+    tools.append(choose);
+  }
+  return line.firstChild ? [line] : [];
+}
+
 async function showPoem(id) {
   const from = pageShown;
   const poem = await fetchPage('/api/poems/' + id, '#poem/' + id, () => showPoem(id),
@@ -5817,13 +6209,19 @@ async function showPoem(id) {
   back.onclick = () => toProfile(home ? me.username : poem.username);
   const writer = make('button', 'quiet', poem.display_name);
   writer.onclick = () => showProfile(poem.username);
-  const by = make('p', 'soft', kindName(poem) + t(' by '));
+  const by = make('p', 'soft poem-by', kindName(poem) + t(' by '));
   by.append(writer, poem.public ? '' : t(' · Private, only you can see it'));
   const page = make('article', 'poem-page');
   const verses = versesOf(poem);
   if (poem.art) page.append(aboutWork(poem.art));
-  page.append(make('h2', '', poem.title), by, verses);
   const tools = make('div', 'poem-tools');
+  const before = make('p', 'soft for-someone');
+  if (poem.answers) {
+    const open = make('button', 'quiet', poem.answers.title);
+    open.onclick = () => showPoem(poem.answers.id);
+    before.append(t('Answers') + ' ', open, t(' by ') + poem.answers.display_name);
+  }
+  page.append(make('h2', '', poem.title), ...forSomeone(poem, tools), ...(poem.answers ? [before] : []), by, verses);
   const heart = likeOf(poem, poem.mine);
   if (heart) tools.append(heart);
   if (window.speechSynthesis && isStory(poem)) {  // up here: the end of a story is ten screens away
@@ -5858,6 +6256,25 @@ async function showPoem(id) {
   }
   page.append(tools);
   if (me && !poem.mine) tools.append(reportButton('poem', id, poem.title));
+  if (!isStory(poem)) verses.after(lovedLines(poem, verses, tools));
+  if (poem.answered_by.length || poem.public && !poem.mine) {
+    const replies = make('section', 'poem-replies');
+    if (poem.answered_by.length) replies.append(make('h3', '', t('Poems that answer it')), cardWith(...poem.answered_by.map(reply => {
+      const row = make('button', 'quiet row news-row');
+      const words = make('span', '', reply.title);
+      words.dir = 'auto';
+      words.append(make('span', 'soft', t`${kindName(reply)} by ${reply.display_name}`));
+      row.append(words);
+      row.onclick = () => showPoem(reply.id);
+      return row;
+    })));
+    if (!poem.mine) {
+      const reply = make('button', '', t('Answer with a poem'));
+      reply.onclick = () => showReplying(id);
+      replies.append(reply);
+    }
+    page.append(replies);
+  }
   const turns = turnsOf(poem);
   if (turns) verses.after(turns);
   const talk = make('section', 'poem-comments');

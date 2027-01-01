@@ -4223,7 +4223,7 @@ details.poem {
 }
 
 /* a short line between the name and the poem */
-.poem-page h2 + .soft::after {
+.poem-page .poem-by::after {
   content: "";
   display: block;
   width: 40px;
@@ -4678,6 +4678,190 @@ body:has(#now-playing) .toast {
 }
 
 /* above the wall: what there is to do today */
+/* the hunt: the piece to find, over the picture */
+#hunt:not([hidden]) {
+  position: absolute;
+  top: 16px;
+  left: 50%;
+  z-index: 3;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  padding: 8px 16px 8px 8px;
+  color: var(--text);
+  background: var(--card);
+  border-radius: 999px;
+  box-shadow: 0 0 0 .5px var(--hair), 0 12px 32px -12px #1d1d1f59;
+  transform: translateX(-50%);
+  cursor: auto;
+}
+
+#hunt.low {
+  top: auto !important;
+  bottom: 76px;  /* over the zoom buttons */
+}
+
+@media (max-width: 800px) {  /* it would hide a good part of the picture */
+  #hunt:not([hidden]) {
+    top: 8px;
+    padding: 4px 8px 4px 4px;
+    font-size: .875rem;
+    line-height: 1.3;
+  }
+
+  #hunt .piece {
+    zoom: .6;
+  }
+}
+
+/* the line people love, and choosing yours */
+.verse.loved {
+  width: fit-content;
+  background: linear-gradient(transparent 62%, color-mix(in srgb, var(--accent) 22%, transparent) 62%);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+
+.choosing .verse {
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.choosing .verse:is(:hover, :focus-visible, [aria-pressed=true]) {
+  background: var(--fill);
+}
+
+.loved-line p, .for-someone, .poem-replies h3 {
+  margin: 0;
+}
+
+.poem-page .for-someone + .poem-by {
+  margin-top: 6px;
+}
+
+.loved-line p {
+  margin-top: 12px;
+}
+
+.poem-replies {
+  display: grid;
+  gap: 12px;
+  justify-items: start;
+  margin-top: 32px;
+}
+
+.poem-replies .card {
+  width: 100%;
+}
+
+.answered-poem {
+  margin: 16px 0 24px;
+  text-align: start;
+  padding-inline-start: 16px;
+  border-inline-start: 2px solid var(--hair);
+}
+
+.answered-poem p {
+  margin: 8px 0 0;
+  font: 500 1.125rem/1.5 var(--serif);
+  white-space: pre-line;
+}
+
+/* an artist's room */
+.artist-room {
+  display: grid;
+  gap: 16px;
+}
+
+.artist-room > p, .artist-head h2 {
+  margin: 0;
+}
+
+.artist-head {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  padding-inline-end: 56px;
+}
+
+.artist-head .star {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+}
+
+.artist-head .star[aria-pressed=true] {
+  color: var(--title);
+  background: var(--fill);
+}
+
+#work-title:focus {
+  outline: none;  /* the keyboard starts here: nothing to press */
+}
+
+.artist-wall {
+  columns: 3 8rem;
+  column-gap: 20px;
+}
+
+.artist-wall button {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  margin-bottom: 20px;
+  padding: 0;
+  text-align: start;
+  break-inside: avoid;
+}
+
+.artist-wall img {
+  width: 100%;
+  min-height: 60px;
+  margin-bottom: 6px;
+  background: var(--plate);
+}
+
+.artist-wall b {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  color: var(--text);
+  font: 600 1.0625rem/1.25 var(--serif);
+  overflow-wrap: anywhere;
+}
+
+#work-elsewhere h3 {
+  margin: 0 0 8px;
+  font-size: .9375rem;
+}
+
+#work-elsewhere button {
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+  padding: 6px 0;
+  text-align: start;
+}
+
+#work-elsewhere img {
+  flex: none;
+  width: 56px;
+  height: 56px;
+  object-fit: cover;
+  background: var(--plate);
+  border-radius: 8px;
+}
+
+#work-elsewhere button > span {
+  display: grid;
+  min-width: 0;
+}
+
 /* the detail of the day: a round piece of a picture, and what someone said */
 #see-detail:not([hidden]) {
   display: flex;
@@ -4744,6 +4928,68 @@ body:has(#now-playing) .toast {
   justify-content: center;
   gap: 0 20px;
   margin: 4px var(--gap, 16px) 0;
+}
+
+/* the postcards you sent, and one whose detail is to find */
+.sent-cards {
+  display: grid;
+  gap: 12px;
+  margin-top: 20px;
+}
+
+.sent-cards article {
+  display: flex;
+  gap: 16px;
+  padding: 16px;
+  background: var(--card);
+  border-radius: 14px;
+}
+
+.sent-cards article > div {
+  min-width: 0;
+}
+
+.sent-cards article > button {
+  flex: none;
+  align-self: start;
+  padding: 0;
+}
+
+.sent-cards img {
+  display: block;
+  width: 72px;
+  height: 72px;
+  object-fit: cover;
+  background: var(--plate);
+  border-radius: 8px;
+}
+
+.sent-cards p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.sent-cards .said {
+  margin-top: 4px;
+  font: 500 1.25rem/1.35 var(--serif);
+  white-space: pre-line;
+}
+
+.postcard-page .to-find {
+  display: grid;
+  gap: 8px;
+  justify-items: center;
+  width: 100%;
+  margin: 24px 0;
+  padding: 32px 20px;
+  white-space: normal;
+  background: var(--card);
+  border-radius: 14px;
+}
+
+.to-find .piece {
+  margin-bottom: 8px;
+  zoom: 1.6;
 }
 
 /* a postcard: the picture, then the words by hand */

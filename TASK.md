@@ -14,7 +14,6 @@ Done = its "Done when" is true, tested and committed. Then delete its line: `git
 ### Code and docs
 
 ## Ideas (not decided)
-- **Find it** (M): the detail of the day becomes a small hunt: you see the piece and the words, then press where it is in the whole picture.
 - **Five voices** (M): each person who goes on from a haiku can also record their own lines, and Listen on the finished poem plays them one after the other, in their real voices. People would love it because a poem by five strangers becomes something they hear together, in front of the work it's about. Smallest version: a "Record it" (an MP3 or M4A, as today) next to your own lines; the computer reads those of the others.
 - HTTPS for the site.
 - Backups on another computer.

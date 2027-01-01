@@ -166,6 +166,7 @@ function takeApart(group) {
 
 function showSpot(at, onMove = null) {
   showLights([]);
+  if (hunting && onMove !== hunting) endHunt();
   spot = at;
   spotMoved = at && onMove;
   const ring = $('spot');

@@ -67,11 +67,14 @@ Then share the `https://` address: old `http://` links stop answering. With a ce
 - **Exhibitions:** write a few words under each work of a collection: they show on its wall and during the visit. Collections get hearts, and a work's page says where it hangs.
 - **Shared collections:** invite people by username at the bottom of a collection. They save works in it and can take out their own; its pictures, name and order stay yours. Everyone sees how many fill it, only those in it see who. Someone who says no can be asked again after a month.
 - **The visit with your voices:** press Play on a collection, and what its people recorded about each work is played with it. The next work comes when the voice ends.
+- **A poem for a poem:** answer someone's poem with yours, and each shows the other. Dedicate one to somebody, and put your heart on the line you love most.
 - **Your turn:** under a public haiku, go on from it: 2 lines, then someone 3, up to 5 turns. Never two in a row by the same person. Once others went on from it, the haiku's lines stay as they are.
 - **Two looks at one picture:** an answer can point at the picture too: both spots show. From three spots on, see them all at once.
 - **Who woke it:** a masterpiece that is awake says who answered it first.
-- **A detail a day:** above the wall, a piece of a picture someone pointed at, with their words.
-- **Postcards:** send a work, or one detail of it, and a few words to one person. Only the two of you can read it.
+- **A detail a day:** above the wall, a piece of a picture someone pointed at, with their words. Press it, and find it in the whole picture.
+- **An artist's room:** press an artist's name: their best known works, and what people here wrote, played and read about them.
+- **At the same time, elsewhere:** under a work, others made in the same years in other rooms of the museum.
+- **Postcards:** send a work, or one detail of it, and a few words to one person. Only the two of you can read it. They can have to find the detail first, and it can arrive on the day you choose.
 - **You both love:** on someone's profile, the artists and works you share.
 - **Hearts** for songs, books and recordings too.
 - **Guess the year:** five works a day, the same for everyone. 100 points each, one less for every 2 years off. You see how many people you beat, never who. Challenge someone: same five works, then you compare.

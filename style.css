@@ -244,6 +244,16 @@ a {
   place-items: center;
 }
 
+@media (max-width: 27rem) {  /* the line under the name stays one line beside the moon */
+  #reading {
+    gap: 0;
+  }
+
+  #brand > div > p {
+    font-size: .8125rem;
+  }
+}
+
 @media (max-width: 21.5rem) {
   #reading #night {  /* a very small screen: the name needs the room. Settings has it too */
     display: none;
@@ -355,6 +365,7 @@ button:active:not(:disabled, [aria-disabled=true], .work, .open-work, .row, .ope
 button[aria-pressed=true],
 .main,
 .stack > button:not(.quiet),
+.two > button:not(.quiet),
 :is(#save, #new-collection button) {
   flex-grow: 1;
   background: var(--blue);
@@ -364,6 +375,7 @@ button[aria-pressed=true],
 
 .main:hover,
 .stack > button:not(.quiet):hover,
+.two > button:not(.quiet):hover,
 :is(#save, #new-collection button):hover {
   background: #0b3d58;
 }
@@ -2399,7 +2411,9 @@ button.quiet.open-row:active {
 }
 
 /* the main button of a form */
-.stack > button:not(.quiet) {
+.stack > button:not(.quiet),
+.two > button:not(.quiet) {
+  flex: none;
   justify-self: start;
   padding-inline: 22px;
 }
@@ -3030,6 +3044,31 @@ button.follow.on:hover {
   box-shadow: 0 0 0 .5px var(--hair), 0 12px 40px -8px #1d1d1f59;
 }
 
+#viewer #now-playing {
+  margin-left: 12px;  /* the zoom buttons are on the right */
+}
+
+/* a slideshow has its words at the bottom: the player goes to the top */
+#viewer:has(.slideshow) #now-playing {
+  inset: calc(12px + env(safe-area-inset-top)) auto auto 0;
+  width: min(26rem, 100% - 88px);  /* the X is in the corner */
+}
+
+/* room to scroll the last button above it */
+@media (max-width: 1024px) and (orientation: portrait), (max-width: 500px) {
+  #viewer:has(#now-playing) #viewer-layout:not(.slideshow) aside {
+    padding-bottom: 150px;
+  }
+}
+
+#account:has(#now-playing) #account-body {
+  padding-bottom: 150px;
+}
+
+main:has(~ #now-playing) {
+  padding-bottom: 130px;
+}
+
 #now-playing > .quiet {
   min-height: 44px;
   overflow: hidden;
@@ -3078,6 +3117,10 @@ button.follow.on:hover {
   background: none;
 }
 
+.hung .hung-picture.waiting {
+  background: var(--plate);
+}
+
 .hung .hung-picture img {
   max-width: 100%;
   max-height: 70vh;
@@ -3101,7 +3144,10 @@ button.follow.on:hover {
   font-size: 1.625rem;
 }
 
-.slideshow #told-by.line {
+#told-by.line {
+  flex-shrink: 0;  /* else the column squeezes it to nothing */
+  max-height: 30vh;  /* a very long line scrolls: Pause and Next stay on the screen */
+  overflow-y: auto;
   color: var(--title);
   font: 1.5rem/1.3 var(--serif);
 }
@@ -3140,6 +3186,86 @@ button.follow.on:hover {
   box-shadow: 0 0 0 1.5px #1d1d1f;
 }
 
+/* no hover: a finger. 44 px from one to the next */
+@media (hover: none) {
+  .awake .squares {
+    gap: 8px;
+  }
+
+  .awake .squares button {
+    width: 36px;
+    height: 36px;
+  }
+}
+
+@media (forced-colors: active) {
+  .awake .squares .on {
+    background: Highlight;
+    forced-color-adjust: none;
+  }
+}
+
+@media print {
+  .awake .squares button {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+}
+
+/* you just woke it up */
+.awake .squares .lit {
+  animation: lit 1.6s var(--ease);
+}
+
+@keyframes lit {
+  0%, 25% {
+    background: none;
+    border-color: var(--sleep);
+  }
+
+  60% {
+    box-shadow: 0 0 0 10px hsl(var(--hue) 62% 48% / 35%);
+    transform: scale(1.6);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .awake .squares .lit {
+    animation: none;
+  }
+}
+
+/* "@lina" in a comment, and who it may be while you type */
+.comments .named {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  font: inherit;
+  font-weight: 600;
+}
+
+.names {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+}
+
+.names:empty {
+  display: none;
+}
+
+.names button {
+  padding-inline: 0;
+}
+
+.hung .keep:not([hidden]) {
+  position: sticky;
+  top: 76px;
+  z-index: 1;
+  display: block;
+  margin: 12px auto 0;
+}
+
 .awake .squares button:hover {
   transform: scale(1.25);
 }
@@ -3148,12 +3274,115 @@ button.follow.on:hover {
   padding-top: 20px;
 }
 
-.awake h3 {
+#account-body .awake h3 {
   margin: 0;
+  padding: 0;
 }
 
 .awake {
   --sleep: #8e8e93;
+}
+
+/* a comment points at a spot of the picture: a ring, white and dark so it shows on any art */
+#spot {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 1;
+  width: 44px;
+  min-width: 0;
+  height: 44px;
+  min-height: 0;
+  margin: -22px;
+  padding: 0;
+  border: 3px solid #fff;
+  border-radius: 50%;
+  background: none;
+  box-shadow: 0 0 0 2px #1d1d1f, inset 0 0 0 2px #1d1d1f;
+  opacity: 1;
+}
+
+#stage.swiped #spot {
+  opacity: 0;
+}
+
+.slideshow #spot {
+  display: none;
+}
+
+#spot {
+  transition: opacity .2s;
+  touch-action: none;
+}
+
+#spot:disabled {
+  pointer-events: none;  /* the picture under it still moves with your hand */
+}
+
+#stage.pointing {
+  cursor: crosshair;
+}
+
+.comment-form .point {
+  justify-self: start;
+  padding-inline: 0;
+}
+
+/* your year: big numbers */
+.year {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);  /* the row of works scrolls: it doesn't push the page */
+  gap: 24px;
+  padding-top: 20px;
+}
+
+.year > :is(h2, p) {
+  margin: 0;
+}
+
+.year .numbers {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 140px), 1fr));
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.year .numbers li {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  padding: 16px;
+  border-radius: 16px;
+  background: var(--card);
+}
+
+.year .numbers b {
+  color: var(--title);
+  font: 600 2.75rem/1 "Cormorant Garamond", Georgia, serif;
+  font-variant-numeric: lining-nums;
+}
+
+.year .numbers .long {
+  font-size: 1.625rem;
+  line-height: 2.75rem;
+}
+
+.year .fact {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  align-items: center;
+  justify-content: space-between;
+  min-height: 48px;
+  padding: 12px 16px;
+  text-align: start;
+}
+
+.year .years {
+  display: flex;
+  justify-content: space-between;
 }
 
 /* a haiku that others went on from */
@@ -3218,7 +3447,21 @@ button.follow.on:hover {
   white-space: pre-line;
 }
 
-.comments li > div > .quiet {
+.comments .who {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 10px;
+}
+
+.comment-form .two {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 16px;
+}
+
+.comments .who .quiet {
   min-height: 44px;  /* for a finger; the margins take it back from the page */
   margin: -10px 0 -9px;
   padding: 0;
@@ -3238,6 +3481,26 @@ button.follow.on:hover {
   min-width: 44px;
   padding: 0 4px;
   font-size: inherit;
+}
+
+.comments .answers {
+  margin: 8px 0 0;
+}
+
+.comments .answers .avatar {
+  width: 28px;
+  height: 28px;
+}
+
+.comments .soft .like {
+  flex: none;
+  margin: 0;
+  min-width: 44px;
+  font-size: inherit;
+}
+
+.comment-form.small {
+  margin: 8px 0;
 }
 
 .poem-comments {
@@ -4238,6 +4501,22 @@ details.poem {
   }
 }
 
+body:has(#now-playing) .toast {
+  bottom: 140px;  /* over the player */
+}
+
+/* the recording that plays now: its card shows a pause sign */
+.playing .kind .when-off,
+.made:not(.playing) .kind .when-on,
+.work:not(.playing) .kind .when-on {
+  display: none;
+}
+
+#see-awake:not([hidden]) {
+  display: block;
+  margin: 4px auto 0;
+}
+
 .toast:not(:has(button)) {
   padding-right: 20px;
 }
@@ -4364,6 +4643,11 @@ details.poem {
 #account-button {
   max-width: min(100%, 192px);  /* a long name ends with "…": the search leaves it 200 px */
   overflow: hidden;
+}
+
+#account-button .name {
+  min-width: 0;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -4390,7 +4674,7 @@ details.poem {
   #account-home, #account::after,
   header, #skip, #message, #zoom-buttons, #work-actions, #work-details summary, #work-poems > button, #detail-status, #save-box, #new-collection, #login-to-save, #hide, #listen, #write, #add-menu, .star, .player,
   #share-work, #full-image, #other-views, .buttons, .toast, .mini-tools, .dropzone, .edit-collection,
-  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, .profile-foot, .comment-form, .comments .soft .quiet, .comments + .more, #account .back, .hint, #account-close {
+  .collection-actions, .profile-actions, .poem-tools, .other-poems, .remove-artist, .star, .move-artist, .section-title button, .quiet.add, .adds, .draft, .no-poems, .poem-form, .sound, .thing-links, .thing-tools, .profile-foot, .comment-form, .comments .soft .quiet, .comments .soft button.like, .comments + .more, .turns button, .hung button.quiet, .people-card button, .people-card form, #now-playing, #see-awake, #account .back, .hint, #account-close {
     display: none !important;
   }
 
@@ -4854,7 +5138,7 @@ details.poem {
 }
 
 .sound input {
-  --bar: linear-gradient(var(--blue), var(--blue)) 0 / calc(8px + (100% - 16px) * var(--played, 0)) 100% no-repeat #8e8e93;
+  --bar: linear-gradient(var(--title), var(--title)) 0 / calc(8px + (100% - 16px) * var(--played, 0)) 100% no-repeat #8e8e93;
   flex: 1;
   width: 0;
   min-width: 0;
@@ -4891,7 +5175,7 @@ details.poem {
   width: 16px;
   height: 16px;
   margin-top: -6px;
-  background: var(--blue);
+  background: var(--title);
   border: 0;
   border-radius: 50%;
 }
@@ -4899,7 +5183,7 @@ details.poem {
 .sound input::-moz-range-thumb {
   width: 16px;
   height: 16px;
-  background: var(--blue);
+  background: var(--title);
   border: 0;
   border-radius: 50%;
 }

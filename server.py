@@ -113,6 +113,11 @@ def param(p, k):
     return p.get(k, [""])[0]
 
 
+def clock_of(minutes):
+    """The minutes between London's clock and theirs, or 0: the page says it."""
+    return minutes if type(minutes) is int and abs(minutes) <= 14 * 60 else 0
+
+
 def num(p, k):
     return int(param(p, k)) if re.fullmatch(r"-?\d{1,9}", param(p, k)) else 0
 
@@ -628,8 +633,10 @@ MAX_HUNG = 8  # lines of a poem that get a work
 
 def hang(poem):
     """Each line of a poem with the works that answer its words, the best first: a small exhibition."""
-    lines, used = [], set()
-    for n, line in enumerate([x.strip() for x in poem["body"].split("\n") if x.strip()][:MAX_HUNG]):
+    lines, kept = [], users_db.hung(poem["id"])
+    used = set(kept.values())
+    whole = [x.strip() for part in (poem["body"], *(turn["body"] for turn in poem.get("turns", ()))) for x in part.split("\n") if x.strip()]  # with those who went on from it
+    for n, line in enumerate(whole[:MAX_HUNG]):
         words = [w for w in WORD.findall(plain(line)) if len(w) > 2 and w not in EMPTY_WORDS][:MAX_WORDS]
         terms = {form for w in words for term in in_english(w) or [w, singular(w)] if term for form in (term, term + "s")}
         found = []
@@ -639,9 +646,19 @@ def hang(poem):
         # words the museum doesn't know: a masterpiece, always the same one
         found = [w for w in found if w["id"] not in used] or search({"hl": ["1"], "seed": [str(poem["id"] * 7 + n + 1)]}, limit=12)["items"]
         works = [w for w in found if w["id"] not in used][:6]
+        works = [*arts([kept[n, line]] if (n, line) in kept else []), *works][:6]
         used.update(w["id"] for w in works[:1])
         lines.append({"text": line, "works": works})
-    return {**{key: poem[key] for key in ("id", "title", "public", "username", "display_name")}, "lines": lines}
+    return {**{key: poem[key] for key in ("id", "title", "public", "username", "display_name")}, "mine": bool(poem["mine"]), "lines": lines, "more": max(0, len(whole) - MAX_HUNG)}
+
+
+def waking(art_id, add):
+    """Add something about a work. Was it a highlight nobody had answered? Then it wakes up: {"id", "woke": the work}."""
+    slept = art_id and any(w["highlight"] for w in arts([art_id])) and not users_db.is_answered(art_id)
+    out = {"id": add()}
+    if slept and users_db.is_answered(art_id):  # not with something private
+        out["woke"] = {key: arts([art_id])[0][key] for key in ("id", "title")}
+    return out
 
 
 def with_poems(works, kind="", first=()):
@@ -833,6 +850,18 @@ def awake(uid):
         works = con.execute("SELECT id, title, department FROM art WHERE highlight = 1 ORDER BY department, id").fetchall()
     ids = {w["id"] for w in works}
     return {"works": [list(w) for w in works], "awake": sorted(users_db.answered() & ids), "yours": sorted(users_db.answered(uid) & ids) if uid else []}
+
+
+def year_of(uid, year, away=0):
+    """users_db.year_of(), with the names of the works, and the artist and department you came back to most."""
+    out = users_db.year_of(uid, year, away)
+    ids = out.pop("works")
+    with closing(connect()) as con:  # in one go: as many as you like
+        rows = con.execute("SELECT department, artist FROM art WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchall()
+    for key in ("department", "artist"):
+        best = Counter(name for r in rows for name in set((r[key] or "").split("|")) if name and not NOBODY.search(name)).most_common(1)
+        out[key] = best[0][0] if best and best[0][1] > 1 else None  # once is no habit
+    return {**out, "top": arts(out["top"])}
 
 
 exporting, exporting_lock = set(), threading.Lock()  # who is downloading their data now
@@ -1093,8 +1122,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             with tempfile.TemporaryFile(dir=users_db.UPLOADS) as box:  # on the disk: /tmp may be in memory
                 with zipfile.ZipFile(box, "w") as pack:
-                    pack.writestr(f"bleu-museum-{name}.json", json.dumps(users_db.export_data(uid), indent=1, ensure_ascii=False), zipfile.ZIP_DEFLATED)
-                    for inside, file in users_db.files_to_export(uid):
+                    files = users_db.files_to_export(uid)
+                    data = {**users_db.export_data(uid), "files_in_this_zip": {file.name: inside for inside, file in files}}
+                    pack.writestr(f"bleu-museum-{name}.json", json.dumps(data, indent=1, ensure_ascii=False), zipfile.ZIP_DEFLATED)
+                    for inside, file in files:
                         with suppress(FileNotFoundError):  # deleted meanwhile
                             pack.write(file, inside)  # not pressed: a JPEG or an MP3 is already
                 size = box.tell()
@@ -1258,12 +1289,22 @@ class Handler(BaseHTTPRequestHandler):
             return users_db.activity(uid)
         if u.path == "/api/sessions":  # your devices logged in now
             return users_db.sessions(uid, self.token())
+        if u.path == "/api/export/ready":  # a download can't say no on the page
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            if uid in exporting:
+                raise users_db.Bad(429, "Your data is already on its way")
+            return {"ok": True}
         if u.path == "/api/export":  # "Download my data": a file, not a page
             name = users_db.username_of(uid)
             if self.command == "GET":  # a HEAD gets no data
                 users_db.audit("data_exported", name, self.client_address[0])  # a stolen session's first move, too
             self.send_export(uid, name)
             return SENT
+        if m := re.fullmatch(r"/api/year/(20\d\d)", u.path):
+            if not uid:
+                raise users_db.Bad(401, "Log in first")
+            return year_of(uid, int(m[1]), clock_of(num(parse_qs(u.query), "away")))
         if u.path == "/api/awake":
             return awake(uid)
         if m := re.fullmatch(r"/api/profile/(\w{3,20})", u.path):
@@ -1273,6 +1314,7 @@ class Handler(BaseHTTPRequestHandler):
             out["shelf"] = with_art(out["shelf"])
             if out["mine"]:  # only you see what the feed thinks you like, and what you opened
                 out["taste"] = my_taste(uid)[0]
+                out["memories"] = with_art(users_db.memories(uid, away=clock_of(num(parse_qs(u.query), "away"))))
                 out["meet"] = people_to_meet(uid)
                 out["recent"] = arts(users_db.recent_views(uid))
                 titles = {w["id"]: w["title"] for w in arts(list({n["art_id"] for n in out["news"] if n.get("art_id")}))}
@@ -1286,7 +1328,7 @@ class Handler(BaseHTTPRequestHandler):
             work = arts([int(m[1])])
             return users_db.things_about(int(m[1]), work[0]["makers"] if work else [], uid)
         if m := re.fullmatch(r"/api/(work|poems)/(\d{1,9})/comments", u.path):
-            return users_db.comments(uid, **{"art_id" if m[1] == "work" else "poem_id": int(m[2])}, before=num(p := parse_qs(u.query), "before"), limit=min(max(num(p, "last"), 0) or 20, 20))
+            return users_db.comments(uid, **{"art_id" if m[1] == "work" else "poem_id": int(m[2])}, before=num(p := parse_qs(u.query), "before"), limit=min(max(num(p, "last"), 0) or 20, 20), only=max(num(p, "only"), 0))
         if m := re.fullmatch(r"/api/poems/(\d{1,9})", u.path):
             return with_art([users_db.poem(int(m[1]), uid)])[0]
         if m := re.fullmatch(r"/api/collections/(\d{1,9})", u.path):
@@ -1466,8 +1508,9 @@ class Handler(BaseHTTPRequestHandler):
             self.cookie = LOGGED_OUT
             return {"ok": True}
         if u.path in ("/api/view", "/api/hide", "/api/unhide"):
-            art_id = art_id_of(form())
-            {"/api/view": users_db.record_view, "/api/hide": users_db.hide,
+            f = form()
+            art_id = art_id_of(f)
+            {"/api/view": lambda *who: users_db.record_view(*who, clock_of(f.get("away"))), "/api/hide": users_db.hide,
              "/api/unhide": users_db.unhide}[u.path](uid, art_id)
             return {"ok": True}
         if u.path == "/api/seen":
@@ -1500,12 +1543,15 @@ class Handler(BaseHTTPRequestHandler):
             return {"ok": True}
         if u.path == "/api/poems":
             f = form()
-            return {"id": users_db.add_poem(uid, *poem_form(f))}
+            fields = poem_form(f)
+            return waking(fields[3], lambda: users_db.add_poem(uid, *fields))
         if sound:
-            return {"id": audited_upload(users_db.add_recording, uid, ip, thing_form(form(unquote(self.headers.get("X-Fields", "")))), body)}
+            fields = thing_form(form(unquote(self.headers.get("X-Fields", ""))))
+            return waking(fields[-3], lambda: audited_upload(users_db.add_recording, uid, ip, fields, body))
         if u.path == "/api/shelf":
             f = form()
-            return {"id": users_db.add_thing(uid, *thing_form(f), back=f.get("back"))}
+            fields = thing_form(f)
+            return waking(fields[-3], lambda: users_db.add_thing(uid, *fields, back=f.get("back")))
         with denials_logged(uid, ip, u.path):  # someone else's collection, picture or poem answers 404
             if m := re.fullmatch(r"/api/shelf/(\d{1,9})/(edit|delete)", u.path):
                 if m[2] == "delete":
@@ -1515,12 +1561,25 @@ class Handler(BaseHTTPRequestHandler):
                 return {"ok": True}
             if m := re.fullmatch(r"/api/(work|poems)/(\d{1,9})/comments", u.path):
                 about = {"art_id": art_id_of({"art_id": int(m[2])})} if m[1] == "work" else {"poem_id": int(m[2])}
-                return {"id": users_db.add_comment(uid, form().get("body"), **about)}
+                f = form()
+                return waking(about.get("art_id"), lambda: users_db.add_comment(uid, f.get("body"), **about, spot=f.get("spot"), answers=f.get("answers")))
+            if m := re.fullmatch(r"/api/poems/(\d{1,9})/hang", u.path):  # "Keep these works"
+                ids, poem = form().get("works"), users_db.poem(int(m[1]), uid)
+                lines = hang(poem)["lines"]
+                if not (isinstance(ids, list) and len(ids) == len(lines) and all(type(i) is int and 0 < i < 2**31 for i in ids) and len(arts(ids)) == len(ids)):
+                    raise users_db.Bad(400, "No such artwork")
+                users_db.keep_hung(uid, int(m[1]), [[line["text"], i] for line, i in zip(lines, ids)])
+                return {"ok": True}
             if m := re.fullmatch(r"/api/poems/(\d{1,9})/turns", u.path):
                 f = form()
                 return {"id": users_db.add_turn(uid, int(m[1]), f.get("body"), f.get("after"))}
             if m := re.fullmatch(r"/api/turns/(\d{1,9})/delete", u.path):
                 users_db.delete_turn(uid, int(m[1]))
+                return {"ok": True}
+            if m := re.fullmatch(r"/api/comments/(\d{1,9})/(like|unlike)", u.path):
+                return {"likes": users_db.like_comment(uid, int(m[1]), m[2] == "like")}
+            if m := re.fullmatch(r"/api/comments/(\d{1,9})/edit", u.path):
+                users_db.edit_comment(uid, int(m[1]), form().get("body"))
                 return {"ok": True}
             if m := re.fullmatch(r"/api/comments/(\d{1,9})/delete", u.path):
                 users_db.delete_comment(uid, int(m[1]))

@@ -365,8 +365,9 @@ function madeCard({ what, id, title, text, cut, kind, file, collection, maker, a
     card.append(box);
     card.onclick = () => showThing(username, id);
     if (what === 'recording') {
-      box.firstChild.prepend(iconOf('play'));
-      card.setAttribute('aria-label', t`Play ${title}` + ', ' + t`Shared by ${display_name}`);
+      box.firstChild.prepend(iconOf('play'), $('play').querySelector('.when-on').cloneNode(true));
+      Object.assign(card, { file, title_: title, by_: display_name });
+      sayPlaying([card]);
       card.onclick = () => playHere({ title, file }, username, id);
     }
     return card;
@@ -578,11 +579,7 @@ async function loadMore() {
       : $('sort').value === 'following' ? total ? t('From the people you follow') : ''
       : learning ? ''  // explainFeed() says it, where everyone sees it
         : plural(total, 'work') + (widening === 'did' && $('sort').value === 'best' && works[0]?.highlight ? t(' · highlights first') : '');
-    if (page.day && !$('search').value.trim()) {
-      const see = make('button', 'quiet', t('See the museum wake up'));
-      see.onclick = showAwake;
-      $('count').append(' · ', see);
-    }
+    $('see-awake').hidden = !page.day || Boolean($('search').value.trim());
     if (learning && offset === page.page) explainFeed();
     if ($('sort').value === 'following') endOfFollowing(isOld);
     else showEnd(page.meant, page.wider, page.withheld);
@@ -863,7 +860,7 @@ async function openWork(position, thumbnail) {
   }
 
   // the feed learns from what you open (not from the slideshow flipping by itself)
-  if (me && !slideTimer && !work.isPicture) post('/api/view', { art_id: work.id }).catch(() => {});
+  if (me && !slideTimer && !work.isPicture) post('/api/view', { art_id: work.id, away: AWAY() }).catch(() => {});
   $('hide').hidden = !me || viewing !== null || $('sort').value !== 'foryou';
   $('hide').textContent = t('Not interested');
   // an uploaded picture: no Met page, nothing to save
@@ -874,12 +871,16 @@ async function openWork(position, thumbnail) {
   if (slideTimer) nextSlideIn(SLOW_SLIDE);
   stopTelling();
   told = null;
-  $('told-by').hidden = true;
+  $('told-by').classList.toggle('line', Boolean(work.line));
+  $('told-by').textContent = work.line || '';  // a poem on the walls: its line, under its work
+  $('told-by').hidden = !work.line;
   // at either end the arrow goes grey (not disabled: the keyboard would lose its place)
   $('previous').ariaDisabled = !shown().slice(0, position).some(work => !work.gone);
   $('next').ariaDisabled = !shown().slice(position + 1).some(work => !work.gone) && (viewing !== null || offset >= total);
   showText(work);
   $('other-views').replaceChildren();
+  mySpot = () => {};
+  showSpot(null);
   $('big-image').classList.add('changing');  // the old picture fades back until the new one is ready
   $('detail-status').textContent = '';
   $('big-image').alt = work.title;
@@ -1415,6 +1416,8 @@ async function closeViewer() {
 }
 
 async function showView(button, link) {
+  showSpot(null);  // it's on the first picture
+  if (!button.previousSibling) mySpot();
   for (const other of $('other-views').children) other.setAttribute('aria-current', String(other === button));
   button.scrollIntoView({ block: 'nearest', inline: 'nearest' });  // it was half under the edge
   $('detail-status').textContent = t('Loading this view…');
@@ -1452,11 +1455,6 @@ async function goTo(step) {
 const voice = $('voice');
 let canTell = false;
 function tell(work) {
-  $('told-by').classList.toggle('line', Boolean(work.line));
-  if (work.line) {  // a poem on the walls: its line, under its work
-    $('told-by').textContent = work.line;
-    $('told-by').hidden = false;
-  }
   if (!work.voice) return;
   const { file, display_name } = work.voice;
   $('told-by').textContent = display_name ? t`${display_name} tells you about it` : t('Someone who fills this collection tells you about it');
@@ -1501,6 +1499,7 @@ function startSlideshow() {
   const here = shown()[current];
   const ready = here && !$('big-image').classList.contains('changing');
   const later = shown().find(work => work.voice);
+  if (later) stopSounds(voice);  // they are going to speak
   if (ready) tell(here);
   if (later && !canTell && !(ready && here.voice)) {  // the first voice comes later, and your finger won't count any more then
     told = null;
@@ -1520,7 +1519,7 @@ function startSlideshow() {
 function nextSlideIn(time) {
   clearTimeout(slideTimer);
   slideTimer = setTimeout(() => {
-    const listening = speaking || [...document.querySelectorAll('#viewer audio')].some(sound => !sound.paused);
+    const listening = speaking || [...document.querySelectorAll('#viewer audio')].some(sound => !sound.paused && !sound.closest('#now-playing'));
     const busy = isZoomed() || document.hidden || listening;  // looking closely, in another tab or listening: it waits for you
     nextSlideIn(listening ? 3000 : busy ? SLIDE_TIME : SLOW_SLIDE);
     if (!busy) goTo(1);
@@ -1689,6 +1688,7 @@ $('next').onclick = () => goTo(1);
 $('close').onclick = closeViewer;
 $('viewer').oncancel = event => {  // Esc
   event.preventDefault();
+  if (spotMoved) return spotMoved();  // you were placing a spot: only that ends
   closeViewer();
 };
 
@@ -1749,6 +1749,7 @@ setLights(kept('lights') === 'off');
 
 // phones: swipe the picture left for the next work, right for the one before, down to close
 // (not while zoomed: then a drag moves the picture; not with a second finger: that's a pinch)
+const AWAY = () => -new Date().getTimezoneOffset();  // the server's clock is London's: the minutes to yours
 let swipe = null;
 $('stage').addEventListener('pointerdown', event => {
   $('viewer').classList.remove('pulled');  // a second finger, mid-pull
@@ -1760,6 +1761,7 @@ $('stage').addEventListener('pointermove', event => {
   const dx = event.clientX - swipe.x;
   const dy = event.clientY - swipe.y;
   if (Math.hypot(dx, dy) > 8) swipe.way ??= Math.abs(dx) > Math.abs(dy) ? 'sideways' : 'down';  // its first pixels decide
+  $('stage').classList.toggle('swiped', Boolean(swipe.way));  // the ring of a spot fades meanwhile
   if (swipe.way === 'sideways') $('big-image').style.transform = `translateX(${dx}px)`;
   if (swipe.way === 'down') {
     $('viewer').classList.add('pulled');
@@ -1773,6 +1775,7 @@ async function springBack() {
   if (from && !calm.matches) await ended($('big-image').animate([{ transform: from }, { transform: 'none' }], { ...FLIGHT, duration: 300 }));
   if (swipe?.way !== 'down') $('viewer').classList.remove('pulled');
 }
+for (const end of ['pointerup', 'pointercancel']) $('stage').addEventListener(end, () => $('stage').classList.remove('swiped'));
 $('stage').addEventListener('pointerup', event => {
   if (!swipe || !event.isPrimary) return;
   const dx = event.clientX - swipe.x;
@@ -2020,6 +2023,7 @@ async function post(url, body = {}, headers = {}, onSent, signal) {
   // the whole answer rides along: a login can say "now the app's code" (answer.mfa)
   if (response.ok && /^\/api\/(poems|shelf|recordings|collections|pics)\b(?!.*(like|pin)$)/.test(url)) wallIsOld = true;
   if (!response.ok) throw Object.assign(new Error(answer.error ? fromServer(answer.error) : t('Error ') + response.status), { answer });
+  if (answer.woke) setTimeout(wokeUp, 1500, answer.woke);  // after "Posted" or "Added"
   return answer;
 }
 
@@ -2128,7 +2132,7 @@ async function refreshMe() {
   const button = $('account-button');
   button.replaceChildren();
   if (me?.avatar) button.append(makeAvatar('mini-avatar', me.avatar));
-  button.append(me ? me.display_name : t('Log in'));
+  button.append(make('span', 'name', me ? me.display_name : t('Log in')));
   button.classList.remove('asking');
   showBadges();
   fillSaveBox();
@@ -2172,6 +2176,7 @@ function route(back = false) {
   else if (match?.[1] === 'poem') showPoem(Number(match[2]));
   else if (match?.[1] === 'hang') showHung(Number(match[2]));
   else if (location.hash === '#awake') showAwake();
+  else if (/^#year\/20\d\d$/.test(location.hash)) showYear(Number(location.hash.slice(6)));
   else if (location.hash === '#settings') me ? showSettings() : showLogin(showSettings);  // log in, then on to Settings
   else {
     leavePage();  // Back while a page was loading
@@ -2507,7 +2512,7 @@ function showLogin(then = () => showProfile(me.username), why = '') {
 // --- profile page ---
 
 async function showProfile(username) {
-  const profile = await fetchPage('/api/profile/' + encodeURIComponent(username), '#user/' + username,
+  const profile = await fetchPage(`/api/profile/${encodeURIComponent(username)}?away=${AWAY()}`, '#user/' + username,
     () => showProfile(username), [t('Nobody here'), t`There is no “${username}” in this museum.`]);
   if (!profile) return;
   if ((me?.username === profile.username) !== profile.mine) {  // logged out from another device, or another account in another tab
@@ -2531,6 +2536,8 @@ async function showProfile(username) {
 
   const parts = [head];
   if (profile.mine && profile.news.length) parts.push(newsSection(profile.news));
+  const winter = [0, 11].includes(new Date().getMonth());  // when people look back
+  if (profile.memories?.length || profile.mine && winter) parts.push(memorySection(profile, winter));
   const named = (id, part) => Object.assign(part, { id });  // where the counts at the top take you
   // the short lists first (collections, artists, songs), then the poems. What only you see comes last
   if (profile.mine || profile.collections.length || !(profile.artists.length || profile.poems.length || profile.shelf.length)) {  // a visitor: no empty box under the rest
@@ -2563,6 +2570,7 @@ async function showProfile(username) {
     if (profile.meet?.length) parts.push(sectionOf(t('People to discover'), peopleToMeet(profile.meet, again)));
   }
   if (profile.mine && profile.recent?.length) parts.push(sectionOf(t('Recently opened'), recentCard(profile.recent)));
+  if (profile.mine && !winter) parts.push(cardWith(yearRow(profile)));
   if (profile.mine && profile.taste?.length) parts.push(sectionOf(t('Your taste'), tasteCard(profile.taste)));
   if (me && !profile.mine) {
     const foot = make('div', 'profile-foot');
@@ -2770,6 +2778,75 @@ function peopleToMeet(people, done) {
   return card;
 }
 
+// "On this day": what you made here some months or years ago. Only you see it
+function memorySection({ memories = [], joined }, withYear) {
+  const said = {
+    poem: ({ kind, words }) => t`You wrote “${words}”`, song: ({ words }) => t`You added the song “${words}”`, book: ({ words }) => t`You added the book “${words}”`,
+    recording: ({ words }) => t`You recorded “${words}”`, comment: ({ words, art }) => art ? t`You said about “${short(art.title)}”: “${short(words)}”` : t`You said: “${short(words)}”`,
+  };
+  const card = cardWith(...memories.map(memory => {
+    const row = make('button', 'quiet row news-row');
+    const words = make('span', '', said[memory.what](memory));
+    words.append(make('span', 'soft', memory.months < 12 ? t`${plural(memory.months, 'month')} ago` : t`${plural(memory.months / 12, 'year')} ago`));
+    row.append(make('span', 'tile ' + (memory.what === 'comment' ? 'friend' : memory.what)), words);
+    row.onclick = () => memory.poem_id ? showPoem(memory.poem_id) : memory.art ? openLinkedWork(memory.art_id) : document.getElementById('part-shelf')?.scrollIntoView();
+    return row;
+  }));
+  if (withYear) card.append(yearRow({ joined }));
+  return sectionOf(memories.length ? t('On this day') : t('Looking back'), card);
+}
+function yearRow({ joined }) {
+  const now = new Date();
+  const year = Math.max(now.getFullYear() - (now.getMonth() ? 0 : 1), fromSqlite(joined).getFullYear());  // in January: the one that just ended
+  const row = make('button', 'quiet row', t`Your year ${year} in the museum`);
+  row.onclick = () => showYear(year);
+  return row;
+}
+
+// #year/2026: what you did here, for you alone
+async function showYear(year) {
+  if (!me) return showLogin(() => showYear(year));
+  const past = await fetchPage(`/api/year/${year}?away=${AWAY()}`, '#year/' + year, () => showYear(year), []);
+  if (!past) return;
+  const page = make('article', 'year');
+  page.append(make('h2', '', t`Your year ${year} in the museum`), make('p', 'soft', t('Only you see this page.')));
+  const numbers = [['opened', 'work', t('opened')], ['saved', 'work', t('saved')], ['poems', 'poem', t('written')], ['words', 'word', t('in your poems')], ['turns', 'haiku', t('continued')],
+    ['comments', 'comment', ''], ['songs', 'song', ''], ['books', 'book', ''], ['recordings', 'recording', ''], ['hearts', 'heart', t('for your poems')]]
+    .filter(([key]) => past[key]).map(([key, word, rest]) => {
+      const [, count, name] = plural(past[key], word).match(/^([\d\s.,]+)\s(.+)$/u);
+      const tile = make('li');
+      tile.append(make('b', count.length > 6 ? 'long' : '', count), make('span', '', name + (rest && ' ' + (language === 'fr' && past[key] < 2 && !rest.includes(' ') ? rest.replace(/s$/, '') : rest))));  // 1 œuvre ouverte
+      return tile;
+    });
+  if (numbers.length) {
+    const list = make('ul', 'numbers');
+    list.append(...numbers);
+    page.append(list);
+  } else page.append(cardWith(emptyRow('collection', t`Nothing yet in ${year}. Open a work, save it or write about it, and it counts here.`)));
+  const facts = [
+    past.month && [t('Your busiest month'), new Date(2000, past.month - 1).toLocaleDateString(LOCALE, { month: 'long' })],
+    past.artist && [t('The artist you came back to'), past.artist],
+    past.department && [t('Your favorite room'), t(past.department)],
+    past.loved && [t('Your most loved poem'), past.loved.title, () => showPoem(past.loved.id)],
+  ].filter(Boolean);
+  if (facts.length) page.append(cardWith(...facts.map(([name, value, open]) => {
+    const row = make(open ? 'button' : 'div', open ? 'quiet row fact' : 'row fact');
+    row.append(make('span', 'soft', name), make('b', '', value));
+    row.onclick = open || null;
+    return row;
+  })));
+  if (past.top.length) page.append(sectionOf(t('The works you opened most'), recentCard(past.top)));
+  const others = make('div', 'years');
+  for (const other of [year - 1, year + 1]) {
+    if (other < past.since || other > new Date().getFullYear()) continue;
+    const go = make('button', 'quiet', String(other));
+    go.onclick = () => showYear(other);
+    others.append(go);
+  }
+  if (others.children.length) page.append(others);
+  showPage('#year/' + year, t`Your year ${year} in the museum`, page);
+}
+
 // What happened to you: comments, hearts, followers. Opening your profile is reading it
 function newsSection(news) {
   const rowOf = item => {
@@ -2777,6 +2854,9 @@ function newsSection(news) {
     const about = title ? short(title) : t('a work');
     const row = make('button', 'quiet row news-row');
     const words = make('span', '', what === 'invite' ? t`${display_name} asks you to fill “${about}” together` : what === 'turn' ? item.yours ? t`${display_name} went on from your haiku “${about}”` : t`${display_name} also went on from “${about}”`
+      : what === 'comment' && item.answered ? t`${display_name} answered you about “${about}”`
+      : what === 'comment hearts' ? t`${plural(count, 'heart')} on your comment about “${about}”`
+      : what === 'comment' && item.named ? t`${display_name} spoke of you about “${about}”`
       : what === 'comment' ? item.yours ? t`${display_name} about your poem “${about}”` : t`${display_name} also spoke about “${about}”`
       : what === 'hearts' ? t`${plural(count, 'heart')} on “${about}”`
         : count === 1 ? t('1 person follows you') : t`${count} people follow you`);
@@ -2788,7 +2868,7 @@ function newsSection(news) {
       dot.setAttribute('aria-label', t('New'));
       row.append(dot);
     }
-    row.prepend(avatar !== undefined ? makeAvatar('avatar', avatar) : make('span', 'tile ' + (what === 'hearts' ? 'heart' : 'friend')), words);
+    row.prepend(avatar !== undefined ? makeAvatar('avatar', avatar) : make('span', 'tile ' + (what.endsWith('hearts') ? 'heart' : 'friend')), words);
     if (what === 'followers') row.disabled = true;  // nobody sees who: nothing to open
     else row.onclick = () => what === 'invite' ? showCollection(item.collection) : poem_id ? showPoem(poem_id) : openLinkedWork(art_id);
     return row;
@@ -3446,6 +3526,10 @@ function poemForm(poem, buttonText, done, cancel) {
     body.label.firstChild.textContent = isStory ? t('Story') : t('Poem');
     body.input.maxLength = isStory ? 30000 : 5000;  // the server's limits
   };
+  if (poem?.locked) {  // the server says no too
+    body.input.readOnly = kind.input.disabled = true;
+    addRule(body, t('Others went on from this haiku: its lines and its type stay as they are'));
+  }
   const isPublic = publicField(Boolean(poem?.public ?? true), t('Public: anyone can see it on your profile, and next to the work it’s about'));
   title.input.maxLength = 100;
   for (const { input } of [title, body]) {
@@ -3454,7 +3538,7 @@ function poemForm(poem, buttonText, done, cancel) {
     input.saved = input.value;  // see offerUnsaved()
   }
   if (draft) {
-    for (const [name, box] of Object.entries({ title, body, kind })) box.input.value = draft[name];
+    for (const [name, box] of Object.entries(poem?.locked ? { title } : { title, body, kind })) box.input.value = draft[name];
     isPublic.input.checked = draft.public;
   }
   const saveDraft = () => keepDraft(owner, about, [title, body].some(({ input }) => input.value !== input.saved)
@@ -3579,10 +3663,33 @@ const SHELF = {
 function stopSounds(but) {
   for (const sound of document.querySelectorAll('audio')) if (sound !== but) sound.pause();
 }
+// Its bar comes along into the window on top: under it, nobody could pause it
+function placeBar() {
+  const bar = $('now-playing');
+  const window = document.fullscreenElement || document.querySelector('#viewer[open], #account[open]');
+  if (!bar || bar.parentNode === (window || $('grid').parentNode)) return;
+  if (window) window.append(bar);
+  else $('grid').after(bar);
+}
+document.addEventListener('fullscreenchange', placeBar);
+new MutationObserver(placeBar).observe($('viewer'), { attributeFilter: ['open'] });
+new MutationObserver(placeBar).observe($('account'), { attributeFilter: ['open'] });
+// The card of the recording that plays now shows a pause sign, and says "Pause"
+function sayPlaying(cards = $('grid').children) {
+  const bar = $('now-playing');
+  for (const card of cards) {
+    if (!card.file) continue;
+    const plays = card.file === bar?.file && !bar.querySelector('audio').paused;
+    card.classList.toggle('playing', plays);
+    card.setAttribute('aria-label', (plays ? t`Pause ${card.title_}` : t`Play ${card.title_}`) + ', ' + t`Shared by ${card.by_}`);
+  }
+}
 // A recording of the wall plays at the bottom of the page, and goes on while you look at something else
 function playHere(thing, username, id) {
   const old = $('now-playing');
+  if (old?.file === thing.file) return old.querySelector('.sound button').click();  // the same card again: pause, or go on
   const box = make('section');
+  box.file = thing.file;
   box.id = 'now-playing';
   box.setAttribute('aria-label', t('Now playing'));
   const name = make('button', 'quiet', thing.title);
@@ -3595,20 +3702,29 @@ function playHere(thing, username, id) {
   close.onclick = () => {
     box.querySelector('audio').pause();
     box.remove();
-    (card?.isConnected ? card : $('grid')).focus({ preventScroll: true });
+    sayPlaying();
+    ($('viewer').open ? $('close') : $('account').open ? $('account-close') : card?.isConnected ? card : $('grid')).focus({ preventScroll: true });
   };
   const sound = soundPlayer(thing);
   box.append(name, close, sound);
   old?.querySelector('audio').pause();
   old?.remove();
   $('grid').after(box);
+  placeBar();
+  for (const event of ['play', 'pause', 'ended']) sound.querySelector('audio').addEventListener(event, () => sayPlaying());
   sound.querySelector('button').click();
   sound.querySelector('button').focus({ preventScroll: true });
 }
 
 for (const id of ['account', 'viewer']) $(id).addEventListener('close', () => {
   stopSounds($('now-playing')?.querySelector('audio'));
-  if (id === 'viewer' && pageShown === '#awake' && $('account').open) showAwake();  // you may have woken one up
+  if (id === 'viewer' && pageShown === '#awake' && $('account').open) showAwake().then(() => {  // you may have woken one up
+    const square = $('account-body').querySelector(`.squares [data-id="${lastSquare}"]`);
+    if (!square) return;
+    square.parentNode.querySelector('[tabindex="0"]').tabIndex = -1;
+    square.tabIndex = 0;
+    square.focus({ preventScroll: true });
+  });
   refreshDay();
 });
 
@@ -4065,6 +4181,13 @@ async function showWorkShelf(work) {
   box.hidden = false;
 }
 
+// Spots are on the work's first picture: back to it from another view
+let mySpot = () => {};         // shows the spot of the comment you're writing, if there is one
+async function firstPicture() {
+  const [first] = $('other-views').children;
+  if (first?.getAttribute('aria-current') === 'false') await first.onclick();
+}
+
 async function showWorkComments(work) {
   const box = $('work-comments');
   box.hidden = true;
@@ -4073,45 +4196,203 @@ async function showWorkComments(work) {
   const url = `/api/work/${work.id}/comments`;
   const said = await getJSON(url + '?last=3').catch(() => null);  // a long talk would hide the rest of the page
   if (!said || shown()[current] !== work) return;  // you moved on
-  fillComments(box, url, said, t`To say something about “${short(work.title)}”`);
+  fillComments(box, url, said, t`To say something about “${short(work.title)}”`, true);
   box.hidden = false;
+}
+
+// "@lina" is a way to her profile, if she was told
+function withNames({ body, names }, openProfile) {
+  const known = new Map(names.map(name => [name.toLowerCase(), name]));
+  return body.split(/(^|[^\w@.])(@\w{3,20})\b/).map(part => {
+    const name = part[0] === '@' && known.get(part.slice(1).toLowerCase());
+    if (!name) return part;
+    const link = make('button', 'quiet named', part);
+    link.onclick = openProfile(name);
+    return link;
+  });
+}
+
+// Type "@li": who it may be, under the box. Press one, and the name is written
+function suggestNames(box) {
+  const list = make('div', 'names');
+  list.setAttribute('role', 'group');
+  list.setAttribute('aria-label', t('People'));
+  let timer;
+  const typed = () => box.value.slice(0, box.selectionStart).match(/(?:^|[^\w@.])@(\w{2,20})$/)?.[1];
+  box.addEventListener('input', () => {
+    clearTimeout(timer);
+    const start = typed();
+    if (!start) return list.replaceChildren();
+    timer = setTimeout(async () => {
+      const people = await getJSON('/api/people?q=' + encodeURIComponent(start)).catch(() => []);
+      if (typed() !== start) return;
+      list.replaceChildren(...people.filter(({ username }) => username !== me?.username).slice(0, 4).map(({ username, display_name }) => {
+        const pick = make('button', 'quiet', display_name + ' ');
+        pick.type = 'button';
+        pick.append(make('span', 'soft', '@' + username));
+        pick.onclick = () => {
+          const end = box.selectionStart;
+          box.setRangeText(username + ' ', end - start.length, end, 'end');
+          list.replaceChildren();
+          box.focus();
+          box.dispatchEvent(new Event('input'));
+        };
+        return pick;
+      }));
+    }, 200);
+  });
+  return list;
 }
 
 const halfSaid = new Map();  // url -> { by, text }, a comment you began: still there when you come back, not for the next account
 // What people say about a work or under a poem, in order, and a box to answer. why = what the account is for
-function fillComments(box, url, { count, comments }, why) {
+// onPicture = a comment can point at a spot of it
+function fillComments(box, url, { count, total = count, comments }, why, onPicture = false) {
   const title = make('h3');
   const list = make('ul', 'comments');
   const countBy = by => {
-    count += by;
-    title.textContent = count ? t`Comments · ${count}` : t('Comments');
+    total += by;
+    title.textContent = total ? t`Comments · ${total}` : t('Comments');
   };
   const openProfile = username => () => $('viewer').open ? leaveViewer('#user/' + username) : showProfile(username);
-  const rowOf = comment => {
+  // A box under a comment, to answer it or to change it. What you typed waits in halfSaid, like in the big one
+  const smallForm = (key, label, before, button, send, closed) => {
+    const began = halfSaid.get(key);
+    const { label: box, input } = field(label, 'textarea', began ? began.text : before);
+    input.maxLength = 1000;
+    input.required = true;
+    input.rows = 2;
+    input.oninput = () => input.value.trim() && input.value !== before ? halfSaid.set(key, { by: me?.username, text: input.value }) : halfSaid.delete(key);
+    const form = makeForm('', [{ label: box, input }], button, async () => {
+      if (!me) {
+        onceLoggedIn = () => {};
+        onceLoggedIn.why = why;
+        return logInAgain();
+      }
+      await send(input.value);
+      halfSaid.delete(key);
+    });
+    form.classList.add('comment-form', 'small');
+    box.after(suggestNames(input));
+    const cancel = make('button', 'quiet', t('Cancel'));
+    cancel.type = 'button';
+    cancel.onclick = () => {
+      halfSaid.delete(key);
+      form.remove();
+      closed();
+    };
+    const buttons = make('div', 'two');
+    buttons.append(form.querySelector('[type=submit]'), cancel);
+    form.append(buttons);
+    return form;
+  };
+  const isMine = key => halfSaid.has(key) && [undefined, me?.username].includes(halfSaid.get(key).by);
+  const see = row => row.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+  // first = the comment this one answers, and its row
+  const rowOf = (comment, first) => {
+    const top = first?.comment || comment;
     const row = make('li');
+    row.dataset.id = comment.id;
+    // the whole conversation again, as it is now; the keyboard goes back to what you pressed
+    const refresh = async (id, button) => {
+      const old = first?.row || row;
+      const now = (await getJSON(`${url}?only=${top.id}`).catch(() => null))?.comments[0];
+      if (!now || !old.isConnected) return;
+      const fresh = rowOf(now);
+      old.replaceWith(fresh);
+      countBy(now.answers.length - top.answers.length);
+      const said = [fresh, ...fresh.querySelectorAll('li')].find(one => one.dataset.id === String(id));
+      if (!said) return;
+      said.querySelector(button)?.focus({ preventScroll: true });
+      see(said);
+    };
     const face = makeAvatar('avatar', comment.avatar);
     face.onclick = openProfile(comment.username);  // for a finger or a mouse: the name beside it is the real button
     const writer = make('button', 'quiet', comment.display_name);
     writer.onclick = openProfile(comment.username);
-    const body = make('p', '', comment.body);
+    const body = make('p');
+    body.append(...withNames(comment, openProfile));
     body.dir = 'auto';
-    const foot = make('div', 'soft', shortDate(comment.created));
+    const who = make('div', 'who');
+    who.append(writer, make('span', 'soft', shortDate(comment.created) + (comment.edited ? t(' · edited') : '')));
+    const foot = make('div', 'soft');
+    const heart = heartOf(comment, comment.username === me?.username, `/api/comments/${comment.id}`, t`the comment by ${comment.display_name}`, why);
+    const words = make('div');
+    const answer = make('button', 'quiet answer', t('Answer'));
+    answer.setAttribute('aria-label', t`Answer ${comment.display_name}`);
+    const answerKey = `${url}#answer${comment.id}`;
+    const openAnswer = () => {
+      const form = smallForm(answerKey, t`Your answer to ${comment.display_name}`, '', t('Answer'), async body => {
+        const { id } = await post(url, { body, answers: comment.id });
+        toast(t('Posted'));
+        halfSaid.delete(answerKey);
+        await refresh(id, '.answer');
+      }, () => {
+        answer.hidden = false;
+        answer.focus({ preventScroll: true });
+      });
+      answer.hidden = true;
+      foot.after(form);
+      return form;
+    };
+    answer.onclick = () => openAnswer().querySelector('textarea').focus();
+    foot.append(...[heart, answer].filter(Boolean));
+    if (comment.username === me?.username) {
+      const edit = make('button', 'quiet edit', t('Edit'));
+      edit.setAttribute('aria-label', t('Edit your comment'));
+      const editKey = `${url}#edit${comment.id}`;
+      const openEdit = () => {
+        const form = smallForm(editKey, t('Your comment'), comment.body, t('Save'), async text => {
+          await post(`/api/comments/${comment.id}/edit`, { body: text });
+          toast(t('Saved'));
+          halfSaid.delete(editKey);
+          await refresh(comment.id, '.edit');
+        }, () => {
+          body.hidden = foot.hidden = false;
+          edit.focus({ preventScroll: true });
+        });
+        body.hidden = foot.hidden = true;
+        body.after(form);
+        return form;
+      };
+      edit.onclick = () => openEdit().querySelector('textarea').focus();
+      foot.append(edit);
+      if (isMine(editKey)) setTimeout(openEdit);
+    }
+    if (isMine(answerKey)) setTimeout(openAnswer);
     if (comment.deletable) {
       const remove = make('button', 'quiet', t('Delete'));
       remove.setAttribute('aria-label', t`Delete the comment by ${comment.display_name}`);
       remove.onclick = async () => {
-        if (!confirm(t('Delete this comment? This cannot be undone.'))) return;
+        if (!confirm(comment.answers.length ? t('Delete this comment and its answers? This cannot be undone.') : t('Delete this comment? This cannot be undone.'))) return;
         if (!await postOrToast(`/api/comments/${comment.id}/delete`)) return;
+        if (spot && spot === comment.spot) showSpot(null);
         row.remove();
-        countBy(-1);
+        if (first) top.answers.splice(top.answers.indexOf(comment), 1);
+        countBy(-1 - comment.answers.length);
         title.tabIndex = -1;
         title.focus({ preventScroll: true });
       };
       foot.append(remove);
     }
+    if (onPicture && comment.spot) {
+      const see = make('button', 'quiet see-spot', t('See the spot'));
+      see.spot = comment.spot;
+      see.onclick = async () => {
+        if (spot === comment.spot && !spotMoved) return showSpot(null);  // again: enough seen
+        await firstPicture();
+        lookAt(comment.spot);
+        $('stage').scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+      };
+      foot.append(see);
+    }
     if (me && comment.username !== me.username) foot.append(reportButton('comment', comment.id, t`the comment by ${comment.display_name}`));
-    const words = make('div');
-    words.append(writer, body, foot);
+    words.append(who, body, foot);
+    if (comment.answers.length) {
+      const answers = make('ul', 'comments answers');
+      answers.append(...comment.answers.map(said => rowOf(said, { comment, row })));
+      words.append(answers);
+    }
     row.append(face, words);
     return row;
   };
@@ -4126,7 +4407,7 @@ function fillComments(box, url, { count, comments }, why) {
       if (!more.isConnected) return;
       if (!found) return toast(SERVER_DOWN);
       comments = [...found.comments, ...comments];
-      const rows = found.comments.map(rowOf);
+      const rows = found.comments.map(said => rowOf(said));
       more.remove();
       list.prepend(...rows);
       addEarlier(found.count - rows.length);
@@ -4139,7 +4420,9 @@ function fillComments(box, url, { count, comments }, why) {
   answer.input.maxLength = 1000;
   answer.input.required = true;
   answer.input.rows = 2;
-  answer.input.oninput = () => answer.input.value.trim() ? halfSaid.set(url, { by: me?.username, text: answer.input.value }) : halfSaid.delete(url);
+  let pointed = (!began?.by || began.by === me?.username) && began?.spot || null;
+  const keep = () => answer.input.value.trim() || pointed ? halfSaid.set(url, { by: me?.username, text: answer.input.value, spot: pointed }) : halfSaid.delete(url);
+  answer.input.oninput = keep;
   const form = makeForm('', [answer], t('Post'), async () => {
     const body = answer.input.value;
     if (!me) {  // what you typed waits here
@@ -4147,7 +4430,8 @@ function fillComments(box, url, { count, comments }, why) {
       onceLoggedIn.why = why;
       return logInAgain();
     }
-    const { id } = await post(url, { body });
+    const { id } = await post(url, { body, ...pointed && { spot: pointed } });
+    if (pointed) unpoint();
     const said = await getJSON(url).catch(() => null);
     halfSaid.delete(url);
     answer.input.value = '';
@@ -4160,8 +4444,53 @@ function fillComments(box, url, { count, comments }, why) {
     row.scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
   });
   form.classList.add('comment-form');
+  answer.label.after(suggestNames(answer.input));
+  const point = make('button', 'quiet point');
+  point.type = 'button';
+  const move = make('button', 'quiet point move', t('Move the spot'));
+  move.type = 'button';
+  const sayPoint = () => {
+    point.textContent = pointed ? t('Remove the spot') : t('Point at a spot');
+    move.hidden = !pointed;
+  };
+  const unpoint = () => {
+    pointed = null;
+    showSpot(null);
+    sayPoint();
+    keep();
+  };
+  const isElsewhere = () => Boolean($('other-views').querySelector('[aria-current=true]:not(:first-child)'));  // another view of the work
+  const place = () => showSpot(pointed, at => {
+    if (at) pointed = at;
+    else {  // done: on to the words
+      showSpot(pointed);
+      answer.input.focus({ preventScroll: true });
+      answer.input.scrollIntoView({ block: 'center', behavior: calm.matches ? 'auto' : 'smooth' });
+    }
+    keep();
+  });
+  point.onclick = () => pointed ? unpoint() : move.onclick();
+  move.onclick = async () => {
+    await firstPicture();
+    pointed ??= [500, 500];
+    sayPoint();
+    keep();
+    place();
+    $('spot').focus({ preventScroll: true });
+    $('stage').scrollIntoView({ block: 'nearest', behavior: calm.matches ? 'auto' : 'smooth' });
+    toast(t('Press the picture where you mean, then the ring to go on writing'));
+  };
+  if (onPicture) {
+    sayPoint();
+    const both = make('div', 'two');
+    both.append(move, point);
+    form.querySelector('.names').after(both);
+    mySpot = () => pointed && showSpot(pointed);
+    if (!isElsewhere()) mySpot();
+    answer.input.addEventListener('focus', () => isElsewhere() || mySpot());  // back from someone else's
+  }
   countBy(0);
-  list.append(...comments.map(rowOf));
+  list.append(...comments.map(said => rowOf(said)));
   box.replaceChildren(title, list, form);
   addEarlier(count - comments.length);
 }
@@ -4191,31 +4520,37 @@ async function showAdding(kind, id) {
 
 // The heart under a poem, and how many people like it. On your own: just how many (null = nobody yet)
 function likeOf(poem, mine) {
+  return heartOf(poem, mine, `/api/poems/${poem.id}`, poem.title, t`To like the poem “${short(poem.title)}”`, () => {
+    saveCount++;  // like a star: your profile under the viewer asks again
+    repaintPoem(poem.art?.id || poem.art_id || shown()[current]?.id);  // its card on the wall counts too
+  });
+}
+
+function heartOf(poem, mine, url, name, why, after = () => {}) {
   if (mine) return poem.likes ? make('span', 'like', plural(poem.likes, 'like')) : null;  // words: a heart would look like a button
   const heart = make('button', 'like');
   const count = make('span');
   const show = () => {
     count.textContent = poem.likes || '';
-    heart.setAttribute('aria-label', t`Like ${poem.title}: ${plural(poem.likes, 'like')}`);
+    heart.setAttribute('aria-label', t`Like ${name}: ${plural(poem.likes, 'like')}`);
     heart.ariaPressed = String(Boolean(poem.liked));
   };
   heart.append(iconOf('heart'), count);
   show();
   heart.title = t('Like');
   const logInFirst = () => {
-    onceLoggedIn = () => post(`/api/poems/${poem.id}/like`).catch(() => {});  // it's yours, or it's gone: the page says so
-    onceLoggedIn.why = t`To like the poem “${short(poem.title)}”`;
+    onceLoggedIn = () => post(url + '/like').catch(() => {});  // it's yours, or it's gone: the page says so
+    onceLoggedIn.why = why;
     logInAgain();
   };
   heart.onclick = async () => {
     if (!me) return logInFirst();
     heart.disabled = true;
     try {
-      const { likes } = await post(`/api/poems/${poem.id}/${poem.liked ? 'unlike' : 'like'}`);
+      const { likes } = await post(url + (poem.liked ? '/unlike' : '/like'));
       Object.assign(poem, { likes, liked: !poem.liked });
-      saveCount++;  // like a star: your profile under the viewer asks again
       show();
-      repaintPoem(poem.art?.id || poem.art_id || shown()[current]?.id);  // its card on the wall counts too
+      after();
     } catch (problem) {
       if (problem.message === LOGGED_OUT) return logInFirst();  // your session ended while you were reading
       toast(problem.message);
@@ -4666,7 +5001,7 @@ function turnsOf(poem) {
         }
         halfSaid.delete(url);
         await showPoem(poem.id);
-        focusable('.turns .verses:last-of-type')?.focus({ preventScroll: true });
+        focusable('.turns .verses')?.focus({ preventScroll: true });
         toast(t('Your lines are in the poem'));
       });
       canClose(form, () => {
@@ -4684,17 +5019,32 @@ function turnsOf(poem) {
 }
 
 // The museum wakes up: a square for each highlight, in color once someone here said something about it
+$('see-awake').onclick = () => showAwake();
+// You are the first to say something about a masterpiece
+let justWoke = null;
+function wokeUp({ id, title }) {
+  toast(t`You woke up “${short(title)}”`, {
+    label: t('See it'),
+    run: () => {
+      justWoke = id;
+      if ($('viewer').open) leaveViewer('#awake');
+      else showAwake();
+    },
+  });
+}
+let lastSquare = null;  // the one you pressed: the keyboard goes back there
 async function showAwake() {
   const museum = await fetchPage('/api/awake', '#awake', showAwake, []);
   if (!museum) return;
   const [on, yours] = [new Set(museum.awake), new Set(museum.yours)];
   const page = make('article', 'awake');
   page.append(make('h2', '', t('The museum wakes up')),
-    make('p', 'soft', t`${on.size.toLocaleString(LOCALE)} of ${plural(museum.works.length, 'masterpiece')} awake.` + ' ' + (yours.size ? t`${yours.size.toLocaleString(LOCALE)} thanks to you.` + ' ' : '')
+    make('p', 'soft', t`Awake: ${on.size.toLocaleString(LOCALE)} of ${plural(museum.works.length, 'masterpiece')}.` + ' ' + (yours.size ? t`${yours.size.toLocaleString(LOCALE)} thanks to you.` + ' ' : '')
       + t('A poem, a song or a few words wake one up. Press a square to see its work.')));
   const rooms = Map.groupBy ? Map.groupBy(museum.works, work => work[2]) : museum.works.reduce((map, work) => map.set(work[2], [...map.get(work[2]) || [], work]), new Map());
   let hue = 200;
-  for (const [department, works] of rooms) {
+  const awakeIn = ([, works]) => works.filter(([id]) => on.has(id)).length;
+  for (const [department, works] of [...rooms].sort((a, b) => awakeIn(b) - awakeIn(a))) {  // the rooms with light first
     const squares = make('div', 'squares');
     squares.style.setProperty('--hue', hue = (hue + 47) % 360);
     squares.setAttribute('role', 'group');
@@ -4704,7 +5054,11 @@ async function showAwake() {
       square.title = title;
       square.setAttribute('aria-label', title + ', ' + (yours.has(id) ? t('awake thanks to you') : on.has(id) ? t('awake') : t('asleep')));
       square.tabIndex = n ? -1 : 0;  // Tab goes from room to room, the arrows from work to work
-      square.onclick = () => openLinkedWork(id);
+      square.dataset.id = id;
+      square.onclick = () => {
+        lastSquare = id;
+        openLinkedWork(id);
+      };
       return square;
     }));
     squares.onkeydown = event => {
@@ -4720,6 +5074,14 @@ async function showAwake() {
     page.append(make('h3', '', `${t(department)} · ${works.filter(([id]) => on.has(id)).length} / ${works.length}`), squares);
   }
   showPage('#awake', t('The museum wakes up'), page);
+  const lit = page.querySelector(`[data-id="${justWoke}"]`);
+  justWoke = null;
+  if (!lit) return;
+  page.querySelectorAll('[tabindex="0"]').forEach(square => square.parentNode === lit.parentNode && (square.tabIndex = -1));
+  lit.tabIndex = 0;
+  lit.classList.add('lit');
+  lit.scrollIntoView({ block: 'center' });
+  lit.focus({ preventScroll: true });
 }
 
 // "Hang it": each line of a poem with a work that answers its words, then a walk from one to the next
@@ -4737,7 +5099,16 @@ async function showHung(id) {
   const tools = make('div', 'poem-tools');
   tools.append(walk);
   if (poem.public) tools.append(shareButton(location.origin + '/' + hash));
-  page.append(make('h2', '', poem.title), by, tools);
+  const keep = make('button', 'keep', t('Keep these works'));  // the writer chose others: everyone sees those
+  keep.hidden = true;
+  keep.onclick = async () => {
+    if (!await postOrToast(`/api/poems/${id}/hang`, { works: chosen.map(({ works, at }) => works[at].id) })) return;
+    keep.hidden = true;
+    walk.focus({ preventScroll: true });
+    toast(poem.public ? t('Kept: everyone sees these works') : t('Kept'));
+  };
+  page.append(make('h2', '', poem.title), by, tools, keep);
+  if (poem.more) page.append(make('p', 'soft', t`The first ${poem.lines.length} lines are here. The poem has ${poem.more} more.`));
   const chosen = poem.lines.filter(({ works }) => works.length).map(({ text, works }) => ({ text, works, at: 0 }));
   const visit = first => {
     viewing = chosen.map(({ text, works, at }) => ({ ...works[at], line: text }));
@@ -4748,15 +5119,24 @@ async function showHung(id) {
     const open = make('button', 'hung-picture');
     open.onclick = () => visit(n);
     const name = make('span', 'soft');
-    const paint = async (tries = line.works.length) => {
+    const paint = async (tries = line.works.length, again = 0) => {
       const work = line.works[line.at];
       name.textContent = [work.title, makerOf(work)].filter(Boolean).join(', ');
       open.setAttribute('aria-label', t('See the work: ') + work.title);
       const image = make('img');
       image.alt = '';
       open.replaceChildren(image);
+      open.classList.add('waiting');
       const images = await getImages(work).catch(() => null);
       if (work !== line.works[line.at]) return;
+      const failed = () => {  // like the wall: two more tries, then say so
+        if (work !== line.works[line.at] || !open.isConnected) return;
+        if (again < 2) return setTimeout(() => work === line.works[line.at] && open.isConnected && paint(tries, again + 1), (again + 1) * RETRY_AFTER);
+        open.replaceChildren(make('span', 'soft', t('Image did not load')));
+      };
+      image.onload = () => open.classList.remove('waiting');
+      image.onerror = failed;
+      if (!images) return failed();
       if (images && !images.small && tries > 1) {  // the Met has no picture of it: the next one
         line.at = (line.at + 1) % line.works.length;
         return paint(tries - 1);
@@ -4769,6 +5149,7 @@ async function showHung(id) {
     another.onclick = () => {
       line.at = (line.at + 1) % line.works.length;
       paint();
+      keep.hidden = !poem.mine;
     };
     const verse = versesOf({ kind: 'free', body: line.text });
     caption.append(verse, name);
@@ -4904,6 +5285,7 @@ function sayNight() {
   $('night').ariaPressed = String(isNight());
   $('night').title = t('Dark colors');
   $('night').setAttribute('aria-label', t('Dark colors'));
+  for (const row of document.querySelectorAll('.night-row')) row.textContent = isNight() ? t('Dark colors: on') : t('Dark colors: off');
 }
 $('night').onclick = () => {
   const night = !isNight();
@@ -4918,13 +5300,8 @@ $('night').hidden = !window.CSS?.supports('color', 'light-dark(#fff, #000)');
 sayNight();
 
 function nightRow() {
-  const row = make('button', 'quiet row');
-  const say = () => { row.textContent = isNight() ? t('Dark colors: on') : t('Dark colors: off'); };
-  row.onclick = () => {
-    $('night').click();
-    say();
-  };
-  say();
+  const row = make('button', 'quiet row night-row', isNight() ? t('Dark colors: on') : t('Dark colors: off'));
+  row.onclick = () => $('night').click();  // sayNight() says it here too
   return row;
 }
 
@@ -5109,7 +5486,12 @@ function resetFeedButton() {
 function exportButton() {
   const button = make('button', 'quiet row', t('Download my data'));
   // a download, not a step to another address: with your session over, the answer is an error, and would replace the page
-  button.onclick = () => Object.assign(make('a'), { href: '/api/export', download: '' }).click();
+  button.onclick = async () => {
+    const problem = await getJSON('/api/export/ready').then(() => null, error => error.message);
+    if (problem) return toast(problem === '401' ? LOGGED_OUT : problem === '429' ? t('Your data is already on its way') : SERVER_DOWN);
+    toast(t('Your data is being packed: the download starts by itself'));
+    Object.assign(make('a'), { href: '/api/export', download: '' }).click();
+  };
   return button;
 }
 
@@ -5961,7 +6343,7 @@ $('account-home').onclick = event => {
 
 // closing the tab or reloading with something half written, and no draft of it (only poems have one): the browser asks first
 addEventListener('beforeunload', event => {
-  if ($('account').open && unsavedBoxes().some(box => !isDraft(box))) event.preventDefault();
+  if ($('account').open && unsavedBoxes().some(box => !isDraft(box)) || [...halfSaid.values()].some(({ text }) => text.trim())) event.preventDefault();
 });
 
 // you left a page with text you typed and didn't save: a way back to it

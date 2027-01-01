@@ -68,6 +68,7 @@ function drawZoom() {
   keepInside();
   picture.style.transform = `translate(${moveX}px, ${moveY}px) scale(${zoom})`;
   stage.classList.toggle('zoomed', isZoomed());
+  placeSpot();
   $('zoom-level').textContent = Math.round(zoom * 100) + '%';
   $('zoom-out').disabled = zoom <= 1;
   $('zoom-in').disabled = zoom >= MAX_ZOOM;
@@ -87,6 +88,117 @@ function keepInside() {
   moveX = Math.min(Math.max(moveX, -limitX), limitX);
   moveY = Math.min(Math.max(moveY, -limitY), limitY);
 }
+
+// How big the whole picture is on the screen, before any zoom
+function artSize() {
+  if (!picture.naturalWidth) return [0, 0];  // not here yet
+  const fit = Math.min(picture.clientWidth / picture.naturalWidth, picture.clientHeight / picture.naturalHeight);
+  return [picture.naturalWidth * fit, picture.naturalHeight * fit];
+}
+
+
+// ========== A SPOT ==========
+
+// A comment can point at a spot of the picture: a ring that stays on it, whatever the zoom.
+// [x, y] in thousandths of the picture. onMove = it's yours to place: called with the new spot, or with nothing when you're done
+let spot = null;
+let spotMoved = null;
+
+function showSpot(at, onMove = null) {
+  spot = at;
+  spotMoved = at && onMove;
+  const ring = $('spot');
+  ring.hidden = !at;
+  ring.disabled = !spotMoved;
+  ring.title = spotMoved ? t('The spot: press it when it’s in place') : '';
+  ring.setAttribute('aria-label', spotMoved ? t('The spot: move it with the arrow keys, then press Enter') : t('The spot'));
+  stage.classList.toggle('pointing', Boolean(spotMoved));
+  for (const button of document.querySelectorAll('.see-spot')) button.textContent = at && !onMove && button.spot === at ? t('Hide the spot') : t('See the spot');
+  if (at) placeSpot();
+}
+
+function placeSpot() {
+  if (!spot) return;
+  const [width, height] = artSize();
+  $('spot').hidden = !width;  // until the picture is here
+  $('spot').style.transition = picture.style.transition;  // the same glide as the picture: they move together
+  $('spot').style.transform = `translate(${moveX + (spot[0] / 1000 - .5) * width * zoom}px, ${moveY + (spot[1] / 1000 - .5) * height * zoom}px)`;
+}
+
+function lookAt(at) {
+  showSpot(at);
+  const [width, height] = artSize();
+  if (!width) return picture.addEventListener('load', () => spot === at && lookAt(at), { once: true });
+  glide(600);
+  zoom = Math.max(zoom, 2.5);
+  moveX = -(at[0] / 1000 - .5) * width * zoom;
+  moveY = -(at[1] / 1000 - .5) * height * zoom;
+  fullDetail();
+  drawZoom();
+}
+
+function moveSpot(x, y) {
+  spot = [x, y].map(n => Math.round(Math.min(Math.max(n, 0), 1000)));
+  $('spot').style.transition = '';
+  placeSpot();
+  spotMoved(spot);
+}
+
+// The ring follows a finger or a mouse, and a press on it that doesn't move ends it. The picture under it stays where it is
+let held = null;               // from the middle of the ring to your finger
+let carried = false;
+$('spot').addEventListener('pointerdown', event => {
+  if (!spotMoved || event.button !== 0) return;
+  event.stopPropagation();
+  const [x, y] = pointOf(event);
+  const [width, height] = artSize();
+  held = [x - moveX - (spot[0] / 1000 - .5) * width * zoom, y - moveY - (spot[1] / 1000 - .5) * height * zoom, event.clientX, event.clientY];
+  carried = false;
+  $('spot').setPointerCapture(event.pointerId);
+});
+$('spot').addEventListener('pointermove', event => {
+  if (!held || !spotMoved) return;
+  event.stopPropagation();
+  carried ||= Math.hypot(event.clientX - held[2], event.clientY - held[3]) > 8;
+  if (carried) moveSpotTo(pointOf(event)[0] - held[0], pointOf(event)[1] - held[1]);
+});
+$('spot').addEventListener('lostpointercapture', () => { held = null; });
+
+function moveSpotTo(x, y) {
+  const [width, height] = artSize();
+  if (width) moveSpot(((x - moveX) / zoom / width + .5) * 1000, ((y - moveY) / zoom / height + .5) * 1000);
+}
+
+let pressedAt = null;          // where the finger went down: a drag or a swipe isn't a press
+stage.addEventListener('pointerdown', event => { pressedAt = fingers.size > 1 ? null : [event.clientX, event.clientY]; });
+stage.addEventListener('click', event => {
+  if (!spotMoved || isOnZoomButtons(event)) return;
+  if (event.target === $('spot')) {
+    if (carried) carried = false;
+    else spotMoved();
+    return;
+  }
+  if (!pressedAt || Math.hypot(event.clientX - pressedAt[0], event.clientY - pressedAt[1]) > 8) return;
+  moveSpotTo(...pointOf(event));
+});
+$('spot').addEventListener('keydown', event => {
+  const [x, y] = ARROWS[event.key] || [];
+  if (x === undefined || !spotMoved) return;
+  event.preventDefault();
+  event.stopPropagation();     // not the next work
+  const far = event.shiftKey ? 100 : 20;
+  carried = false;
+  moveSpot(spot[0] - x * far, spot[1] - y * far);
+  // zoomed in, the picture comes along: the ring stays where you see it
+  const [width, height] = artSize();
+  const out = (at, room) => at - Math.min(Math.max(at, 30 - room / 2), room / 2 - 30);
+  const [outX, outY] = [out(moveX + (spot[0] / 1000 - .5) * width * zoom, stage.clientWidth), out(moveY + (spot[1] / 1000 - .5) * height * zoom, stage.clientHeight)];
+  if (!outX && !outY) return;
+  moveX -= outX;
+  moveY -= outY;
+  drawZoom();
+});
+
 
 // Mouse position, measured from the center of the stage.
 function pointOf(event) {
@@ -225,7 +337,7 @@ stage.addEventListener('lostpointercapture', event => {
 // ========== DOUBLE-CLICK, BUTTONS, KEYS ==========
 
 stage.addEventListener('dblclick', event => {
-  if (isOnZoomButtons(event)) return;
+  if (isOnZoomButtons(event) || spotMoved) return;  // two quick presses to place a spot
   glide();
   if (isZoomed()) resetZoom();
   else setZoom(DOUBLE_CLICK_ZOOM, ...pointOf(event));

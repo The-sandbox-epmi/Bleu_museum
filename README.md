@@ -59,13 +59,17 @@ Then share the `https://` address: old `http://` links stop answering. With a ce
 - **Follow people:** follow someone, and what they make is on your **Following** wall, the newest first. Your profile suggests people who like the same artists. Everyone sees how many follow someone, never who.
 - **Talk:** say something under a poem, a story or a work. You can delete what you said, and anything under your own poem. A private poem's comments are as private as it is.
 - **News:** a number on your name says what happened: a comment under your poem, an answer after yours, new hearts, new followers (how many, never who). Your profile lists the last 30 days. **Following** has its own number: what they made since you last looked.
+- **Answer** a comment, give it a **heart**, or **edit** yours: it then says "edited". Answers stand under the comment, one level deep.
+- **@name** in a comment is a link to that person, and their news says you spoke of them. Names come as you type.
+- **Look here:** under a work, "Point at a spot" puts a ring on the picture, and it goes with your comment. "See the spot" takes others there.
+- **Memories:** what you made here 1, 3 or 6 months ago, or some years ago today, waits on your profile. **Your year in the museum** counts what you opened, saved, wrote and recorded. Only you see them.
 - **The work of the day:** a highlight nobody here has written, sung or said anything about, the same for everyone. Whoever answers first gets their name on it until midnight (UTC).
 - **Shared collections:** invite people by username at the bottom of a collection. They save works in it and can take out their own; its pictures, name and order stay yours. Everyone sees how many fill it, only those in it see who. Someone who says no can be asked again after a month.
 - **The visit with your voices:** press Play on a collection, and what its people recorded about each work is played with it. The next work comes when the voice ends.
 - **Your turn:** under a public haiku, go on from it: 2 lines, then someone 3, up to 5 turns. Never two in a row by the same person. Once others went on from it, the haiku's lines stay as they are.
-- **The museum wakes up:** a small square for each highlight, hollow until someone here answers it with a poem, a song or a few words. Yours have a dot.
+- **The museum wakes up** (the way in is above the wall): a small square for each highlight, hollow until someone here answers it with a poem, a song or a few words. Yours have a dot. Be the first to answer one, and you see it light up.
 - **Dark colors:** like the computer's setting, or with the moon at the top (Settings has it too).
-- **Hang it:** each line of a poem gets a work that answers its words (8 lines at most, English and French). "Another one" changes a work, "Walk through it" shows them one after the other with their line.
+- **Hang it:** each line of a poem gets a work that answers its words (8 lines at most, English and French). "Another one" changes a work, "Keep these works" makes the writer's choice stay for everyone, "Walk through it" shows them one after the other with their line.
 - **Recordings on the wall** play at the bottom of the page while you go on looking. A song, a book or a recording about a work shows that work.
 - **Block** someone from the bottom of their profile: you don't see each other's comments, and can't follow or answer each other. They aren't told. **Report** what shouldn't be here: whoever runs the server hears of it.
 - **Songs and books:** on your profile, the ones you like, with a link and a word about why. Tie one to a work or an artist, and it shows next to that art in the viewer (**Add…** there). Public or private. **Edit**, beside the title on your profile, shows Edit and Delete on each. A link opens the other site in a new tab: nothing plays by itself.

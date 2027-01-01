@@ -15,7 +15,7 @@ import time
 import unicodedata
 from collections import Counter
 from contextlib import closing, suppress
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 if not hasattr(hashlib, "scrypt"):  # else the site opens, and every signup and login fails
@@ -135,6 +135,14 @@ CREATE TABLE IF NOT EXISTS views (
     seen    TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (user_id, art_id)
 );
+-- how often you opened a work in each year, for "Your year". views only knows the last time
+CREATE TABLE IF NOT EXISTS opened (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    year    INTEGER NOT NULL,
+    art_id  INTEGER NOT NULL,
+    count   INTEGER NOT NULL DEFAULT 1,
+    PRIMARY KEY (user_id, year, art_id)
+) WITHOUT ROWID;
 -- two-step login backups: lost the phone? each of these works once instead of the app's code
 CREATE TABLE IF NOT EXISTS recovery_codes (
     user_id   INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -206,6 +214,21 @@ CREATE TABLE IF NOT EXISTS comments (
 CREATE INDEX IF NOT EXISTS comments_poem ON comments(poem_id);
 CREATE INDEX IF NOT EXISTS comments_art ON comments(art_id);
 CREATE INDEX IF NOT EXISTS comments_user ON comments(user_id, created);
+CREATE TABLE IF NOT EXISTS comment_hearts (
+    comment_id INTEGER NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    added      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (comment_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS comment_hearts_user ON comment_hearts(user_id);
+-- "@lina" in a comment: her news says so
+CREATE TABLE IF NOT EXISTS mentions (
+    comment_id INTEGER NOT NULL REFERENCES comments(id) ON DELETE CASCADE,
+    user_id    INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    added      TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (comment_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS mentions_user ON mentions(user_id);
 -- the work of the day, once chosen
 CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, art_id INTEGER NOT NULL);
 -- whose new things you want to see. Everyone sees how many follow someone, never who
@@ -243,7 +266,7 @@ CREATE TABLE IF NOT EXISTS turns (
     body    TEXT NOT NULL,
     created TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
--- who said no to an invitation, or left: not asked again for a month
+-- who said no to an invitation, or left: not asked again for a month (a day, if the owner took them out)
 CREATE TABLE IF NOT EXISTS refusals (
     collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
     user_id       INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -334,6 +357,16 @@ def init():
             for column in ("news_seen", "wall_seen"):
                 con.execute(f"ALTER TABLE profiles ADD COLUMN {column} TEXT")
                 con.execute(f"UPDATE profiles SET {column} = datetime('now')")  # not everything from before at once
+        if "spot" not in columns("comments"):  # "x,y" in thousandths of the work's first picture: what the comment points at
+            con.execute("ALTER TABLE comments ADD COLUMN spot TEXT")
+        if not con.execute("SELECT 1 FROM opened LIMIT 1").fetchone():  # begins with what we know: the last time you opened each work
+            con.execute("INSERT INTO opened (user_id, year, art_id, count) SELECT user_id, strftime('%Y', seen), art_id, count FROM views")
+        if "answers" not in columns("comments"):  # the comment it answers: one level deep
+            con.execute("ALTER TABLE comments ADD COLUMN answers INTEGER REFERENCES comments(id) ON DELETE CASCADE")
+            con.execute("ALTER TABLE comments ADD COLUMN edited INTEGER NOT NULL DEFAULT 0")
+            con.execute("CREATE INDEX comments_answers ON comments(answers)")
+        if "hung" not in columns("poems"):  # the works its writer chose for its lines: [[line, art id], …]
+            con.execute("ALTER TABLE poems ADD COLUMN hung TEXT")
         if "file" not in columns("shelf"):
             con.execute("ALTER TABLE shelf ADD COLUMN file TEXT")
         if "seconds" not in columns("shelf"):
@@ -810,10 +843,23 @@ def files_of(con, uid):
 
 
 def files_to_export(uid):
-    """[(its name in the zip, where it is)]: your pictures, your avatar and your recordings."""
+    """[(its name in the zip, where it is)]: your pictures, your avatar and your recordings, each by its title."""
     with closing(connect()) as con:
-        files = [name for name in files_of(con, uid) if name]
-    return [(("recordings/" if name.endswith((".mp3", ".m4a")) else "pictures/") + name, UPLOADS / name) for name in sorted(files)]
+        files = con.execute("""SELECT 'recordings/' AS folder, file AS name, title FROM shelf WHERE user_id = :me AND file IS NOT NULL
+                               UNION ALL SELECT 'pictures/', p.filename, p.title FROM pics p JOIN collections c ON c.id = p.collection_id WHERE c.user_id = :me
+                               UNION ALL SELECT 'pictures/', avatar, 'Your avatar' FROM profiles WHERE user_id = :me AND avatar IS NOT NULL""", {"me": uid}).fetchall()
+    out, taken = [], set()
+    for folder, name, title in files:
+        title = re.sub(r"[^\w\-,'’&() ]+", " ", title or "").strip()[:100].strip() or "Untitled"
+        if re.fullmatch(r"con|prn|aux|nul|(com|lpt)\d", title, re.I):  # Windows keeps these names for itself
+            title += "_"
+        inside, n = folder + title + Path(name).suffix, 1
+        while inside.lower() in taken:
+            n += 1
+            inside = f"{folder}{title} ({n}){Path(name).suffix}"
+        taken.add(inside.lower())
+        out.append((inside, UPLOADS / name))
+    return out
 
 
 def delete_account(uid, password):
@@ -836,6 +882,9 @@ COVER = """(SELECT kind || ':' || value FROM
                UNION ALL
                SELECT 'pic', filename, position, id FROM pics WHERE collection_id = c.id)
             ORDER BY position, id LIMIT 1)"""
+
+
+LOCKED = "EXISTS (SELECT 1 FROM turns WHERE poem_id = m.id AND user_id <> m.user_id) AS locked"  # others went on from it: see edit_poem()
 
 
 def profile(username, viewer):
@@ -862,7 +911,7 @@ def profile(username, viewer):
             c["cover_pic"] = value if kind == "pic" else None
         out["artists"] = artists_of(con, p["id"])
         out["poems"] = [dict(r) for r in con.execute(
-            f"SELECT id, title, substr(body, 1, {POEM_START}) AS body, length(body) > {POEM_START} AS cut, public, art_id, kind, pinned, {LIKES} FROM poems m WHERE user_id = ? AND (public = 1 OR ?) ORDER BY pinned DESC, id DESC",
+            f"SELECT id, title, substr(body, 1, {POEM_START}) AS body, length(body) > {POEM_START} AS cut, public, art_id, kind, pinned, {LOCKED}, {LIKES} FROM poems m WHERE user_id = ? AND (public = 1 OR ?) ORDER BY pinned DESC, id DESC",
             (viewer, p["id"], mine))]
         out["shelf"] = [dict(r) for r in con.execute(
             f"SELECT {THING} FROM shelf s WHERE user_id = ? AND (public = 1 OR ?) ORDER BY id DESC", (p["id"], mine))]
@@ -929,7 +978,7 @@ def export_data(uid):
             "sessions": rows("SELECT created, expires, ip, ua FROM sessions WHERE user_id = ? ORDER BY id"),
             "collections": collections,
             "favorite_artists": rows("SELECT name, added FROM favorite_artists WHERE user_id = ? ORDER BY rowid"),
-            "poems": rows("SELECT title, body, kind, public, pinned, art_id, created FROM poems WHERE user_id = ? ORDER BY id"),
+            "poems": rows("SELECT title, body, kind, public, pinned, art_id, created, hung FROM poems WHERE user_id = ? ORDER BY id"),
             "songs_and_books": rows("""SELECT kind, title, maker, link, note, art_id, artist, public, created, file
                                        FROM shelf WHERE user_id = ? ORDER BY id"""),
             "liked_poems": rows("""SELECT l.poem_id, CASE WHEN m.public THEN m.title END AS title, l.added  -- private now: its title too
@@ -937,17 +986,70 @@ def export_data(uid):
             "lines_after_a_haiku": rows("SELECT poem_id, body, created FROM turns WHERE user_id = ? AND body <> '' ORDER BY id"),
             "collections_you_share": rows("""SELECT c.id, c.name, u.username AS owner, m.joined, m.added FROM members m JOIN collections c ON c.id = m.collection_id
                                              JOIN users u ON u.id = c.user_id WHERE m.user_id = ? ORDER BY m.rowid"""),
+            "collections_you_said_no_to_or_left": rows("SELECT collection_id, said FROM refusals WHERE user_id = ? ORDER BY said"),
             "works_you_saved_there": rows("SELECT collection_id, art_id, created FROM collection_items WHERE by_user = ? ORDER BY id"),
             "people_you_blocked": rows("""SELECT u.username, b.added FROM blocks b JOIN users u ON u.id = b.blocked
                                           WHERE b.blocker = ? ORDER BY b.rowid"""),
             "your_reports": rows("SELECT kind, thing, reason, created FROM reports WHERE user_id = ? ORDER BY id"),
-            "comments": rows("SELECT body, poem_id, art_id, created FROM comments WHERE user_id = ? ORDER BY id"),
+            "comments": rows("SELECT id, body, poem_id, art_id, spot, answers, edited, created FROM comments WHERE user_id = ? ORDER BY id"),
+            "hearts_you_gave_to_comments": rows("SELECT comment_id, added FROM comment_hearts WHERE user_id = ? ORDER BY added"),
             "people_you_follow": rows("""SELECT u.username, f.added FROM follows f JOIN users u ON u.id = f.followed
                                          WHERE f.follower = ? ORDER BY f.rowid"""),
+            "opened_each_year": rows("SELECT year, art_id, count FROM opened WHERE user_id = ? ORDER BY year, count DESC"),
             "opened": rows("SELECT art_id, count, seen FROM views WHERE user_id = ? ORDER BY seen DESC"),
             "not_interested": rows("SELECT art_id, added FROM hidden WHERE user_id = ? ORDER BY added DESC"),
             "security_events": activity(uid, limit=1000),  # the audit log keeps your IPs too: that's your data
         }
+
+
+def memories(uid, today=None, away=0):
+    """What you made here on this day, 1, 3 or 6 months ago and each year before: 3 at most, the oldest first. Only for you.
+    away = the minutes between London's clock and yours: just after midnight, it's already another day for you."""
+    today = today or (datetime.now(timezone.utc) + timedelta(minutes=away)).date()
+    ago = {}  # day -> how many months
+    for months in (1, 3, 6, *range(12, 12 * 30, 12)):
+        year, month = divmod(today.year * 12 + today.month - 1 - months, 12)
+        with suppress(ValueError):  # no 31 June
+            ago[date(year, month + 1, today.day).isoformat()] = months
+        if (today.month, today.day) == (2, 28) and months >= 12 and today.year % 4:  # 29 February comes back each year
+            with suppress(ValueError):
+                ago[date(year, 2, 29).isoformat()] = months
+    with closing(connect()) as con:
+        found = con.execute(f"""
+            SELECT 'poem' AS what, id AS poem_id, art_id, title AS words, created, kind FROM poems WHERE user_id = :me
+            UNION ALL SELECT kind, NULL, art_id, title, created, NULL FROM shelf WHERE user_id = :me
+            UNION ALL SELECT 'comment', m.poem_id, m.art_id, m.body, m.created, NULL FROM comments m LEFT JOIN poems p ON p.id = m.poem_id
+                      WHERE m.user_id = :me AND (p.id IS NULL OR p.public = 1 OR p.user_id = :me)
+            ORDER BY created""", {"me": uid}).fetchall()
+    day_of = lambda r: (datetime.fromisoformat(r["created"]) + timedelta(minutes=away)).date().isoformat()
+    return [{**dict(r), "words": r["words"][:140], "months": ago[day_of(r)]} for r in found if day_of(r) in ago][:3]
+
+
+def year_of(uid, year, away=0):
+    """What you did here in a year, for you alone: how many of each thing, the works that counted, and your busiest month.
+    away: see memories()."""
+    begins = lambda y: str(datetime(y, 1, 1) - timedelta(minutes=away))  # your midnight, on the clock of the server
+    during = {"me": uid, "from": begins(year), "to": begins(year + 1), "year": year, "away": f"{away} minutes"}
+    with closing(connect()) as con:
+        def made(table, columns="1", more=""):
+            return con.execute(f"SELECT {columns}, strftime('%m', created, :away) AS month FROM {table} WHERE user_id = :me AND created >= :from AND created < :to {more}", during).fetchall()
+        poems, comments = made("poems", "id, title, body, kind"), made("comments")
+        things, turns = made("shelf", "kind"), made("turns", "body", "AND body <> ''")
+        saved = con.execute("""SELECT i.art_id, strftime('%m', i.created, :away) AS month FROM collection_items i JOIN collections c ON c.id = i.collection_id
+                               WHERE coalesce(i.by_user, c.user_id) = :me AND i.created >= :from AND i.created < :to""", during).fetchall()
+        opened = con.execute("SELECT art_id, count FROM opened WHERE user_id = :me AND year = :year ORDER BY count DESC, art_id", during).fetchall()
+        hearts = con.execute("""SELECT count(*) FROM poem_likes l JOIN poems p ON p.id = l.poem_id
+                                WHERE p.user_id = :me AND l.user_id <> :me AND l.added >= :from AND l.added < :to""", during).fetchone()[0]
+        loved = con.execute("""SELECT p.id, p.title, p.kind, count(*) AS hearts FROM poem_likes l JOIN poems p ON p.id = l.poem_id
+                               WHERE p.user_id = :me AND l.user_id <> :me AND l.added >= :from AND l.added < :to GROUP BY p.id ORDER BY hearts DESC, p.id LIMIT 1""", during).fetchone()
+        joined = con.execute("SELECT datetime(created, :away) FROM users WHERE id = :me", during).fetchone()[0]
+    months = Counter(r["month"] for r in (*poems, *comments, *things, *turns, *saved))
+    kinds = Counter(r["kind"] for r in things)
+    return {"year": year, "since": int(joined[:4]), "poems": len(poems), "words": sum(len(p["body"].split()) for p in (*poems, *turns)), "comments": len(comments),
+            "songs": kinds["song"], "books": kinds["book"], "recordings": kinds["recording"], "turns": len(turns), "hearts": hearts,
+            "loved": dict(loved) if loved else None, "saved": len({r["art_id"] for r in saved}), "opened": len(opened),
+            "month": int(min(months, key=lambda m: (-months[m], m))) if months else None,
+            "top": [r["art_id"] for r in opened[:6]], "works": list({r["art_id"] for r in (*saved, *opened)})}
 
 
 def names(viewer=None):
@@ -1133,7 +1235,7 @@ def poem_fields(title, body, public, art_id, kind):
 def poem(poem_id, viewer):
     """One poem and who wrote it. A private one is only for its writer."""
     with closing(connect()) as con:
-        row = con.execute(f"""SELECT m.id, m.title, m.body, m.public, m.art_id, m.kind, m.user_id = ? AS mine, u.username, p.display_name, {LIKES}
+        row = con.execute(f"""SELECT m.id, m.title, m.body, m.public, m.art_id, m.kind, m.user_id = ? AS mine, u.username, p.display_name, {LOCKED}, {LIKES}
                              FROM poems m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = u.id
                              WHERE m.id = ? AND (m.public = 1 OR m.user_id = ?)""", (viewer or 0, viewer, poem_id, viewer or 0)).fetchone()
         if not row:
@@ -1331,22 +1433,32 @@ def like_poem(uid, poem_id, on):
 
 def news(con, uid):
     """What happened to you in the last 30 days, the latest first, 21 at most of each kind: [{what, created, new, …}].
-    what = comment (with who, their words and where) under your poem, or after you in a talk; hearts (how many a poem has); followers
+    what = comment (with who, their words and where) under your poem, after you in a talk, or with your @name in it (named); hearts (how many a poem has); followers
     (how many you have); invite (to fill someone's collection); turn (who went on from your
     haiku, or after you). Who gave a heart or follows you isn't told: nobody sees that."""
     apart = ",".join(map(str, apart_from(con, uid)))
     found = [dict(r) for r in con.execute(f"""
-        SELECT 'comment' AS what, m.created, m.poem_id, m.art_id, substr(m.body, 1, 200) AS text, u.username, w.display_name, w.avatar,
-               p.title, coalesce(p.user_id = :viewer, 0) AS yours
+        SELECT 'comment' AS what, max(m.created, coalesce((SELECT added FROM mentions WHERE comment_id = m.id AND user_id = :viewer), '')) AS created, m.poem_id, m.art_id, substr(m.body, 1, 200) AS text, u.username, w.display_name, w.avatar,
+               p.title, coalesce(p.user_id = :viewer, 0) AS yours, m.id IN (SELECT comment_id FROM mentions WHERE user_id = :viewer) AS named,
+               coalesce(m.answers IN (SELECT id FROM comments WHERE user_id = :viewer), 0) AS answered
         FROM comments m JOIN users u ON u.id = m.user_id JOIN profiles w ON w.user_id = m.user_id LEFT JOIN poems p ON p.id = m.poem_id
-        WHERE m.user_id <> :viewer AND m.user_id NOT IN ({apart}) AND {NOT_BLOCKED} AND m.created > datetime('now', '-30 days')
+        WHERE m.id IN (SELECT id FROM comments WHERE poem_id IN (SELECT id FROM poems WHERE user_id = :viewer UNION SELECT poem_id FROM comments WHERE user_id = :viewer)
+                       UNION SELECT id FROM comments WHERE art_id IN (SELECT art_id FROM comments WHERE user_id = :viewer)
+                       UNION SELECT comment_id FROM mentions WHERE user_id = :viewer)  -- only these: not everyone's
+          AND m.user_id <> :viewer AND m.user_id NOT IN ({apart}) AND {NOT_BLOCKED} AND m.created > datetime('now', '-30 days')
           AND (p.user_id = :viewer
                OR (p.public = 1 AND p.user_id NOT IN ({apart}) AND m.id > (SELECT min(id) FROM comments WHERE user_id = :viewer AND poem_id = m.poem_id))
-               OR m.id > (SELECT min(id) FROM comments WHERE user_id = :viewer AND art_id = m.art_id))
+               OR m.id > (SELECT min(id) FROM comments WHERE user_id = :viewer AND art_id = m.art_id)
+               OR (m.id IN (SELECT comment_id FROM mentions WHERE user_id = :viewer) AND (p.id IS NULL OR p.public = 1 AND p.user_id NOT IN ({apart}))))
         ORDER BY m.id DESC LIMIT 21""", {"viewer": uid})]
     found += [dict(r) for r in con.execute("""
         SELECT 'hearts' AS what, max(l.added) AS created, l.poem_id, p.title, count(*) AS count FROM poems p JOIN poem_likes l ON l.poem_id = p.id
         WHERE p.user_id = ? GROUP BY p.id HAVING max(l.added) > datetime('now', '-30 days') ORDER BY 2 DESC LIMIT 21""", (uid,))]
+    found += [dict(r) for r in con.execute(f"""
+        SELECT 'comment hearts' AS what, max(l.added) AS created, m.poem_id, m.art_id, substr(m.body, 1, 200) AS text, count(*) AS count
+        FROM comments m JOIN comment_hearts l ON l.comment_id = m.id LEFT JOIN poems p ON p.id = m.poem_id
+        WHERE m.user_id = :me AND l.user_id NOT IN ({apart}) AND (p.id IS NULL OR p.public = 1 OR p.user_id = :me)
+        GROUP BY m.id HAVING max(l.added) > datetime('now', '-30 days') ORDER BY 2 DESC LIMIT 21""", {"me": uid})]
     found += [dict(r) for r in con.execute("""
         SELECT 'followers' AS what, max(added) AS created, count(*) AS count FROM follows WHERE followed = ?
         HAVING max(added) > datetime('now', '-30 days')""", (uid,))]
@@ -1390,6 +1502,26 @@ def answered(uid=None):
     with closing(connect()) as con:
         return {r[0] for r in con.execute(f"""SELECT art_id FROM poems WHERE public = 1 {whose} UNION SELECT art_id FROM shelf WHERE public = 1 {whose}
                                               UNION SELECT art_id FROM comments WHERE 1 {whose}""", {"uid": uid})}
+
+
+def is_answered(art_id):
+    """answered(), for one work."""
+    with closing(connect()) as con:
+        return bool(con.execute("""SELECT EXISTS (SELECT 1 FROM poems WHERE public = 1 AND art_id = :id) OR EXISTS (SELECT 1 FROM shelf WHERE public = 1 AND art_id = :id)
+                                   OR EXISTS (SELECT 1 FROM comments WHERE art_id = :id)""", {"id": art_id}).fetchone()[0])
+
+
+def hung(poem_id):
+    """The works its writer chose for the lines of a poem: {(place, line): art id}. A line that changed isn't there any more."""
+    with closing(connect()) as con:
+        row = con.execute("SELECT hung FROM poems WHERE id = ?", (poem_id,)).fetchone()
+    return {(n, line): art_id for n, (line, art_id) in enumerate(json.loads(row["hung"] or "[]"))} if row else {}
+
+
+def keep_hung(uid, poem_id, chosen):
+    with closing(connect()) as con, con:
+        if not con.execute("UPDATE poems SET hung = ? WHERE id = ? AND user_id = ?", (json.dumps(chosen), poem_id, uid)).rowcount:
+            raise Bad(404, "No such poem")
 
 
 def work_of_day(day, choose):
@@ -1515,23 +1647,36 @@ def seen_poem(con, poem_id, viewer):
     return row["user_id"]
 
 
-def comments(viewer, poem_id=None, art_id=None, before=0, limit=20):
-    """The last ones, in the order they were said. before = an id: the ones just before it.
-    count = how many there are up to there. deletable: yours, and everything under your own poem."""
+def comments(viewer, poem_id=None, art_id=None, before=0, limit=20, only=0):
+    """The last ones, in the order they were said, each with its answers. before = an id: the ones just before it. only = an id: just that one.
+    count = how many there are up to there, without the answers; total = with them. deletable: yours, and everything under your own poem."""
     column, about = ("poem_id", poem_id) if poem_id else ("art_id", art_id)
     with closing(connect()) as con:
         writer = seen_poem(con, poem_id, viewer) if poem_id else None
-        where = f"m.{column} = :about AND (:before = 0 OR m.id < :before) AND {NOT_BLOCKED} AND m.user_id NOT IN ({','.join(map(str, apart_from(con, viewer)))})"
-        values = {"about": about, "before": before, "viewer": viewer, "limit": limit}
-        count = con.execute(f"SELECT count(*) FROM comments m WHERE {where}", values).fetchone()[0]
-        rows = con.execute(f"""SELECT m.id, m.body, m.created, m.user_id, u.username, p.display_name, p.avatar FROM comments m
-                               JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = m.user_id
-                               WHERE {where} ORDER BY m.id DESC LIMIT :limit""", values).fetchall()
-    out = []
-    for row in map(dict, reversed(rows)):
-        by = row.pop("user_id")
-        out.append({**row, "deletable": viewer is not None and viewer in (by, writer)})
-    return {"count": count, "comments": out}
+        where = f"m.{column} = :about AND {NOT_BLOCKED} AND m.user_id NOT IN ({','.join(map(str, apart_from(con, viewer)))})"
+        values = {"about": about, "before": before, "viewer": viewer, "limit": limit, "only": only}
+        firsts = f"{where} AND m.answers IS NULL AND (:before = 0 OR m.id < :before) AND (:only = 0 OR m.id = :only)"
+        count = con.execute(f"SELECT count(*) FROM comments m WHERE {firsts}", values).fetchone()[0]
+        ask = """SELECT m.id, m.body, m.created, m.spot, m.answers, m.edited, m.user_id, u.username, p.display_name, p.avatar,
+                        (SELECT count(*) FROM comment_hearts WHERE comment_id = m.id) AS likes,
+                        EXISTS (SELECT 1 FROM comment_hearts WHERE comment_id = m.id AND user_id = :viewer) AS liked
+                 FROM comments m JOIN users u ON u.id = m.user_id JOIN profiles p ON p.user_id = m.user_id WHERE """
+        rows = con.execute(f"{ask} {firsts} ORDER BY m.id DESC LIMIT :limit", values).fetchall()
+        rows = con.execute(f"{ask} {where} AND m.answers IN ({','.join(str(r['id']) for r in rows)}) ORDER BY m.id DESC", values).fetchall() + rows
+        # an answer to someone you don't see isn't there either
+        total = con.execute(f"""SELECT count(*) FROM comments m WHERE {where} AND (m.answers IS NULL
+                                OR m.answers IN (SELECT m.id FROM comments m WHERE {where}))""", values).fetchone()[0]
+        names = {}
+        for comment, name in con.execute(f"""SELECT n.comment_id, u.username FROM mentions n JOIN users u ON u.id = n.user_id
+                                             WHERE n.comment_id IN ({','.join(str(r['id']) for r in rows)})"""):
+            names.setdefault(comment, []).append(name)
+    out, by_id = [], {}
+    for row in sorted(map(dict, rows), key=lambda r: r["id"]):
+        by, first = row.pop("user_id"), row.pop("answers")
+        row["spot"] = [int(n) for n in row["spot"].split(",")] if row["spot"] else None
+        row = by_id[row["id"]] = {**row, "names": names.get(row["id"], []), "answers": [], "deletable": viewer is not None and viewer in (by, writer)}
+        (by_id[first]["answers"] if first else out).append(row)
+    return {"count": count, "total": total, "comments": out}
 
 
 def not_too_fast(store, uid, most, seconds, refusal):
@@ -1545,16 +1690,71 @@ def not_too_fast(store, uid, most, seconds, refusal):
 asked_lately = {}  # user id -> when they invited someone
 
 
-def add_comment(uid, body, poem_id=None, art_id=None):
+NAMED = re.compile(r"(?<![\w@.])@(\w{3,20})\b", re.ASCII)  # "@lina", not "lina@home.fr"
+
+
+def name_people(con, uid, comment, body):
+    """Tell the people whose @name is in it, 5 at most. After a change: the new ones, and not the ones that are gone."""
+    names = list(dict.fromkeys(name.lower() for name in NAMED.findall(body)))[:5]
+    apart = {uid, *apart_from(con, uid)}
+    meant = {r["id"] for r in con.execute(f"SELECT id FROM users WHERE username IN ({','.join('?' * len(names))})", names)} - apart
+    con.execute(f"DELETE FROM mentions WHERE comment_id = ? AND user_id NOT IN ({','.join(map(str, meant))})", (comment,))
+    con.executemany("INSERT OR IGNORE INTO mentions (comment_id, user_id) VALUES (?, ?)", [(comment, who) for who in sorted(meant)])
+
+
+def add_comment(uid, body, poem_id=None, art_id=None, spot=None, answers=None):
+    """answers = the comment it answers. An answer to an answer goes under the same one."""
     body = text(body, "Comment", 1, 1000)
+    if spot is not None and not (art_id and isinstance(spot, list) and len(spot) == 2 and all(type(n) is int and 0 <= n <= 1000 for n in spot)):
+        raise Bad(400, "That spot isn’t on the picture")
     with closing(connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")  # like create_collection. And the poem can't go private in between
         if poem_id:
             keep_apart(con, uid, seen_poem(con, poem_id, uid))
+        if answers is not None:
+            first = con.execute("SELECT id, answers, user_id FROM comments WHERE id = ? AND poem_id IS ? AND art_id IS ?", (answers, poem_id, art_id)).fetchone() if type(answers) is int and 0 < answers < 2**63 else None
+            if not first:
+                raise Bad(404, "This comment is gone")
+            keep_apart(con, uid, first["user_id"])
+            answers = first["answers"] or first["id"]
+            if con.execute("SELECT count(*) FROM comments WHERE answers = ?", (answers,)).fetchone()[0] >= 100:
+                raise Bad(403, "100 answers at most: say it as a new comment")
         if con.execute("SELECT count(*) FROM comments WHERE user_id = ?", (uid,)).fetchone()[0] >= MAX_COMMENTS:
             raise Bad(403, f"You have {MAX_COMMENTS:,} comments, the most there can be: delete some first")
         not_too_fast(said_lately, uid, 30, 600, "That’s a lot of comments: wait a few minutes")
-        return con.execute("INSERT INTO comments (user_id, poem_id, art_id, body) VALUES (?, ?, ?, ?)", (uid, poem_id, art_id, body)).lastrowid
+        comment = con.execute("INSERT INTO comments (user_id, poem_id, art_id, body, spot, answers) VALUES (?, ?, ?, ?, ?, ?)",
+                              (uid, poem_id, art_id, body, spot and "%d,%d" % tuple(spot), answers)).lastrowid
+        name_people(con, uid, comment, body)
+        return comment
+
+
+def edit_comment(uid, comment_id, body):
+    """Yours, and only its words."""
+    body = text(body, "Comment", 1, 1000)
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        if not con.execute("SELECT 1 FROM comments WHERE id = ? AND user_id = ?", (comment_id, uid)).fetchone():
+            raise Bad(404, "No such comment")
+        not_too_fast(said_lately, uid, 30, 600, "That’s a lot of comments: wait a few minutes")
+        con.execute("UPDATE comments SET edited = edited OR body <> ?, body = ? WHERE id = ?", (body, body, comment_id))
+        name_people(con, uid, comment_id, body)
+
+
+def like_comment(uid, comment_id, on):
+    """Like like_poem()."""
+    with closing(connect()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        row = con.execute("SELECT user_id, poem_id FROM comments WHERE id = ?", (comment_id,)).fetchone()
+        if not row:
+            raise Bad(404, "No such comment")
+        if row["poem_id"]:
+            seen_poem(con, row["poem_id"], uid)
+        if row["user_id"] == uid:
+            raise Bad(400, "You can’t like your own comment")
+        if on:
+            keep_apart(con, uid, row["user_id"])
+        give(con, "comment_hearts", ("user_id", "comment_id"), uid, comment_id, on)
+        return con.execute("SELECT count(*) FROM comment_hearts WHERE comment_id = ?", (comment_id,)).fetchone()[0]
 
 
 def delete_comment(uid, comment_id):
@@ -1912,7 +2112,7 @@ def invite(uid, cid, username):
         if con.execute("SELECT 1 FROM members WHERE collection_id = ? AND user_id = ?", (cid, row["id"])).fetchone():
             raise Bad(409, "Already invited, or already in it")
         if con.execute("SELECT 1 FROM refusals WHERE collection_id = ? AND user_id = ? AND said > datetime('now', '-30 days')", (cid, row["id"])).fetchone():
-            raise Bad(409, "They said no, or left: you can ask again in a month")
+            raise Bad(409, "You can’t ask this person again yet")
         not_too_fast(asked_lately, uid, 20, 3600, "That’s a lot of invitations: wait an hour")
         con.execute("INSERT INTO members (collection_id, user_id) VALUES (?, ?)", (cid, row["id"]))
 
@@ -1930,6 +2130,8 @@ def leave(uid, cid, username=None):
             owned(con, uid, cid)
             row = con.execute("SELECT id FROM users WHERE username = ?", (str(username),)).fetchone()
             uid = row and row["id"]
+            if uid and shared_with(con, uid, cid) is not None:  # a day before you can ask again: each time is a number on their name
+                con.execute("INSERT OR REPLACE INTO refusals (collection_id, user_id, said) VALUES (?, ?, datetime('now', '-29 days'))", (cid, uid))
         elif shared_with(con, uid, cid) is not None:
             con.execute("INSERT OR REPLACE INTO refusals (collection_id, user_id) VALUES (?, ?)", (cid, uid))
         con.execute("DELETE FROM members WHERE collection_id = ? AND user_id = ?", (cid, uid))
@@ -2048,8 +2250,11 @@ def reorder(uid, cid, order):
 
 # ---------- Feed signals ----------
 
-def record_view(uid, art_id):
+def record_view(uid, art_id, away=0):
     with closing(connect()) as con, con:
+        con.execute("""INSERT INTO opened (user_id, year, art_id) SELECT ?, strftime('%Y', 'now', ?), ?
+                       WHERE (SELECT count(*) FROM opened WHERE user_id = ?) < 50000  -- nobody opens that many
+                       ON CONFLICT DO UPDATE SET count = count + 1""", (uid, f"{away} minutes", art_id, uid))
         con.execute("""INSERT INTO views (user_id, art_id) VALUES (?, ?)
                        ON CONFLICT DO UPDATE SET count = count + 1, seen = CURRENT_TIMESTAMP""", (uid, art_id))
         if con.execute("SELECT count(*) FROM views WHERE user_id = ?", (uid,)).fetchone()[0] > MAX_VIEWS:
@@ -2088,6 +2293,7 @@ def reset_feed(uid):
     """Forget what this user opened and hid (saves stay: they're in the collections)."""
     with closing(connect()) as con, con:
         con.execute("DELETE FROM views WHERE user_id = ?", (uid,))
+        con.execute("DELETE FROM opened WHERE user_id = ?", (uid,))
         con.execute("DELETE FROM hidden WHERE user_id = ?", (uid,))
 
 

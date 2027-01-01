@@ -725,13 +725,14 @@ async function play() {
   await until('the profile is back', () => $('account-body').querySelector('.profile-actions button'));
   $('account-body').querySelector('.profile-actions button').click();
   [...$('account-body').querySelectorAll('.session-buttons button')].find(button => button.textContent === 'Log out').click();
-  await until('logged out', () => !me && $('account-button').textContent === 'Log in');
+  await until('logged out', () => !me && $('account-button').textContent === 'Log in' && document.querySelector('.toast')?.textContent === 'Logged out');
   // Settings still open when the session ends: this answer is an error, and must not replace the page
   let asked = '';
   HTMLAnchorElement.prototype.click = function () { asked = this.pathname + ' ' + this.hasAttribute('download'); };
   exportButton().click();
+  await until('no download for someone logged out', () => document.querySelector('.toast')?.textContent.includes(LOGGED_OUT));
+  check('nothing was asked', !asked);
   delete HTMLAnchorElement.prototype.click;
-  check('"Download my data" is a download: ' + asked, asked === '/api/export true');
   const login = $('account-body').querySelector('form');
   const [user, secret] = login.querySelectorAll('input');
   user.value = visit;
@@ -926,6 +927,120 @@ async function play() {
   await post(`/api/comments/${(await getJSON(`/api/poems/${spoken}/comments`)).comments[0].id}/delete`);
   await showPoem(Number(spoken));
   await until('one left', () => $('account-body').querySelectorAll('.poem-comments .comments li').length === 1);
+  // a comment points at a spot: with the mouse, then the arrow keys, and anyone can go and see it
+  {
+    $('account').close();
+    await until('the wall, before the spot', () => !$('account').open && document.title === 'Bleu Museum' && location.hash === '' && !loading);
+    const shot = Promise.resolve({ small: '/icon.png', large: '/icon.png', extra: [] });
+    viewing = [{ ...works[0], images: shot }];
+    openWork(0);
+    await until('its comments', () => document.querySelector('#work-comments .point') && $('big-image').naturalWidth && !$('big-image').classList.contains('changing'));
+    document.querySelector('#work-comments .point').click();
+    await until('the ring is there', () => !$('spot').hidden && document.activeElement === $('spot'));
+    const frame = $('stage').getBoundingClientRect(), [wide] = artSize();
+    const at = { bubbles: true, clientX: frame.left + frame.width / 2 + wide / 4, clientY: frame.top + frame.height / 2 };
+    $('stage').dispatchEvent(new PointerEvent('pointerdown', at));
+    $('stage').dispatchEvent(new MouseEvent('click', at));
+    check('the ring went where you pressed', Math.abs(spot[0] - 750) < 3 && Math.abs(spot[1] - 500) < 3);
+    $('spot').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }));
+    check('an arrow moves it', spot[1] > 515 && current === 0);
+    $('spot').click();
+    check('then on to the words', document.activeElement.matches('#work-comments textarea'));
+    document.activeElement.value = 'Look here, ' + visit;
+    document.querySelector('#work-comments form').requestSubmit();
+    await until('it is said', () => [...document.querySelectorAll('#work-comments li')].some(row => row.textContent.includes('Look here, ' + visit)));
+    check('no ring left', $('spot').hidden);
+    const see = [...document.querySelectorAll('#work-comments .see-spot')].at(-1);
+    see.click();
+    await until('it takes you there', () => !$('spot').hidden && $('spot').disabled && zoom === 2.5);
+    check('the button hides it now', see.textContent === 'Hide the spot');
+    see.click();
+    await until('hidden', () => $('spot').hidden && see.textContent === 'See the spot');
+    // yours, and someone else's in between; Escape only ends the placing
+    document.querySelector('#work-comments .point:not([hidden])').click();
+    await until('yours again', () => document.activeElement === $('spot'));
+    for (let i = 0; i < 9; i++) $('spot').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', shiftKey: true, bubbles: true, cancelable: true }));
+    await until('the ring stays on the stage', () => zoom > 2 && $('spot').getBoundingClientRect().right - 22 <= $('stage').getBoundingClientRect().right + 1);  // once the picture has glided
+    $('viewer').dispatchEvent(new Event('cancel', { cancelable: true }));
+    check('Escape ends the placing only', $('viewer').open && !spotMoved && !$('spot').hidden);
+    see.click();
+    await until('theirs', () => $('spot').disabled && see.textContent === 'Hide the spot');
+    document.querySelector('#work-comments textarea').blur();
+    document.querySelector('#work-comments textarea').focus();
+    check('yours comes back with the words', spot[0] === 1000);
+    [...document.querySelectorAll('#work-comments .point')].find(button => button.textContent === 'Remove the spot').click();
+    check('taken away', $('spot').hidden);
+    // asked before the picture is here: it waits
+    resetZoom();
+    $('big-image').removeAttribute('src');
+    lookAt([250, 250]);
+    check('no zoom without a picture', $('spot').hidden && moveX === 0);
+    $('big-image').src = '/icon.png';
+    await until('then it goes there', () => !$('spot').hidden && zoom === 2.5 && Number.isFinite(moveX));
+    closeViewer();
+    await until('closed after the spot', () => !$('viewer').open && document.title === 'Bleu Museum' && location.hash === '');
+  }
+
+  // "@someone": their name comes as you type, and is a link once it's said
+  {
+    openWork(0);
+    await until('the box for a comment', () => document.querySelector('#work-comments textarea') && !$('work-comments').hidden);
+    const box = document.querySelector('#work-comments textarea');
+    box.value = 'Hello @' + visit.slice(0, 5);
+    box.setSelectionRange(99, 99);
+    box.dispatchEvent(new Event('input'));
+    await until('who it may be', () => [...document.querySelectorAll('.names button')].some(pick => pick.textContent.includes('@' + visit)));
+    [...document.querySelectorAll('.names button')].find(pick => pick.textContent.includes('@' + visit)).click();
+    check('the name is written', box.value === `Hello @${visit} ` && !document.querySelector('.names button'));
+    document.querySelector('#work-comments form').requestSubmit();
+    await until('it is a link', () => [...document.querySelectorAll('#work-comments .named')].some(link => link.textContent === '@' + visit));
+    closeViewer();
+    await until('closed after the name', () => !$('viewer').open && document.title === 'Bleu Museum' && location.hash === '');
+  }
+
+  // answer yourself, change it, and take it all away
+  {
+    openWork(0);
+    const talk = () => $('work-comments');
+    await until('the comment is there again', () => !talk().hidden && [...talk().querySelectorAll('.named')].some(link => link.textContent === '@' + visit));
+    const mine = [...talk().querySelectorAll('.comments:not(.answers) > li')].at(-1).dataset.id;
+    const row = () => talk().querySelector(`li[data-id="${mine}"]`);
+    const heading = () => talk().querySelector('h3').textContent;
+    const before = heading();
+    check('no heart to press on your own', !row().querySelector('button.like'));
+    row().querySelector('.answer').click();
+    let box = row().querySelector('.small textarea');
+    check('the keyboard is in the box', document.activeElement === box);
+    box.value = 'An answer';
+    box.dispatchEvent(new Event('input'));
+    closeViewer();
+    await until('closed with an answer begun', () => !$('viewer').open && document.title === 'Bleu Museum' && location.hash === '');
+    openWork(0);
+    await until('your answer waited', () => !talk().hidden && row()?.querySelector('.small textarea')?.value === 'An answer');
+    row().querySelector('.small').requestSubmit();
+    await until('the answer is under it', () => row().querySelector('.answers li p')?.textContent === 'An answer');
+    check('counted too', heading() !== before);
+    await until('and has the keyboard', () => document.activeElement === row().querySelector('.answers .answer'));
+    row().querySelector('.answers .edit').click();
+    box = row().querySelector('.answers .small textarea');
+    box.value = 'A better answer';
+    row().querySelector('.answers .small').requestSubmit();
+    await until('changed', () => row().querySelector('.answers li p')?.textContent === 'A better answer');
+    check('it says so', row().querySelector('.answers .who').textContent.includes('edited'));
+    const ask = window.confirm;
+    window.confirm = question => question.includes('its answers');
+    [...row().querySelectorAll(':scope > div > .soft button')].find(button => button.textContent === 'Delete').click();
+    await until('gone with its answer', () => !row());
+    window.confirm = ask;
+    closeViewer();
+    await until('closed after the answers', () => !$('viewer').open && document.title === 'Bleu Museum' && location.hash === '');
+  }
+
+  // your year
+  await showYear(new Date().getFullYear());
+  check('no wider than the screen', $('account').scrollWidth <= $('account').clientWidth);
+  check('your year counts', document.querySelectorAll('.year .numbers li').length > 1);
+
   // the visit with voices: hear it, pause, go on, and a line that hangs doesn't stop it
   $('account').close();
   await until('the wall, before the visit', () => !$('account').open && document.title === 'Bleu Museum' && location.hash === '' && !loading);
@@ -968,14 +1083,22 @@ async function play() {
   await post('/api/work/8/comments', { body: 'A helmet for a day' });
   await refreshDay();
   check('who was first', !$('grid').querySelector('.day') || $('grid').querySelector('.day .reason').textContent.endsWith('was the first here to answer it'));
-  await showAwake();
+  let packed = '';
+  HTMLAnchorElement.prototype.click = function () { packed = this.pathname + ' ' + this.hasAttribute('download'); };
+  exportButton().click();
+  await until('"Download my data" is a download', () => packed === '/api/export true');
+  delete HTMLAnchorElement.prototype.click;
+  const wayIn = $('see-awake');
+  check('the way to the squares can be seen', wayIn.offsetHeight > 20);
+  wayIn.click();
+  await until('the squares', () => $('account-body').querySelector('.squares'));
   const squares = [...$('account-body').querySelectorAll('.squares button')];
   check('a square for each highlight', squares.length === 5);
   squares.find(square => square.title === 'Vase').click();
   await until('its work', () => $('viewer').open && $('work-title').textContent === 'Vase');
   await post('/api/work/3/comments', { body: 'Wake up' });
   closeViewer();
-  await until('it is awake', () => location.hash === '#awake' && $('account-body').querySelector('.squares .yours')?.title === 'Vase');
+  await until('it is awake', () => location.hash === '#awake' && [...$('account-body').querySelectorAll('.squares .yours')].some(square => square.title === 'Vase') && document.activeElement.title === 'Vase');
   // they go on from the writer's haiku
   await fetch('/api/logout', { method: 'POST' });
   await post('/api/login', { username: visit, password: 'another pass phrase' });
@@ -986,8 +1109,15 @@ async function play() {
   await until('the poem is on the walls', () => location.hash === '#hang/' + pond && $('account-body').querySelectorAll('.hung-picture img[src]').length === 3);
   $('account-body').querySelector('.hung .poem-tools button').click();
   await until('its first line is under a work', () => !$('told-by').hidden && $('told-by').textContent === 'An old pond');
+  await until('and you can read it', () => $('told-by').offsetHeight > 20);
   closeViewer();
   await until('back on its page', () => !$('viewer').open && location.hash === '#hang/' + pond);
+  $('account-body').querySelector('.hung figcaption button').click();
+  const theirs = $('account-body').querySelector('.hung figcaption span').textContent;
+  $('account-body').querySelector('.keep').click();
+  await until('kept', () => $('account-body').querySelector('.keep').hidden);
+  await showHung(pond);
+  check('the walls stay as they hung them', $('account-body').querySelector('.hung figcaption span').textContent === theirs);
   await showPoem(pond);
   check('not after yourself', !$('account-body').querySelector('.turns'));
   await fetch('/api/logout', { method: 'POST' });
@@ -997,7 +1127,7 @@ async function play() {
   $('account-body').querySelector('.turns > button').click();
   $('account-body').querySelector('.turns textarea').value = 'Rings\nReeds';
   $('account-body').querySelector('.turns form').requestSubmit();
-  await until('their lines are in the poem', () => $('account-body').querySelector('.turns .verses')?.textContent === 'Rings\nReeds' && !$('account-body').querySelector('.turns > button'));
+  await until('their lines are in the poem', () => $('account-body').querySelector('.turns .verses')?.textContent === 'Rings\nReeds' && !$('account-body').querySelector('.turns > button') && document.activeElement.matches('.turns .verses'));
   // the writer asks them to fill a collection together
   await fetch('/api/logout', { method: 'POST' });
   await post('/api/login', { username: visit, password: 'another pass phrase' });
